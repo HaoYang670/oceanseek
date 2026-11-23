@@ -1382,7 +1382,7 @@ int ObSSMetaTabletMacroIDIterator::init(
              K(tablet_id), K(reorganize_scn), K(meta_scn_arr.count()), K(target_type));
   } else if (OB_FAIL(meta_scn_arr_.assign(meta_scn_arr))) {
     LOG_WARN("failed to copy meta_scn_arr", K(ret));
-  } else if (OB_FAIL(dedup_set_.create(1024))) {
+  } else if (OB_FAIL(dedup_set_.create(10000))) {
     LOG_WARN("failed to create dedup set", K(ret));
   } else {
     target_type_ = target_type;
