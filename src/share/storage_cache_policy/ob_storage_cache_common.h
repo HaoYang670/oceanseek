@@ -118,7 +118,7 @@ struct ObBoundaryColumnUnit
 
 struct ObStorageCacheGranularity
 {
-  enum GranularityType : uint8_t
+  enum GranularityType : uint8_t //FARM COMPAT WHITELIST
   {
     PARTITION = 0,
     ROW = 1,
