@@ -378,9 +378,11 @@ int ObCreateTableExecutor::execute_ctas(ObExecContext &ctx,
   ObCatalogSync catalog_sync(ctx.get_allocator());
   ObCatalogSyncOperationHandle catalog_sync_operation;
   ObCatalogSyncPrepareResult catalog_sync_prepare_result;
-  const uint64_t catalog_sync_tenant_id = stmt.get_create_table_arg().schema_.get_tenant_id();
-  const ObCatalogSyncBackend catalog_sync_backend =
-      ObCatalogSync::snapshot_backend(catalog_sync_tenant_id);
+  const ObTableSchema &table_schema = stmt.get_create_table_arg().schema_;
+  const uint64_t catalog_sync_tenant_id = table_schema.get_tenant_id();
+  const ObCatalogSyncBackend catalog_sync_backend
+      = table_schema.is_tmp_table() ? ObCatalogSyncBackend::NONE
+                                    : ObCatalogSync::snapshot_backend(catalog_sync_tenant_id);
   const bool catalog_sync_unified_catalog =
       ObCatalogSyncBackend::UNIFIED_CATALOG == catalog_sync_backend;
   ObSQLSessionInfo *my_session = ctx.get_my_session();
@@ -3094,8 +3096,10 @@ int ObCreateTableLikeExecutor::execute(ObExecContext &ctx, ObCreateTableLikeStmt
   obrpc::ObCreateTableLikeArg &tmp_arg = const_cast<obrpc::ObCreateTableLikeArg&>(create_table_like_arg);
   ObString first_stmt;
   ObSQLSessionInfo *my_session = ctx.get_my_session();
-  const ObCatalogSyncBackend catalog_sync_backend =
-      ObCatalogSync::snapshot_backend(create_table_like_arg.tenant_id_);
+  const ObCatalogSyncBackend catalog_sync_backend
+      = USER_TABLE == create_table_like_arg.table_type_
+            ? ObCatalogSync::snapshot_backend(create_table_like_arg.tenant_id_)
+            : ObCatalogSyncBackend::NONE;
   const bool is_unified_catalog = ObCatalogSyncBackend::UNIFIED_CATALOG == catalog_sync_backend;
   ObString catalog_sync_access_token;
   if (is_unified_catalog

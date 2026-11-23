@@ -403,7 +403,9 @@ int ObCatalogSync::precheck_alter_table(const obrpc::ObAlterTableArg &alter_tabl
 {
   int ret = OB_SUCCESS;
   const uint64_t tenant_id = alter_table_arg.alter_table_schema_.get_tenant_id();
-  precheck_result.backend_ = snapshot_backend(tenant_id);
+  precheck_result.backend_ = alter_table_arg.alter_table_schema_.is_tmp_table()
+                                 ? ObCatalogSyncBackend::NONE
+                                 : snapshot_backend(tenant_id);
   precheck_result.source_object_id_ = OB_INVALID_ID;
   if (precheck_result.is_unified_catalog()
       && alter_table_arg.alter_table_schema_.is_external_table()) {

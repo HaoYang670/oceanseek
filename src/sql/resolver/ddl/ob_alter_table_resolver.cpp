@@ -240,6 +240,8 @@ int ObAlterTableResolver::resolve(const ParseNode &parse_tree)
         if (OB_SUCC(ret) && table_schema_->is_user_specified_partition_for_external_table()) {
           alter_schema.set_user_specified_partition_for_external_table();
         }
+      } else if (table_schema_->is_tmp_table()) {
+        alter_table_stmt->get_alter_table_schema().set_table_type(table_schema_->get_table_type());
       }
     }
     //resolve action list

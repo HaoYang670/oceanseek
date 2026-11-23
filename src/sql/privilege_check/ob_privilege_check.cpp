@@ -4118,6 +4118,7 @@ int ObPrivilegeCheck::collect_uc_table_read_privs(
         } else if (!is_dml_target
             && table_item->is_basic_table() && !table_item->is_view_table_
             && !table_item->is_uc_table_
+            && !is_mysql_tmp_table(table_item->table_type_)
             && !table_item->is_external_table()
             && (!table_item->is_system_table_ || table_item->is_index_table_
                 || OB_INVALID_ID != table_item->mview_id_)

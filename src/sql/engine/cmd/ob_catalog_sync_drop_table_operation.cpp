@@ -34,11 +34,13 @@ ObDropTableCatalogSyncOperation::ObDropTableCatalogSyncOperation(
     const bool is_unified_catalog,
     const bool is_hms_sync_enabled,
     const ObSQLSessionInfo &session,
+    const uint64_t lookup_session_id,
     const ObIArray<obrpc::ObTableItem> &table_items)
   : tenant_id_(tenant_id),
     is_unified_catalog_(is_unified_catalog),
     is_hms_sync_enabled_(is_hms_sync_enabled),
     session_(session),
+    lookup_session_id_(lookup_session_id),
     table_items_(table_items),
     allocator_("CatalogSync", OB_MALLOC_NORMAL_BLOCK_SIZE, tenant_id),
     local_table_states_(NULL),
@@ -95,6 +97,7 @@ int ObDropTableCatalogSyncOperation::capture_local_table_states()
     LOG_WARN("failed to get schema guard before drop table sync",
              KR(ret), K(tenant_id_));
   } else {
+    schema_guard.set_session_id(lookup_session_id_);
     for (int64_t i = 0; OB_SUCC(ret) && i < table_items_.count(); ++i) {
       const obrpc::ObTableItem &table_item = table_items_.at(i);
       const ObTableSchema *table_schema = NULL;
@@ -383,9 +386,9 @@ int ObCatalogSync::get_drop_table_operator(
   const bool is_unified_catalog = ObUnifiedCatalog::is_configured(tenant_id);
   const bool is_sync_enabled = ObCatalogSyncHelper::is_sync_enabled(tenant_id);
   const bool is_hms_sync_enabled = !is_unified_catalog && is_sync_enabled;
-  const bool need_operation = (is_unified_catalog && is_sync_enabled
-                               && USER_TABLE == drop_table_arg.table_type_)
-                              || is_hms_sync_enabled;
+  const bool need_operation
+      = (is_unified_catalog && is_sync_enabled && USER_TABLE == drop_table_arg.table_type_)
+        || (is_hms_sync_enabled && !is_mysql_tmp_table(drop_table_arg.table_type_));
   handle.reset();
   if (need_operation) {
     ObDropTableCatalogSyncOperation *operation = NULL;
@@ -402,6 +405,9 @@ int ObCatalogSync::get_drop_table_operator(
                                              is_unified_catalog,
                                              is_hms_sync_enabled,
                                              session,
+                                             USER_TABLE == drop_table_arg.table_type_
+                                                 ? drop_table_arg.session_id_
+                                                 : 0,
                                              drop_table_arg.tables_))) {
       ret = OB_ALLOCATE_MEMORY_FAILED;
       LOG_WARN("failed to allocate drop table catalog sync operation",

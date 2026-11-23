@@ -29,6 +29,7 @@ public:
       const bool is_unified_catalog,
       const bool is_hms_sync_enabled,
       const ObSQLSessionInfo &session,
+      const uint64_t lookup_session_id,
       const common::ObIArray<obrpc::ObTableItem> &table_items);
   virtual ~ObDropTableCatalogSyncOperation();
   virtual int prepare(ObCatalogSyncPrepareResult &result) override;
@@ -55,6 +56,7 @@ private:
   const bool is_unified_catalog_;
   const bool is_hms_sync_enabled_;
   const ObSQLSessionInfo &session_;
+  const uint64_t lookup_session_id_;
   const common::ObIArray<obrpc::ObTableItem> &table_items_;
   common::ObArenaAllocator allocator_;
   LocalTableStateArray *local_table_states_;
