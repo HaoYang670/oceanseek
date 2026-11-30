@@ -23,6 +23,15 @@
 
 namespace oceanbase
 {
+namespace blocksstable
+{
+class ObIvfSSTable;
+struct ObIvfSSTableMeta;
+}
+namespace storage
+{
+class ObITableReadInfo;
+}
 namespace share
 {
 // Key for IVF cache manager map. Existing IVF caches use tablet/namespace keys;
@@ -491,6 +500,7 @@ protected:
 
 class ObIvfCacheMgr;
 class ObIvfSSTableCacheController;
+struct ObVecIndexAsyncTaskCtx;
 
 class ObIvfCacheMgrGuard
 {
@@ -524,12 +534,22 @@ private:
 class ObIvfSSTableCentCache final : public ObIvfCentCache
 {
 public:
+  struct StorageGraphSource
+  {
+    blocksstable::ObIvfSSTable &table_;
+    const storage::ObITableReadInfo &read_info_;
+    const ObLSID &ls_id_;
+    uint64_t table_id_;
+    ObVecIndexAsyncTaskCtx *task_ctx_ = nullptr;
+  };
+
   explicit ObIvfSSTableCentCache(ObIAllocator &allocator, int64_t tenant_id)
       : ObIvfCentCache(allocator, tenant_id),
         hit_count_(0), first_load_ts_(0), last_access_ts_(0),
         registered_hold_(0),
         memory_registered_(false),
         hgraph_building_(false),
+        build_hgraph_from_storage_(false),
         group_id_(0),
         centroid_ids_(nullptr),
         child_counts_(nullptr),
@@ -541,6 +561,11 @@ public:
 
   void reuse() override;
   int allocate_array(int64_t centroid_count, int64_t group_id = 0);
+  // Called by the root ARRAY build owner before registering cache memory.
+  bool request_storage_hgraph(const blocksstable::ObIvfSSTableMeta &meta);
+  bool should_build_hgraph_from_storage() const { return ATOMIC_LOAD(&build_hgraph_from_storage_); }
+  static int estimate_storage_hgraph_extra_memory(
+      const blocksstable::ObIvfSSTableMeta &meta, uint64_t &bytes);
   int write_entry(int64_t slot, int64_t cid, const float *vector, uint32_t child_count,
       uint64_t *reservation = nullptr);
   // Root directory owns each unique leaf; child groups hold one reference per member.
@@ -578,7 +603,7 @@ public:
   }
   // Build from the published ARRAY without blocking ARRAY readers. The final
   // WLock publication switches this cache to HGraph and retires ARRAY.
-  int build_sstable_hgraph(const ObVectorIndexParam &param);
+  int build_sstable_hgraph(const ObVectorIndexParam &param, const StorageGraphSource *source = nullptr);
   // Caller has proved identical routing geometry and installed fresh counts.
   // Pin the original graph owner, never another merge's intermediate cache.
   int inherit_hgraph(const ObIvfCacheMgrGuard &source_guard);
@@ -602,7 +627,7 @@ public:
   }
   void finish_hgraph_build() { ATOMIC_STORE(&hgraph_building_, false); }
   bool is_hgraph_building() const { return ATOMIC_LOAD(&hgraph_building_); }
-  bool can_build_hgraph() override;
+  bool can_build_hgraph(int64_t count);
 
 protected:
   int init(ObIvfMemContext *parent_mem_ctx, const IvfCacheKey &key,
@@ -615,6 +640,7 @@ private:
   uint64_t registered_hold_;
   bool memory_registered_;
   bool hgraph_building_;
+  bool build_hgraph_from_storage_;
 
   int64_t group_id_;
   int64_t *centroid_ids_;

@@ -8,6 +8,7 @@
 #define USING_LOG_PREFIX STORAGE
 
 #include "mtlenv/mock_tenant_module_env.h"
+#include "lib/alloc/alloc_struct.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -4606,18 +4607,18 @@ TEST_F(TestIVFSSTableWriter, centroid_cache_hgraph_threshold_config_and_root_eli
   ObArenaAllocator allocator;
   ObIvfSSTableCentCache cache(allocator, MTL_ID());
   cache.key_.type_ = IVF_SSTABLE_CENTROID_CACHE;
-  cache.count_ = 32;
+  const int64_t count = 32;
   threshold = 33;
-  EXPECT_FALSE(cache.can_build_hgraph());
+  EXPECT_FALSE(cache.can_build_hgraph(count));
   threshold = 32;
-  EXPECT_TRUE(cache.can_build_hgraph());
+  EXPECT_TRUE(cache.can_build_hgraph(count));
   threshold = 1;
   cache.group_id_ = 1;
-  EXPECT_FALSE(cache.can_build_hgraph()); // Child groups always remain ARRAY.
+  EXPECT_FALSE(cache.can_build_hgraph(count)); // Child groups always remain ARRAY.
   cache.group_id_ = 0;
-  EXPECT_TRUE(cache.can_build_hgraph());
+  EXPECT_TRUE(cache.can_build_hgraph(count));
   threshold = 0;
-  EXPECT_FALSE(cache.can_build_hgraph());
+  EXPECT_FALSE(cache.can_build_hgraph(count));
 }
 
 class CentroidCacheMemoryPercentageGuard
@@ -4930,6 +4931,49 @@ protected:
   ObPluginVectorIndexService *service_ = nullptr;
   ObPluginVectorIndexMgr *ls_mgr_ = nullptr;
 };
+
+TEST_F(TestIvfSSTableCacheAccounting, large_root_requests_storage_hgraph_without_array_reservation)
+{
+  CentroidCacheMemoryPercentageGuard percentage;
+  CentroidHgraphThresholdGuard threshold;
+  ASSERT_TRUE(percentage.config_.is_valid());
+  ASSERT_TRUE(threshold.config_.is_valid());
+  percentage.config_->_disk_bbq_centroid_cache_mem_percentage = 1;
+  threshold.config_->_disk_bbq_centroid_hgraph_threshold = 1;
+  ASSERT_NO_FATAL_FAILURE(init_cache_env(419826));
+  auto &meta = sstable_.ivf_meta_;
+  meta.centroid_layout_ = IVF_CENTROID_FLAT;
+  meta.parent_centroid_count_ = 0;
+  meta.dim_ = 768;
+  meta.centroid_count_ = 1'367'188; // First 768D count that reaches the byte threshold.
+
+  ObIvfCentroidGroupReader reader(allocator_);
+  reader.meta_ = meta;
+  reader.centroid_group_id_ = 0;
+  reader.expected_center_count_ = meta.root_centroid_count();
+  ObTableIterParam param;
+  param.table_id_ = IVF_TABLE_ID;
+  const ObIvfCacheMgrKey key(sstable_.get_key());
+  const auto &controller = service_->get_ivf_sstable_cache_controller();
+  const uint64_t reserved_before = controller.get_reserved_hold();
+  uint64_t reservation = 0;
+  ObIvfSSTableCentCache *cache = nullptr;
+  ASSERT_EQ(OB_SUCCESS, reader.prepare_array_cache_build(sstable_, param, 384, ls_id_, key, reservation, cache));
+  ASSERT_NE(nullptr, cache);
+  ObIvfCacheMgrGuard guard(reader.cache_mgr_guard_);
+  EXPECT_TRUE(cache->is_writing());
+  EXPECT_TRUE(cache->should_build_hgraph_from_storage());
+  auto below_threshold = meta;
+  --below_threshold.centroid_count_;
+  EXPECT_FALSE(cache->request_storage_hgraph(below_threshold));
+  EXPECT_EQ(nullptr, cache->get_centroids());
+  EXPECT_EQ(0, reservation);
+  EXPECT_FALSE(reader.finish_array_cache_build(OB_SUCCESS, ls_id_, key, reservation, cache));
+  EXPECT_FALSE(cache->is_completed());
+  EXPECT_TRUE(cache->is_memory_registered());
+  EXPECT_TRUE(ls_mgr_->has_ivf_sstable_hgraph_pending(key));
+  EXPECT_EQ(reserved_before, controller.get_reserved_hold());
+}
 
 TEST_F(TestIvfSSTableCacheAccounting, shared_leaves_concurrent_build_and_parent_lifetime)
 {
@@ -5785,7 +5829,7 @@ TEST_F(TestIVFSSTableWriter, grouped_centroids_resume_deduplicate_and_pin_child_
         EXPECT_EQ(2, cache->get_capacity());
         EXPECT_EQ(4, cache->get_centroid_id(0));
         EXPECT_EQ(11, cache->get_child_count(0));
-        EXPECT_FALSE(cache->can_build_hgraph());
+        EXPECT_FALSE(cache->can_build_hgraph(cache->get_count()));
         bool erased = false;
         uint64_t hold = 0;
         ASSERT_EQ(OB_SUCCESS, service->try_erase_ivf_sstable_cache(context.ls_id_, key,
@@ -11832,9 +11876,9 @@ TEST_F(TestIVFSSTableWriter, disk_bbq_profile_preserves_results_and_tail)
   EXPECT_EQ(plain_stats.raw_vector_refine_count_, profiled_stats.raw_vector_refine_count_);
 }
 
-TEST_F(TestIVFSSTableWriter, disk_bbq_post_hgraph_batches_preserve_open_posting_scan)
+TEST_F(TestIVFInsertionCentroidSource, disk_bbq_post_hgraph_batches_preserve_open_posting_scan)
 {
-  const int32_t dim = 64;
+  const int32_t dim = 256;
   const int64_t nlist = 5000;
   ASSERT_GE(nlist, ObVecIdxExtraInfo::IVF_CENTERS_HGRAPH_THRESHOLD);
   const int64_t first_count = 600;
@@ -11860,7 +11904,7 @@ TEST_F(TestIVFSSTableWriter, disk_bbq_post_hgraph_batches_preserve_open_posting_
   ASSERT_EQ(OB_SUCCESS, object_cleaner_.mark_succeed());
   ObTableReadInfo read_info;
   ASSERT_EQ(OB_SUCCESS, prepare_read_info(read_info));
-  const ObLSID cache_ls_id(IVF_LS_ID);
+  const ObLSID cache_ls_id(SOURCE_LS_ID);
   scan_context_.ls_id_ = cache_ls_id;
   ObPluginVectorIndexService *service = MTL(ObPluginVectorIndexService *);
   ASSERT_NE(nullptr, service);
@@ -11897,8 +11941,9 @@ TEST_F(TestIVFSSTableWriter, disk_bbq_post_hgraph_batches_preserve_open_posting_
   graph.refine_type_ = 0;
   graph.bq_bits_query_ = 32;
   graph.bq_use_fht_ = false;
-  const int64_t checked_centroid_count = 2;
-  const int64_t checked_cids[checked_centroid_count] = {1, nlist};
+  const int64_t batch_rows = (4L << 20) / (dim * sizeof(float));
+  const int64_t checked_centroid_count = 4;
+  const int64_t checked_cids[checked_centroid_count] = {1, batch_rows, batch_rows + 1, nlist};
   float expected_centroids[checked_centroid_count][dim] = {};
   {
     common::RWLock::RLockGuard guard(cache->get_lock());
@@ -11915,7 +11960,64 @@ TEST_F(TestIVFSSTableWriter, disk_bbq_post_hgraph_batches_preserve_open_posting_
       MEMCPY(expected_centroids[i], center, dim * sizeof(float));
     }
   }
-  ASSERT_EQ(OB_SUCCESS, cache->build_sstable_hgraph(graph));
+  const auto vec_param = cache_mgr->get_vec_param();
+  cache_guard.reset();
+  clear_hierarchical_test_cache(cache_ls_id, sstable_.get_key(), 0);
+  ASSERT_EQ(OB_SUCCESS, service->acquire_ivf_cache_mgr_guard(
+      cache_ls_id, cache_key, vec_param, dim, IVF_TABLE_ID, cache_guard));
+  cache_mgr = cache_guard.get_ivf_cache_mgr();
+  ASSERT_EQ(OB_SUCCESS, cache_mgr->get_or_create_cache_node<ObIvfSSTableCentCache>(
+      IVF_SSTABLE_CENTROID_CACHE, cache));
+  ASSERT_TRUE(cache->set_writing_if_idle());
+  const auto &meta = sstable_.get_ivf_meta();
+  ObRowkeyReadInfo storage_read_info;
+  ASSERT_EQ(OB_SUCCESS, storage_read_info.init(allocator_, table_schema_.get_column_count(),
+      table_schema_.get_rowkey_column_num(), false,
+      whole_desc_.get_desc().get_full_stored_col_descs()));
+  const ObIvfSSTableCentCache::StorageGraphSource source{sstable_, storage_read_info, cache_ls_id, IVF_TABLE_ID};
+  ASSERT_EQ(0, cache->get_count());
+  ASSERT_FALSE(cache->can_build_hgraph(cache->get_count()));
+  ASSERT_TRUE(cache->can_build_hgraph(meta.root_centroid_count()));
+  uint64_t storage_memory = 0;
+  ASSERT_EQ(OB_SUCCESS, ObIvfSSTableCentCache::estimate_storage_hgraph_extra_memory(meta, storage_memory));
+  EXPECT_GT(storage_memory, 0);
+  EXPECT_EQ(OB_ENTRY_NOT_EXIST, cache->build_sstable_hgraph(graph));
+  EXPECT_EQ(OB_STATE_NOT_MATCH, cache->build_sstable_hgraph(graph, &source));
+  EXPECT_FALSE(cache->has_hgraph_index());
+  // The small fixture exercises storage scanning and graph publication.
+  ASSERT_FALSE(cache->request_storage_hgraph(meta));
+  ATOMIC_STORE(&cache->build_hgraph_from_storage_, true);
+  ASSERT_FALSE(cache->is_completed());
+  ASSERT_TRUE(cache->should_build_hgraph_from_storage());
+  ASSERT_EQ(nullptr, cache->get_centroids());
+  cache->register_memory_once(cache->get_memory_hold(), &service->get_ivf_sstable_cache_controller());
+  {
+    CentroidHgraphThresholdGuard threshold;
+    ASSERT_TRUE(threshold.config_.is_valid());
+    threshold.config_->_disk_bbq_centroid_hgraph_threshold = 0;
+    ASSERT_FALSE(ls_mgr->has_ivf_sstable_hgraph_pending(cache_key));
+    ObIvfCentroidGroupReader reader(allocator_);
+    reader.meta_ = meta;
+    bool cache_hit = false;
+    ASSERT_EQ(OB_SUCCESS, reader.try_open_cache(param, cache_ls_id, cache_key, cache_hit));
+    EXPECT_FALSE(cache_hit);
+    EXPECT_TRUE(ls_mgr->has_ivf_sstable_hgraph_pending(cache_key));
+    ASSERT_EQ(OB_SUCCESS, ls_mgr->try_erase_ivf_sstable_hgraph_pending(cache_key, cache_mgr, cache));
+  }
+  ObVecIndexAsyncTaskCtx task_ctx;
+  task_ctx.task_status_.status_ = ObVecIndexAsyncTaskStatus::OB_VECTOR_ASYNC_TASK_CANCEL;
+  const ObIvfSSTableCentCache::StorageGraphSource canceled{
+      sstable_, storage_read_info, cache_ls_id, IVF_TABLE_ID, &task_ctx};
+  EXPECT_EQ(OB_CANCELED, cache->build_sstable_hgraph(graph, &canceled));
+  EXPECT_FALSE(cache->has_hgraph_index());
+  EXPECT_EQ(0, cache->get_count());
+  ASSERT_EQ(OB_SUCCESS, cache->build_sstable_hgraph(graph, &source));
+  ASSERT_FALSE(cache->is_completed());
+  bool published = false;
+  ASSERT_EQ(OB_SUCCESS, service->try_publish_ivf_sstable_cache(
+      cache_ls_id, cache_key, cache_mgr, cache, cache->get_memory_hold(), published));
+  ASSERT_TRUE(published);
+  ASSERT_FALSE(cache->should_build_hgraph_from_storage());
   ASSERT_TRUE(cache->has_hgraph_index());
   EXPECT_EQ(first_count, cache->get_child_count(0));
   EXPECT_EQ(1, cache->get_child_count(nlist - 1));

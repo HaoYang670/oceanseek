@@ -13,8 +13,8 @@
 #include "share/rc/ob_tenant_base.h"
 #include "share/vector_index/ob_plugin_vector_index_service.h"
 #include "share/vector_index/quantization/ob_quantization_computer.h"
-#include "storage/access/ob_sstable_row_scanner.h"
 #include "storage/access/ob_sstable_row_multi_getter.h"
+#include "storage/access/ob_sstable_row_scanner.h"
 #include "storage/access/ob_store_row_iterator.h"
 #include "storage/access/ob_table_access_context.h"
 #include "storage/access/ob_table_access_param.h"
@@ -46,15 +46,6 @@ struct ObIvfCentroidInfoCmp
 };
 
 typedef ObBinaryHeap<ObIvfCentroidInfo, ObIvfCentroidInfoCmp, 16> ObIvfCentroidHeap;
-
-struct ObIvfCentroidGroupReader::ScanContext
-{
-  ObStorageDatum datums_[IVF_ROWKEY_COL_COUNT];
-  ObStorageDatum end_datums_[IVF_ROWKEY_COL_COUNT];
-  ObDatumRowkey key_;
-  ObDatumRowkey end_key_;
-  ObDatumRange range_;
-};
 
 struct ObIvfCentroidSelector
 {
@@ -595,41 +586,109 @@ void ObIvfCentroidGroupReader::ArrayCacheReadGuard::reset()
   }
 }
 
-int ObIvfCentroidGroupReader::open_centroid_scanner(
-    ObIvfSSTable &sstable,
-    const ObTableIterParam &iter_param,
-    ObTableAccessContext &access_ctx,
-    ScanContext &scan_ctx,
-    ObStoreRowIterator *&row_scanner)
+ObIvfCentroidScanner::ObIvfCentroidScanner()
+    : start_datums_(), end_datums_(), start_key_(), end_key_(), range_(),
+      row_desc_(), meta_(nullptr), ctx_(nullptr), scanner_(nullptr),
+      group_id_(0), saved_order_(0)
+{
+}
+
+ObIvfCentroidScanner::~ObIvfCentroidScanner()
+{
+  if (ctx_ != nullptr) {
+    ctx_->query_flag_.scan_order_ = saved_order_;
+    if (scanner_ != nullptr) {
+      scanner_->reuse();
+      if (ctx_->get_stmt_iter_pool() != nullptr) {
+        ctx_->get_stmt_iter_pool()->return_iter(scanner_);
+      } else {
+        scanner_->~ObStoreRowIterator();
+        FREE_TABLE_STORE_ROW_IETRATOR((*ctx_), scanner_);
+      }
+    }
+  }
+}
+
+int ObIvfCentroidScanner::open(ObIvfSSTable &table, const ObTableIterParam &param,
+    ObTableAccessContext &ctx, const ObIvfSSTableRowDesc &desc, int64_t group_id)
 {
   int ret = OB_SUCCESS;
-  scan_ctx.datums_[0].set_int(IVF_ROW_TYPE_CENTROID);
-  scan_ctx.datums_[1].set_int(centroid_group_id_);
-  scan_ctx.datums_[2].set_min();
-  scan_ctx.end_datums_[0].set_int(IVF_ROW_TYPE_CENTROID);
-  scan_ctx.end_datums_[1].set_int(centroid_group_id_);
-  scan_ctx.end_datums_[2].set_max();
-  if (OB_FAIL(scan_ctx.key_.assign(scan_ctx.datums_, ARRAYSIZEOF(scan_ctx.datums_)))) {
-    LOG_WARN("[DISK_BBQ] failed to assign centroid group start key", K(ret),
-        "sstable_key", sstable.get_key(), K_(centroid_group_id));
-  } else if (OB_FAIL(scan_ctx.end_key_.assign(
-      scan_ctx.end_datums_, ARRAYSIZEOF(scan_ctx.end_datums_)))) {
-    LOG_WARN("[DISK_BBQ] failed to assign centroid group end key", K(ret),
-        "sstable_key", sstable.get_key(), K_(centroid_group_id));
+  if (ctx_ != nullptr) {
+    ret = OB_INIT_TWICE;
+    LOG_WARN("IVF SSTable centroid scanner is already open", K(ret), K(group_id), K_(group_id));
+  } else if (!desc.is_valid() || group_id < 0) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid IVF SSTable centroid scan arguments", K(ret), K(group_id), K(desc), K(table.get_key()));
   } else {
-    scan_ctx.range_.set_start_key(scan_ctx.key_);
-    scan_ctx.range_.set_end_key(scan_ctx.end_key_);
-    scan_ctx.range_.set_left_closed();
-    scan_ctx.range_.set_right_closed();
-    access_ctx.query_flag_.scan_order_ = ObQueryFlag::Forward;
-    ALLOCATE_TABLE_STORE_ROW_IETRATOR(
-        access_ctx, ObSSTableRowScanner<>, row_scanner);
-    if (OB_FAIL(ret)) {
-      LOG_WARN("failed to allocate ivf centroid row scanner", K(ret));
-    } else if (OB_FAIL(row_scanner->init(
-        iter_param, access_ctx, &sstable, &scan_ctx.range_))) {
-      LOG_WARN("failed to open ivf centroid row scanner", K(ret),
-          K(iter_param), K(scan_ctx.range_));
+    start_datums_[IVF_ROWKEY_COL_TYPE].set_int(IVF_ROW_TYPE_CENTROID);
+    start_datums_[IVF_ROWKEY_COL_CID].set_int(group_id);
+    start_datums_[IVF_ROWKEY_COL_VID].set_min();
+    end_datums_[IVF_ROWKEY_COL_TYPE].set_int(IVF_ROW_TYPE_CENTROID);
+    end_datums_[IVF_ROWKEY_COL_CID].set_int(group_id);
+    end_datums_[IVF_ROWKEY_COL_VID].set_max();
+    if (OB_FAIL(start_key_.assign(start_datums_, ARRAYSIZEOF(start_datums_)))) {
+      LOG_WARN("failed to assign IVF centroid scan start key", K(ret), K(group_id), K(table.get_key()));
+    } else if (OB_FAIL(end_key_.assign(end_datums_, ARRAYSIZEOF(end_datums_)))) {
+      LOG_WARN("failed to assign IVF centroid scan end key", K(ret), K(group_id), K(table.get_key()));
+    } else {
+      range_.set_start_key(start_key_);
+      range_.set_end_key(end_key_);
+      range_.set_left_closed();
+      range_.set_right_closed();
+      ctx_ = &ctx;
+      saved_order_ = ctx.query_flag_.scan_order_;
+      ctx.query_flag_.scan_order_ = ObQueryFlag::Forward;
+      ALLOCATE_TABLE_STORE_ROW_IETRATOR(ctx, ObSSTableRowScanner<>, scanner_);
+      if (OB_FAIL(ret)) {
+        LOG_WARN("failed to allocate IVF centroid row scanner", K(ret), K(group_id), K(table.get_key()));
+      } else if (OB_FAIL(scanner_->init(param, ctx, &table, &range_))) {
+        LOG_WARN("failed to initialize IVF centroid row scanner", K(ret), K(group_id), K(table.get_key()), K_(range));
+      } else {
+        row_desc_ = desc;
+        meta_ = &table.get_ivf_meta();
+        group_id_ = group_id;
+      }
+    }
+  }
+  return ret;
+}
+
+int ObIvfCentroidScanner::get_next(int64_t &cid, const float *&vector, uint32_t &child_count)
+{
+  int ret = OB_SUCCESS;
+  const ObDatumRow *row = nullptr;
+  if (meta_ == nullptr) {
+    ret = OB_NOT_INIT;
+    LOG_WARN("IVF SSTable centroid scanner is not open", K(ret), K_(group_id));
+  } else if (OB_FAIL(scanner_->get_next_row(row))) {
+    if (OB_ITER_END != ret) {
+      LOG_WARN("failed to fetch IVF SSTable centroid row", K(ret), K_(group_id));
+    }
+  } else if (OB_ISNULL(row) || OB_ISNULL(row->storage_datums_) || !row_desc_.is_valid_for_row(row->count_)) {
+    ret = OB_INVALID_DATA;
+    LOG_WARN("invalid IVF SSTable centroid row shape", K(ret), K_(group_id), K_(row_desc),
+             "column_count", row == nullptr ? 0 : row->count_);
+  } else {
+    const auto &group_datum = row->storage_datums_[row_desc_.centroid_id_col_idx_];
+    const auto &cid_datum = row->storage_datums_[row_desc_.vector_id_col_idx_];
+    const auto &payload = row->storage_datums_[row_desc_.payload_col_idx_];
+    int64_t group = 0;
+    if (group_datum.is_null() || OB_ISNULL(group_datum.ptr_) || group_datum.len_ != sizeof(int64_t)
+        || cid_datum.is_null() || OB_ISNULL(cid_datum.ptr_) || cid_datum.len_ != sizeof(int64_t)
+        || payload.is_null() || OB_ISNULL(payload.ptr_)
+        || payload.len_ < ObIvfCentroidPayload::get_size(meta_->dim_)) {
+      ret = OB_INVALID_DATA;
+      LOG_WARN("invalid IVF SSTable centroid row fields", K(ret), K_(group_id), K(meta_->dim_),
+               K(group_datum.len_), K(cid_datum.len_), K(payload.len_));
+    } else if (OB_FAIL(meta_->decode_centroid_key(group_datum.get_int(), cid_datum.get_int(), cid, group))) {
+      LOG_WARN("failed to decode IVF SSTable centroid key", K(ret), K_(group_id),
+               "stored_group_id", group_datum.get_int(), "stored_cid", cid_datum.get_int());
+    } else if (group != group_id_) {
+      ret = OB_INVALID_DATA;
+      LOG_WARN("IVF SSTable centroid belongs to an unexpected group", K(ret), K_(group_id), K(group), K(cid));
+    } else if (OB_FAIL(ObIvfCentroidPayload::decode(payload.get_string(), meta_->dim_, vector, child_count))) {
+      LOG_WARN("failed to decode IVF SSTable centroid payload", K(ret), K(group), K(cid),
+               K(meta_->dim_), K(payload.len_));
     }
   }
   return ret;
@@ -718,8 +777,15 @@ int ObIvfCentroidGroupReader::prepare_array_cache_build(
         // Another query owns this TableKey build. Do not reserve memory and do
         // not wait for it; the current query keeps the SSTable fallback.
         cent_cache = nullptr;
+      } else if (centroid_group_id_ == 0 && expected_center_count_ == meta.root_centroid_count()
+                 && cent_cache->request_storage_hgraph(meta)) {
+        LOG_INFO("[DISK_BBQ] defer large root centroid ARRAY to storage HGraph build",
+                 K(cache_key), K_(expected_center_count), K(meta.dim_));
       } else if ((centroid_group_id_ > 0 && OB_FAIL(cent_cache->attach_parent_cache(parent_guard)))
                  || !controller.try_reserve(estimate)) {
+        if (OB_SUCC(ret)) {
+          LOG_DEBUG("defer IVF SSTable centroid ARRAY by cache admission", K(cache_key), K(estimate));
+        }
         bool erased = false;
         uint64_t registered_hold = 0;
         const int erase_ret = service->try_erase_ivf_sstable_cache(
@@ -763,10 +829,7 @@ int ObIvfCentroidGroupReader::build_array_cache(
   int ret = OB_SUCCESS;
   const int64_t dim = sstable.get_ivf_meta().dim_;
   int64_t row_count = 0;
-  ScanContext scan_ctx;
-  ObStoreRowIterator *row_scanner = nullptr;
-  const ObDatumRow *row = nullptr;
-  const auto original_scan_order = access_ctx.query_flag_.scan_order_;
+  ObIvfCentroidScanner scanner;
   {
     common::RWLock::WLockGuard cache_guard(cent_cache.get_lock());
     if (!cent_cache.is_writing()) {
@@ -780,58 +843,23 @@ int ObIvfCentroidGroupReader::build_array_cache(
     } else if (centroid_group_id_ == 0 && meta_.is_hierarchical()
         && OB_FAIL(cent_cache.init_shared_leaves(meta_.centroid_count_, meta_.leaf_cid_base()))) {
       LOG_WARN("[DISK_BBQ] failed to initialize shared leaf directory", K(ret), K(meta_));
-    } else if (OB_FAIL(open_centroid_scanner(
-                   sstable, iter_param, access_ctx, scan_ctx, row_scanner))) {
-      LOG_WARN("failed to open centroid scanner for ARRAY cache", KR(ret));
+    } else if (OB_FAIL(scanner.open(sstable, iter_param, access_ctx, row_desc, centroid_group_id_))) {
+      LOG_WARN("failed to open centroid scanner for ARRAY cache", K(ret));
     }
-    // Cache construction must stop at the same boundary as a storage query.
     while (OB_SUCC(ret) && row_count < expected_center_count_) {
-      row = nullptr;
-      const int next_ret = row_scanner->get_next_row(row);
-      if (OB_ITER_END == next_ret) {
+      int64_t cid = 0;
+      const float *vector = nullptr;
+      uint32_t children = 0;
+      if (OB_FAIL(scanner.get_next(cid, vector, children))) {
+        if (ret == OB_ITER_END) { ret = OB_SUCCESS; }
         break;
-      } else if (OB_SUCCESS != next_ret) {
-        ret = next_ret;
-        LOG_WARN("failed to scan centroid for ARRAY cache", KR(ret), K(row_count));
-      } else if (OB_ISNULL(row)) {
+      } else if (centroid_group_id_ == 0 && cid != row_count + 1) {
         ret = OB_INVALID_DATA;
-        LOG_WARN("IVF SSTable centroid scanner returned null row",
-                 KR(ret), K(row_count));
+        LOG_WARN("invalid IVF SSTable root centroid order", K(ret), K(cid), K(row_count), K(sstable.get_key()));
+      } else if (OB_FAIL(cent_cache.write_entry(row_count, cid, vector, children, &cache_reservation))) {
+        LOG_WARN("failed to load centroid cache entry", K(ret), K(cid), K(row_count), K(sstable.get_key()));
       } else {
-        const ObStorageDatum &cid_datum =
-            row->storage_datums_[row_desc.centroid_id_col_idx_];
-        const ObStorageDatum &vid_datum =
-            row->storage_datums_[row_desc.vector_id_col_idx_];
-        const ObStorageDatum &payload_datum =
-            row->storage_datums_[row_desc.payload_col_idx_];
-        if (cid_datum.is_null() || OB_ISNULL(cid_datum.ptr_)
-            || cid_datum.len_ != sizeof(int64_t)
-            || vid_datum.is_null() || OB_ISNULL(vid_datum.ptr_)
-            || vid_datum.len_ != sizeof(int64_t)
-            || payload_datum.is_null() || OB_ISNULL(payload_datum.ptr_)
-            || payload_datum.len_ < ObIvfCentroidPayload::get_size(dim)) {
-          ret = OB_INVALID_DATA;
-          LOG_WARN("invalid centroid row for ARRAY cache", KR(ret), K(row_count), KPC(row));
-        } else {
-          int64_t cid = 0, group = 0;
-          uint32_t children = 0;
-          const float *vector = nullptr;
-          if (OB_FAIL(meta_.decode_centroid_key(cid_datum.get_int(), vid_datum.get_int(), cid, group))) {
-            LOG_WARN("[DISK_BBQ] failed to decode centroid key for cache", K(ret), K(row_count), K_(centroid_group_id),
-                "sstable_key", sstable.get_key());
-          } else if (group != centroid_group_id_ || (group == 0 && cid != row_count + 1)) {
-            ret = OB_INVALID_DATA;
-            LOG_WARN("[DISK_BBQ] centroid key does not match cache group", KR(ret),
-                "sstable_key", sstable.get_key(), K_(centroid_group_id), K(group), K(cid), K(row_count));
-          } else if (OB_FAIL(ObIvfCentroidPayload::decode(payload_datum.get_string(), dim, vector, children))) {
-            LOG_WARN("[DISK_BBQ] failed to decode centroid payload for cache", K(ret), K(cid), K(group), K(row_count));
-          } else if (OB_FAIL(cent_cache.write_entry(row_count, cid, vector, children, &cache_reservation))) {
-            LOG_WARN("[DISK_BBQ] failed to load centroid cache entry", KR(ret),
-                "sstable_key", sstable.get_key(), K(cid), K(group), "slot", row_count);
-          } else {
-            ++row_count;
-          }
-        }
+        ++row_count;
       }
     }
     if (OB_SUCC(ret)
@@ -844,16 +872,6 @@ int ObIvfCentroidGroupReader::build_array_cache(
     }
   }
 
-  access_ctx.query_flag_.scan_order_ = original_scan_order;
-  if (OB_NOT_NULL(row_scanner)) {
-    row_scanner->reuse();
-    if (OB_NOT_NULL(access_ctx.get_stmt_iter_pool())) {
-      access_ctx.get_stmt_iter_pool()->return_iter(row_scanner);
-    } else {
-      row_scanner->~ObStoreRowIterator();
-      FREE_TABLE_STORE_ROW_IETRATOR(access_ctx, row_scanner);
-    }
-  }
   return ret;
 }
 
@@ -868,14 +886,15 @@ bool ObIvfCentroidGroupReader::finish_array_cache_build(
   bool private_ready = false;
   share::ObPluginVectorIndexService *service = MTL(share::ObPluginVectorIndexService *);
   share::ObIvfCacheMgr *cache_mgr = cache_mgr_guard_.get_ivf_cache_mgr();
-  if (OB_NOT_NULL(service) && cache_reservation > 0) {
+  const bool storage_pending = cent_cache != nullptr && cent_cache->should_build_hgraph_from_storage();
+  if (OB_NOT_NULL(service) && (cache_reservation > 0 || storage_pending)) {
     if (OB_NOT_NULL(cent_cache)) {
       // Transfer the remaining reservation to actual ownership in one admission
       // decision, including failed builds and private query fallbacks.
       cent_cache->register_memory_once(cent_cache->get_memory_hold(),
           &service->get_ivf_sstable_cache_controller(), &cache_reservation);
     }
-    if (OB_SUCCESS == build_ret && OB_NOT_NULL(cent_cache)
+    if (!storage_pending && OB_SUCCESS == build_ret && OB_NOT_NULL(cent_cache)
         && OB_NOT_NULL(cache_mgr)
         && cent_cache->get_count() == cent_cache->get_capacity()) {
       const uint64_t hold = cent_cache->get_memory_hold();
@@ -886,17 +905,18 @@ bool ObIvfCentroidGroupReader::finish_array_cache_build(
                      K(publish_ret), K(ls_id), K(cache_key));
       }
     }
-    if (published && cent_cache->can_build_hgraph()) {
+    if (storage_pending || (published && cent_cache->can_build_hgraph(cent_cache->get_count()))) {
       const int enqueue_ret = service->enqueue_ivf_sstable_hgraph_build(
           ls_id, cache_key);
       if (OB_SUCCESS != enqueue_ret) {
-        // ARRAY is already published and remains fully queryable. A pending
-        // enqueue failure only disables the optional graph acceleration.
         LOG_WARN_RET(enqueue_ret, "failed to enqueue IVF SSTable HGraph build",
                      K(enqueue_ret), K(ls_id), K(cache_key));
       }
     }
-    if (!published) {
+    if (storage_pending) {
+      cent_cache->touch();
+      cache_mgr_guard_.reset();
+    } else if (!published) {
       bool erased = false;
       uint64_t registered_hold = 0;
       if (OB_NOT_NULL(cache_mgr) && OB_NOT_NULL(cent_cache)
@@ -1042,6 +1062,13 @@ int ObIvfCentroidGroupReader::try_open_cache(
     LOG_WARN("IVF SSTable cache manager returned null centroid cache",
              KR(ret), K(ls_id), K(cache_key));
   } else if (!cache->is_completed()) {
+    // The worker also removes placeholders that have lost build eligibility.
+    if (cache->is_memory_registered() && cache->should_build_hgraph_from_storage()) {
+      const int enqueue_ret = service->enqueue_ivf_sstable_hgraph_build(ls_id, cache_key);
+      if (enqueue_ret != OB_SUCCESS) {
+        LOG_WARN_RET(enqueue_ret, "failed to re-enqueue storage-backed HGraph build", K(cache_key));
+      }
+    }
     cache_mgr_guard_.reset();
   } else if (OB_FAIL(bind_cache(*cache, *cache_mgr))) {
     LOG_WARN("failed to search completed IVF SSTable centroid cache",
@@ -1051,7 +1078,7 @@ int ObIvfCentroidGroupReader::try_open_cache(
     cache_hit_ = true;
     shared_cache_ = true;
     if (cache->is_memory_registered()
-        && cache->can_build_hgraph()
+        && cache->can_build_hgraph(cache->get_count())
         && !cache->has_hgraph_index()) {
       const int tmp_ret = service->enqueue_ivf_sstable_hgraph_build(
           ls_id, cache_key);
@@ -1109,8 +1136,8 @@ int ObIvfCentroidGroupReader::open(const ObIvfKnnSearchParam &query_param,
         LOG_WARN("failed to prepare IVF SSTable ARRAY cache, use SSTable",
                  K(prepare_ret), K(query_param));
       } else if (OB_NOT_NULL(cent_cache)) {
-        const int build_ret = build_array_cache(
-            sstable, iter_param, access_ctx, row_desc, *cent_cache, cache_reservation);
+        const int build_ret = cent_cache->should_build_hgraph_from_storage() ? OB_SUCCESS
+            : build_array_cache(sstable, iter_param, access_ctx, row_desc, *cent_cache, cache_reservation);
         const bool published = finish_array_cache_build(
             build_ret, cache_ls_id, cache_key, cache_reservation, cent_cache);
         if (OB_SUCCESS != build_ret) {
@@ -1174,59 +1201,30 @@ int ObIvfCentroidGroupReader::scan_centroids(ObIvfSSTable &table,
       }
     }
   } else {
-    ScanContext scan;
-    ObStoreRowIterator *scanner = nullptr;
-    const auto saved_order = ctx.query_flag_.scan_order_;
+    ObIvfCentroidScanner scanner;
     int64_t rows = 0;
     const int64_t limit = expected_center_count_ > 0 ? expected_center_count_ : INT64_MAX;
-    if (OB_FAIL(open_centroid_scanner(table, iter_param, ctx, scan, scanner))) {
-      LOG_WARN("[DISK_BBQ] failed to open centroid group scan", K(ret), K_(centroid_group_id));
+    if (OB_FAIL(scanner.open(table, iter_param, ctx, row_desc, centroid_group_id_))) {
+      LOG_WARN("failed to open centroid group scan", K(ret), K_(centroid_group_id));
     }
     // Physical rows include SOAR copies, even when the consumer skips them.
     while (OB_SUCC(ret) && rows < limit) {
-      const ObDatumRow *row = nullptr;
-      if (OB_FAIL(scanner->get_next_row(row))) {
+      ObIvfCentroidInfo item;
+      item.dim_ = meta_.dim_;
+      item.parent_id_ = centroid_group_id_;
+      if (OB_FAIL(scanner.get_next(item.cid_, item.data_, item.child_count_))) {
         if (ret == OB_ITER_END) { ret = OB_SUCCESS; }
-        else { LOG_WARN("[DISK_BBQ] failed to read centroid group row", K(ret), K(rows)); }
         break;
-      } else if (row == nullptr) {
-        ret = OB_INVALID_DATA;
-        LOG_WARN("[DISK_BBQ] null centroid group row", K(ret), K(rows));
+      } else if (OB_FAIL(visitor(item))) {
+        LOG_WARN("failed to consume stored centroid", K(ret), K(item.cid_));
       } else {
-        const auto &cid = row->storage_datums_[row_desc.centroid_id_col_idx_];
-        const auto &vid = row->storage_datums_[row_desc.vector_id_col_idx_];
-        const auto &payload = row->storage_datums_[row_desc.payload_col_idx_];
-        ObIvfCentroidInfo item;
-        item.dim_ = meta_.dim_;
-        if (cid.is_null() || cid.ptr_ == nullptr || cid.len_ != sizeof(int64_t)
-            || vid.is_null() || vid.ptr_ == nullptr || vid.len_ != sizeof(int64_t)
-            || payload.is_null() || payload.ptr_ == nullptr
-            || payload.len_ < ObIvfCentroidPayload::get_size(meta_.dim_)) {
-          ret = OB_INVALID_DATA;
-          LOG_WARN("[DISK_BBQ] invalid centroid group datum", K(ret), K(rows), KPC(row));
-        } else if (OB_FAIL(meta_.decode_centroid_key(cid.get_int(), vid.get_int(), item.cid_, item.parent_id_))) {
-          LOG_WARN("[DISK_BBQ] failed to decode centroid group key", K(ret), K(rows));
-        } else if (item.parent_id_ != centroid_group_id_) {
-          ret = OB_INVALID_DATA;
-          LOG_WARN("[DISK_BBQ] centroid belongs to another group", K(ret), K(item), K_(centroid_group_id));
-        } else if (OB_FAIL(ObIvfCentroidPayload::decode(
-            payload.get_string(), meta_.dim_, item.data_, item.child_count_))) {
-          LOG_WARN("[DISK_BBQ] failed to decode centroid group payload", K(ret), K(rows));
-        } else if (OB_FAIL(visitor(item))) {
-          LOG_WARN("[DISK_BBQ] failed to consume stored centroid", K(ret), K(item.cid_));
-        } else { ++rows; }
+        ++rows;
       }
     }
     if (OB_SUCC(ret) && expected_center_count_ > 0 && rows != expected_center_count_) {
       ret = OB_INVALID_DATA;
       LOG_WARN("[DISK_BBQ] centroid group ended before expected row count", K(ret), K(rows),
           K_(expected_center_count), K_(centroid_group_id));
-    }
-    ctx.query_flag_.scan_order_ = saved_order;
-    if (scanner != nullptr) {
-      scanner->reuse();
-      if (ctx.get_stmt_iter_pool() != nullptr) { ctx.get_stmt_iter_pool()->return_iter(scanner); }
-      else { scanner->~ObStoreRowIterator(); FREE_TABLE_STORE_ROW_IETRATOR(ctx, scanner); }
     }
     LOG_TRACE("IVF centroid storage resource sample", K(ret), K_(centroid_group_id),
         "row_count", rows, "dimension", meta_.dim_);

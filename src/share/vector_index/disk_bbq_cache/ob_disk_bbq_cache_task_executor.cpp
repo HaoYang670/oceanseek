@@ -9,6 +9,7 @@
 #include "share/vector_index/disk_bbq_cache/ob_disk_bbq_cache_task_executor.h"
 #include "share/vector_index/disk_bbq_cache/ob_disk_bbq_cache_task.h"
 #include "share/vector_index/ob_plugin_vector_index_service.h"
+#include "storage/blocksstable/vector_index/ob_ivf_sstable.h"
 #include "storage/ls/ob_ls.h"
 
 namespace oceanbase
@@ -177,9 +178,15 @@ int ObDiskBBQCacheTaskExecutor::load_task(uint64_t &task_trace_base_num)
       ret = OB_ERR_UNEXPECTED;
       LOG_WARN("invalid null DiskBBQ cache manager", KR(ret), K(cache_key));
     } else {
+      const auto &controller = vector_index_service_->get_ivf_sstable_cache_controller();
+      const bool pending_root = cache_key.get_group_id() == 0
+          && index_ls_mgr->has_ivf_sstable_hgraph_pending(cache_key);
+      const bool cleanup_only = pending_root && controller.is_admission_closed();
+      storage::ObTabletHandle tablet_handle;
+      storage::ObTableHandleV2 table_handle;
       bool exists = false;
-      if (OB_FAIL(ObDiskBBQCacheTaskUtil::check_sstable_exists(
-              *ls, cache_key, exists))) {
+      if (OB_FAIL(ObDiskBBQCacheTaskUtil::check_sstable_exists(*ls, cache_key, exists,
+              cleanup_only ? &tablet_handle : nullptr, cleanup_only ? &table_handle : nullptr))) {
         LOG_WARN("failed to validate DiskBBQ cache", KR(ret), K(cache_key));
       } else if (!exists) {
         if (OB_FAIL(add_task_ctx_(
@@ -189,14 +196,35 @@ int ObDiskBBQCacheTaskExecutor::load_task(uint64_t &task_trace_base_num)
           LOG_WARN("failed to generate DiskBBQ cache clean task",
                    KR(ret), K(cache_key));
         }
-      } else if (cache_key.get_group_id() == 0
-                 && !vector_index_service_->get_ivf_sstable_cache_controller().is_admission_closed()
-                 && index_ls_mgr->has_ivf_sstable_hgraph_pending(cache_key)
-                 && OB_FAIL(add_task_ctx_(
-                        *index_ls_mgr, cache_key.get_tablet_id(), cache_mgr->get_table_id(),
-                        OB_VECTOR_ASYNC_DISK_BBQ_HGRAPH_BUILD,
-                        task_trace_base_num, task_status_array))) {
-        LOG_WARN("failed to generate DiskBBQ HGraph task", KR(ret), K(cache_key));
+      } else if (pending_root) {
+        bool schedule = !cleanup_only;
+        if (cleanup_only) {
+          ObIvfSSTableCentCache *cache = nullptr;
+          const int cache_ret = cache_mgr->get_cache_node<ObIvfSSTableCentCache>(IVF_SSTABLE_CENTROID_CACHE, cache);
+          if (OB_HASH_NOT_EXIST != cache_ret && OB_ENTRY_NOT_EXIST != cache_ret
+              && (OB_SUCCESS != cache_ret || cache == nullptr)) {
+            LOG_WARN("failed to inspect DiskBBQ fallback cache for cleanup", K(cache_ret), K(cache_key), KP(cache));
+          } else if (OB_SUCCESS == cache_ret && cache != nullptr && cache->should_build_hgraph_from_storage()
+              && cache->is_memory_registered() && !cache->is_hgraph_building()) {
+            blocksstable::ObSSTable *sstable = nullptr;
+            if (!controller.is_cache_enabled() || 0 == controller.get_limit()) {
+              schedule = true;
+            } else {
+              const int table_ret = table_handle.get_sstable(sstable);
+              if (OB_SUCCESS != table_ret || sstable == nullptr || !sstable->is_ivf_sstable()) {
+                LOG_WARN("failed to inspect DiskBBQ fallback SSTable for cleanup", K(table_ret), K(cache_key), KP(sstable));
+              } else {
+                const auto &meta = static_cast<blocksstable::ObIvfSSTable *>(sstable)->get_ivf_meta();
+                schedule = !cache->can_build_hgraph(meta.root_centroid_count());
+              }
+            }
+          }
+        }
+        if (schedule && OB_FAIL(add_task_ctx_(
+                *index_ls_mgr, cache_key.get_tablet_id(), cache_mgr->get_table_id(),
+                OB_VECTOR_ASYNC_DISK_BBQ_HGRAPH_BUILD, task_trace_base_num, task_status_array))) {
+          LOG_WARN("failed to generate DiskBBQ HGraph task", KR(ret), K(cache_key));
+        }
       }
     }
   }

@@ -10,6 +10,9 @@
 #include "lib/time/ob_time_utility.h"
 #include "share/vector_index/ob_plugin_vector_index_service.h"
 #include "share/vector_index/ob_vector_index_util.h"
+#include "storage/access/ob_table_read_info.h"
+#include "storage/blocksstable/vector_index/ob_ivf_sstable.h"
+#include "storage/ob_storage_schema.h"
 #include "storage/ls/ob_ls.h"
 #include "storage/tablet/ob_tablet.h"
 
@@ -21,11 +24,15 @@ namespace share
 int ObDiskBBQCacheTaskUtil::check_sstable_exists(
     storage::ObLS &ls,
     const ObIvfCacheMgrKey &cache_key,
-    bool &exists)
+    bool &exists,
+    storage::ObTabletHandle *out_tablet,
+    storage::ObTableHandleV2 *out_table)
 {
   int ret = OB_SUCCESS;
-  storage::ObTabletHandle tablet_handle;
-  storage::ObTableHandleV2 table_handle;
+  storage::ObTabletHandle local_tablet;
+  storage::ObTableHandleV2 local_table;
+  auto &tablet_handle = out_tablet != nullptr ? *out_tablet : local_tablet;
+  auto &table_handle = out_table != nullptr ? *out_table : local_table;
   exists = false;
   if (!cache_key.is_sstable_key()) {
     ret = OB_INVALID_ARGUMENT;
@@ -127,18 +134,55 @@ int ObDiskBBQCacheAsyncTask::clean_invalid_caches_()
   return ret;
 }
 
+int ObDiskBBQCacheAsyncTask::build_hgraph_from_storage_(
+    const storage::ObTablet &tablet, blocksstable::ObIvfSSTable &table,
+    uint64_t table_id, ObIvfSSTableCentCache &cache, const ObVectorIndexParam &param)
+{
+  int ret = OB_SUCCESS;
+  ObArenaAllocator arena(ObMemAttr(MTL_ID(), "DiskBBQAsyncHG", ObCtxIds::VECTOR_CTX_ID));
+  storage::ObStorageSchema *storage_schema = nullptr;
+  ObSEArray<schema::ObColDesc, 8> columns;
+  storage::ObRowkeyReadInfo read_info;
+  int64_t stored_cols = 0;
+  if (OB_FAIL(tablet.load_storage_schema(arena, storage_schema))) {
+    LOG_WARN("failed to load storage schema for DiskBBQ HGraph", K(ret), K(table.get_key()));
+  } else if (OB_ISNULL(storage_schema)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("missing storage schema for DiskBBQ HGraph", K(ret), K(table.get_key()));
+  } else if (OB_FAIL(storage_schema->get_store_column_count(stored_cols, true /* full_col */))) {
+    LOG_WARN("failed to count stored columns for DiskBBQ HGraph", K(ret), K(table.get_key()));
+  } else if (OB_FAIL(storage_schema->get_multi_version_column_descs(columns))) {
+    LOG_WARN("failed to get multiversion columns for DiskBBQ HGraph", K(ret), K(table.get_key()));
+  } else if (OB_FAIL(read_info.init(arena, stored_cols, storage_schema->get_rowkey_column_num(),
+      storage_schema->is_oracle_mode(), columns))) {
+    LOG_WARN("failed to initialize SSTable read info for DiskBBQ HGraph",
+             K(ret), K(table.get_key()), K(stored_cols), "column_count", columns.count());
+  } else {
+    ObIvfSSTableCentCache::StorageGraphSource source{table, read_info, ls_id_, table_id, ctx_};
+    ret = cache.build_sstable_hgraph(param, &source);
+  }
+  if (storage_schema != nullptr) { storage_schema->~ObStorageSchema(); }
+  return ret;
+}
+
 int ObDiskBBQCacheAsyncTask::build_one_hgraph_(
     ObIvfCacheMgr &cache_mgr,
     ObIvfSSTableCentCache &cache,
-    bool &built)
+    const storage::ObTablet &tablet,
+    blocksstable::ObIvfSSTable &table,
+    bool from_storage,
+    bool &built,
+    bool &discard_cache)
 {
   int ret = OB_SUCCESS;
-  uint64_t reservation = 0;
+  uint64_t storage_memory = 0;
+  discard_cache = false;
   built = false;
   ObPluginVectorIndexService *service = MTL(ObPluginVectorIndexService *);
   ObVectorIndexParam hgraph_param = cache_mgr.get_vec_param();
-  hgraph_param.nlist_ = cache.get_count();
-  hgraph_param.dim_ = cache.get_cent_vec_dim();
+  const auto &meta = table.get_ivf_meta();
+  hgraph_param.nlist_ = from_storage ? meta.root_centroid_count() : cache.get_count();
+  hgraph_param.dim_ = from_storage ? meta.dim_ : cache.get_cent_vec_dim();
   hgraph_param.type_ = VIAT_HGRAPH;
   hgraph_param.lib_ = VIAL_VSAG;
   hgraph_param.m_ = 16;
@@ -152,29 +196,34 @@ int ObDiskBBQCacheAsyncTask::build_one_hgraph_(
   if (OB_ISNULL(service) || OB_ISNULL(vec_idx_mgr_)) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("vector index service or manager is null for DiskBBQ HGraph build", KR(ret), KP(service), KP_(vec_idx_mgr));
+  } else if (service->get_ivf_sstable_cache_controller().is_admission_closed()) {
+    const auto &controller = service->get_ivf_sstable_cache_controller();
+    discard_cache = from_storage && (!controller.is_cache_enabled() || 0 == controller.get_limit());
+  } else if (from_storage && OB_FAIL(ObIvfSSTableCentCache::estimate_storage_hgraph_extra_memory(
+                 meta, storage_memory))) {
   } else if (OB_FAIL(ObVectorIndexUtil::estimate_hgraph_memory_for_ivf_centers(
                  hgraph_param, estimated))) {
     LOG_WARN("failed to estimate DiskBBQ HGraph memory", KR(ret), K(hgraph_param));
-  }
-
-  reservation = estimated > 0 ? static_cast<uint64_t>(estimated) : 0;
-  if (OB_FAIL(ret)) {
-  } else if (0 == reservation) {
+  } else if (estimated <= 0) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("invalid DiskBBQ HGraph memory estimate", KR(ret), K(hgraph_param));
   } else {
+    uint64_t reservation = static_cast<uint64_t>(estimated) + storage_memory;
     ObIvfSSTableCacheController &controller =
         service->get_ivf_sstable_cache_controller();
     if (!controller.try_reserve(reservation)) {
-      reservation = 0;
-      LOG_DEBUG("defer DiskBBQ HGraph build by cache admission",
-                K(hgraph_param), K(controller));
+      discard_cache = from_storage && reservation > controller.get_limit();
+      LOG_DEBUG("DiskBBQ HGraph build rejected by cache admission",
+                K(hgraph_param), K(reservation), K(discard_cache), K(controller));
     } else {
-      if (OB_FAIL(cache.build_sstable_hgraph(hgraph_param))) {
+      if (OB_FAIL(from_storage ? build_hgraph_from_storage_(tablet, table,
+              static_cast<uint64_t>(cache_mgr.get_table_id()), cache, hgraph_param)
+                              : cache.build_sstable_hgraph(hgraph_param))) {
         LOG_WARN("failed to build DiskBBQ centroid HGraph", KR(ret), K(hgraph_param));
       } else {
         // The dynamic threshold may have changed after task admission.
         built = cache.has_hgraph_index();
+        discard_cache = from_storage && !built;
       }
       const uint64_t new_hold = cache.get_memory_hold();
       // The task guard keeps this cache alive even after map removal. Its graph
@@ -186,10 +235,23 @@ int ObDiskBBQCacheAsyncTask::build_one_hgraph_(
             K(new_hold), K(reservation));
         if (OB_SUCC(ret)) { ret = OB_ERR_UNEXPECTED; }
       }
-    }
-    if (reservation > 0) {
-      controller.release_reservation(reservation);
-      reservation = 0;
+      if (OB_SUCC(ret) && built && from_storage) {
+        built = false;
+        CHECK_TASK_CANCELLED(ret, ctx_);
+        if (OB_FAIL(ret)) {
+        } else if (!cache.can_build_hgraph(meta.root_centroid_count())) {
+          discard_cache = true;
+        } else {
+          if (OB_FAIL(service->try_publish_ivf_sstable_cache(ls_id_, cache_mgr.get_cache_mgr_key(),
+                  &cache_mgr, &cache, new_hold, built))) {
+            LOG_WARN("failed to publish storage-built DiskBBQ HGraph",
+                     K(ret), K_(ls_id), K(cache_mgr.get_cache_mgr_key()), K(new_hold));
+          }
+        }
+      }
+      if (reservation > 0) {
+        controller.release_reservation(reservation);
+      }
     }
   }
   return ret;
@@ -201,7 +263,12 @@ int ObDiskBBQCacheAsyncTask::process_one_hgraph_(
   int ret = OB_SUCCESS;
   bool exists = false;
   bool erase_pending = false;
-  bool can_build = false;
+  bool discard_cache = false;
+  bool started = false;
+  storage::ObTabletHandle tablet_handle;
+  storage::ObTableHandleV2 table_handle;
+  bool from_storage = false;
+  blocksstable::ObSSTable *sstable = nullptr;
   storage::ObLS *ls = OB_ISNULL(ctx_) ? nullptr : ctx_->get_ls();
   ObIvfCacheMgrGuard cache_mgr_guard;
   ObIvfCacheMgr *cache_mgr = nullptr;
@@ -211,11 +278,17 @@ int ObDiskBBQCacheAsyncTask::process_one_hgraph_(
     LOG_WARN("invalid DiskBBQ HGraph task state", KR(ret), K(cache_key));
   } else if (!vec_idx_mgr_->has_ivf_sstable_hgraph_pending(cache_key)) {
   } else if (OB_FAIL(ObDiskBBQCacheTaskUtil::check_sstable_exists(
-                 *ls, cache_key, exists))) {
-    LOG_WARN("failed to validate DiskBBQ HGraph cache", KR(ret), K(cache_key));
+                 *ls, cache_key, exists, &tablet_handle, &table_handle))) {
+    LOG_WARN("failed to validate DiskBBQ HGraph cache", K(ret), K(cache_key));
   } else if (!exists) {
     erase_pending = true;
+  } else if (OB_FAIL(table_handle.get_sstable(sstable))) {
+    LOG_WARN("failed to read DiskBBQ HGraph SSTable", K(ret), K(cache_key));
+  } else if (OB_ISNULL(sstable) || !sstable->is_ivf_sstable()) {
+    ret = OB_INVALID_DATA;
+    LOG_WARN("invalid DiskBBQ HGraph SSTable", K(ret), K(cache_key));
   } else {
+    const auto &meta = static_cast<blocksstable::ObIvfSSTable *>(sstable)->get_ivf_meta();
     const int tmp_ret = vec_idx_mgr_->get_ivf_cache_mgr_guard(
         cache_key, cache_mgr_guard);
     if (OB_HASH_NOT_EXIST == tmp_ret || OB_ENTRY_NOT_EXIST == tmp_ret) {
@@ -242,37 +315,57 @@ int ObDiskBBQCacheAsyncTask::process_one_hgraph_(
         LOG_WARN("DiskBBQ HGraph cache is null", KR(ret), K(cache_key));
       } else {
         common::RWLock::RLockGuard cache_guard(cache->get_lock());
-        if (!cache->is_completed() || !cache->is_memory_registered()) {
-          // Do not let an older task erase the pending marker of a replacement
-          // cache generation that is still being published.
-        } else if (cache->has_hgraph_index() || !cache->can_build_hgraph()) {
-          erase_pending = true;
-        } else if (OB_ISNULL(cache->get_centroids())) {
+        from_storage = cache->should_build_hgraph_from_storage();
+        const bool source_ready = from_storage ? cache->is_writing() : cache->is_completed();
+        if (!source_ready || !cache->is_memory_registered() || cache->is_hgraph_building()) {
+          // A replacement can still be loading its ARRAY. Leave its pending key intact.
+        } else if (cache->has_hgraph_index() || !cache->can_build_hgraph(
+                       from_storage ? meta.root_centroid_count() : cache->get_count())) {
+          discard_cache = from_storage;
+          erase_pending = !from_storage;
+        } else if (!from_storage && OB_ISNULL(cache->get_centroids())) {
           ret = OB_ERR_UNEXPECTED;
           LOG_WARN("DiskBBQ ARRAY cache is null before HGraph build",
                    KR(ret), K(cache_key));
         } else {
-          can_build = true;
+          started = cache->try_start_hgraph_build();
         }
       }
     }
   }
 
-  if (OB_SUCC(ret) && can_build && cache->try_start_hgraph_build()) {
+  if (started) {
     bool built = false;
     const int64_t started_at = ObTimeUtility::current_time();
-    ret = build_one_hgraph_(*cache_mgr, *cache, built);
+    ret = build_one_hgraph_(*cache_mgr, *cache, *tablet_handle.get_obj(),
+        *static_cast<blocksstable::ObIvfSSTable *>(sstable), from_storage, built, discard_cache);
+    if (from_storage && !built
+        && (OB_CANCELED == ret || OB_INVALID_DATA == ret || OB_SIZE_OVERFLOW == ret || cache->has_hgraph_index())) {
+      discard_cache = true;
+    }
     cache->finish_hgraph_build();
     if (OB_SUCC(ret) && built) {
       const int64_t elapsed_us = ObTimeUtility::current_time() - started_at;
       LOG_INFO("DiskBBQ centroid HGraph cache built", K(cache_key), K(elapsed_us),
           "centroid_count", cache->get_count(), "registered_hold", cache->get_registered_hold());
     }
-    erase_pending = built;
+    erase_pending = erase_pending || built;
   }
-  if (OB_SUCC(ret) && erase_pending
-      && OB_FAIL(vec_idx_mgr_->try_erase_ivf_sstable_hgraph_pending(cache_key, cache_mgr, cache))) {
-    LOG_WARN("failed to erase DiskBBQ HGraph pending key", KR(ret), K(cache_key));
+  if (discard_cache) {
+    bool erased = false;
+    uint64_t hold = 0;
+    const int erase_ret = vec_idx_mgr_->try_erase_sstable_cache_mgr(cache_key, cache_mgr,
+        cache, cache->get_last_access_ts(), true /* failed_build */, erased, hold);
+    if (OB_SUCCESS != erase_ret) {
+      LOG_WARN("failed to discard unpublished storage HGraph cache", K(erase_ret), K(cache_key));
+      if (OB_SUCC(ret)) { ret = erase_ret; }
+    }
+  } else if (erase_pending) {
+    const int erase_ret = vec_idx_mgr_->try_erase_ivf_sstable_hgraph_pending(cache_key, cache_mgr, cache);
+    if (OB_SUCCESS != erase_ret) {
+      LOG_WARN("failed to erase DiskBBQ HGraph pending key", K(erase_ret), K(cache_key));
+      if (OB_SUCC(ret)) { ret = erase_ret; }
+    }
   }
   return ret;
 }

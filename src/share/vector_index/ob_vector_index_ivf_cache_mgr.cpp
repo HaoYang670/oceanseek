@@ -9,11 +9,17 @@
 #include "share/vector_index/ob_plugin_vector_index_service.h"
 #include "observer/omt/ob_tenant_config_mgr.h"
 #include "share/vector_index/ob_plugin_vector_index_util.h"
+#include "share/vector_index/ob_vector_index_async_task_util.h"
 #include "share/vector_index/ob_vector_index_util.h"
 #include "share/vector_index/ob_vector_index_ivf_cache_util.h"
 #include "lib/time/ob_time_utility.h"
 #include "lib/worker.h"
 #include "lib/utility/ob_defer.h"
+#include "storage/access/ob_table_access_context.h"
+#include "storage/access/ob_table_access_param.h"
+#include "storage/ob_storage_struct.h"
+#include "storage/blocksstable/vector_index/ob_ivf_centroid_iterator.h"
+#include "storage/blocksstable/vector_index/ob_ivf_sstable.h"
 
 namespace oceanbase
 {
@@ -641,6 +647,7 @@ void ObIvfSSTableCentCache::set_completed()
   // Publish the load time before READY. Repeated completion or an ARRAY-to-
   // HGraph transition must not restart this cache object's statistics.
   (void)ATOMIC_BCAS(&first_load_ts_, 0, ObTimeUtility::current_time());
+  ATOMIC_STORE(&build_hgraph_from_storage_, false);
   ObIvfICache::set_completed();
 }
 
@@ -913,6 +920,7 @@ void ObIvfSSTableCentCache::reuse()
     group_id_ = 0;
     capacity_ = nlist_ = 0;
     count_ = 0;
+    ATOMIC_STORE(&build_hgraph_from_storage_, false);
     if (hgraph_owner_guard_.is_valid()) { hgraph_index_ = nullptr; }
     cleanup_hgraph_index();
     hgraph_owner_guard_.reset();
@@ -945,6 +953,18 @@ int ObIvfSSTableCentCache::init(
     is_inited_ = true;
   }
   return ret;
+}
+
+bool ObIvfSSTableCentCache::request_storage_hgraph(const blocksstable::ObIvfSSTableMeta &meta)
+{
+  constexpr uint64_t STORAGE_HGRAPH_THRESHOLD_BYTES = 4'200'000'000ULL;
+  const int64_t count = meta.root_centroid_count();
+  const bool requested = meta.dim_ > 0 && can_build_hgraph(count)
+      && static_cast<uint64_t>(count) * meta.dim_ * sizeof(float) >= STORAGE_HGRAPH_THRESHOLD_BYTES;
+  if (requested) {
+    ATOMIC_STORE(&build_hgraph_from_storage_, true);
+  }
+  return requested;
 }
 
 int ObIvfSSTableCentCache::allocate_array(const int64_t centroid_count, const int64_t group_id)
@@ -1534,21 +1554,155 @@ int ObIvfCentCache::build_hgraph_and_release_centers(const ObVectorIndexParam &p
   return ret;
 }
 
-bool ObIvfSSTableCentCache::can_build_hgraph()
+bool ObIvfSSTableCentCache::can_build_hgraph(const int64_t count)
 {
   omt::ObTenantConfigGuard config(TENANT_CONF(tenant_id_));
   const int64_t threshold = config.is_valid()
       ? static_cast<int64_t>(config->_disk_bbq_centroid_hgraph_threshold)
       : ObVecIdxExtraInfo::IVF_CENTERS_HGRAPH_THRESHOLD;
   return get_cache_type() == IvfCacheType::IVF_SSTABLE_CENTROID_CACHE
-      && group_id_ == 0 && threshold > 0 && get_count() >= threshold;
+      && group_id_ == 0 && threshold > 0 && count >= threshold && count <= INT32_MAX;
 }
 
-int ObIvfSSTableCentCache::build_sstable_hgraph(const ObVectorIndexParam &param)
+static int64_t root_centroid_batch_rows(const int64_t count, const int64_t row_bytes)
+{
+  constexpr int64_t BATCH_VECTOR_BYTES = 4L << 20;
+  return MIN(count, MAX(1L, BATCH_VECTOR_BYTES / row_bytes));
+}
+
+int ObIvfSSTableCentCache::estimate_storage_hgraph_extra_memory(
+    const blocksstable::ObIvfSSTableMeta &meta, uint64_t &bytes)
+{
+  int ret = OB_SUCCESS;
+  bytes = 0;
+  const int64_t count = meta.root_centroid_count();
+  const int64_t leaf_count = meta.is_hierarchical() ? meta.centroid_count_ : 0;
+  if (count <= 0 || count > INT32_MAX || meta.dim_ <= 0
+      || (meta.is_hierarchical() && (leaf_count <= 0 || leaf_count > INT32_MAX))) {
+    ret = OB_INVALID_DATA;
+    LOG_WARN("invalid storage HGraph centroid metadata", K(ret), K(count), K(leaf_count), K(meta.dim_));
+  } else {
+    const int64_t row_bytes = meta.dim_ * sizeof(float);
+    const uint64_t batch_memory = root_centroid_batch_rows(count, row_bytes) * (row_bytes + sizeof(int64_t));
+    bytes = batch_memory + count * sizeof(uint32_t)
+        + leaf_count * (sizeof(SharedLeaf *) + sizeof(ObByteLock));
+  }
+  return ret;
+}
+
+static int load_root_centroids_into_hgraph(
+    const ObIvfSSTableCentCache::StorageGraphSource &source,
+    common::obvsag::VectorIndexPtr graph, int64_t count, int64_t dim, uint32_t *child_counts)
+{
+  using namespace storage;
+  using namespace blocksstable;
+  int ret = OB_SUCCESS;
+  auto &table = source.table_;
+  const auto &meta = table.get_ivf_meta();
+  ObArenaAllocator arena(ObMemAttr(MTL_ID(), "DiskBBQAsyncHG", ObCtxIds::VECTOR_CTX_ID));
+  ObTableAccessParam access;
+  ObStoreCtx store;
+  ObTableAccessContext context;
+  ObIvfSSTableRowDesc row_desc;
+  ObQueryFlag flag;
+  flag.disable_cache();
+  ObVersionRange versions;
+  versions.base_version_ = 0;
+  versions.multi_version_start_ = 0;
+  versions.snapshot_version_ = MERGE_READ_SNAPSHOT_VERSION;
+  const ObTabletID tablet_id = table.get_key().get_tablet_id();
+  float *vectors = nullptr;
+  int64_t *ids = nullptr;
+  int64_t batch_rows = 0;
+  CHECK_TASK_CANCELLED(ret, source.task_ctx_);
+  if (OB_FAIL(ret)) {
+  } else if (OB_ISNULL(graph) || OB_ISNULL(child_counts) || count <= 0
+      || count != meta.root_centroid_count() || dim <= 0 || dim != meta.dim_) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid SSTable centroid scan input for HGraph",
+             K(ret), K(table.get_key()), K(count), K(dim), K(meta), KP(graph), KP(child_counts));
+  } else if (OB_FAIL(table.get_row_desc(row_desc))) {
+    LOG_WARN("failed to get SSTable centroid row description for HGraph", K(ret), K(table.get_key()));
+  } else if (OB_FAIL(access.init_merge_param(source.table_id_, tablet_id, source.read_info_, false))) {
+    LOG_WARN("failed to initialize HGraph SSTable scan parameters", K(ret), K(tablet_id), K(source.table_id_));
+  } else if (OB_FAIL(store.init_for_read(source.ls_id_, tablet_id, INT64_MAX, -1, share::SCN::max_scn()))) {
+    LOG_WARN("failed to initialize HGraph SSTable store context", K(ret), K(tablet_id), K(source.ls_id_));
+  } else if (OB_FAIL(context.init(flag, store, arena, arena, versions))) {
+    LOG_WARN("failed to initialize HGraph SSTable access context", K(ret), K(tablet_id), K(source.ls_id_));
+  } else {
+    // One reusable batch. Each vector remains contiguous until Add returns.
+    const int64_t row_bytes = dim * sizeof(float);
+    batch_rows = root_centroid_batch_rows(count, row_bytes);
+    if (OB_ISNULL(vectors = static_cast<float *>(arena.alloc(batch_rows * row_bytes)))
+        || OB_ISNULL(ids = static_cast<int64_t *>(arena.alloc(batch_rows * sizeof(int64_t))))) {
+      ret = OB_ALLOCATE_MEMORY_FAILED;
+      LOG_WARN("failed to allocate SSTable HGraph batch buffers", K(ret), K(tablet_id),
+               K(batch_rows), K(row_bytes), KP(vectors), KP(ids));
+    }
+  }
+  if (OB_SUCC(ret)) {
+    ObIvfCentroidScanner scanner;
+    int64_t seen = 0;
+    int64_t buffered = 0;
+    auto flush = [&]() {
+      int ret = OB_SUCCESS;
+      CHECK_TASK_CANCELLED(ret, source.task_ctx_);
+      if (OB_SUCC(ret)
+          && OB_FAIL(obvectorutil::add_index(graph, vectors, ids, dim, nullptr, buffered))) {
+        LOG_WARN("failed to add SSTable centroid batch to HGraph",
+                 K(ret), K(tablet_id), K(seen), K(buffered), K(count), K(dim));
+      }
+      return ret;
+    };
+    ret = scanner.open(table, access.iter_param_, context, row_desc, 0);
+    while (OB_SUCC(ret)) {
+      int64_t cid = 0;
+      const float *vector = nullptr;
+      uint32_t children = 0;
+      if (OB_FAIL(scanner.get_next(cid, vector, children))) {
+        if (ret == OB_ITER_END) { ret = OB_SUCCESS; }
+        break;
+      } else if (seen >= count || cid != seen + 1) {
+        ret = OB_INVALID_DATA;
+        LOG_WARN("invalid IVF SSTable root centroid order", K(ret), K(cid), K(seen), K(count));
+      } else {
+        MEMCPY(vectors + buffered * dim, vector, dim * sizeof(float));
+        ids[buffered++] = cid;
+        child_counts[seen++] = children;
+        if (buffered == batch_rows) {
+          ret = flush();
+          buffered = 0;
+        }
+      }
+    }
+    if (OB_FAIL(ret)) {
+    } else if (seen != count) {
+      ret = OB_INVALID_DATA;
+      LOG_WARN("SSTable centroid scan ended before all HGraph centers were read",
+               K(ret), K(table.get_key()), K(seen), K(count));
+    } else if (buffered > 0 && OB_FAIL(flush())) {
+      // flush logs the failed batch or cancellation.
+    } else {
+      int64_t indexed = 0;
+      if (OB_FAIL(obvectorutil::get_index_number(graph, indexed))) {
+        LOG_WARN("failed to get storage-built HGraph centroid count", K(ret), K(tablet_id), K(count));
+      } else if (indexed != count) {
+        ret = OB_INVALID_DATA;
+        LOG_WARN("incomplete storage-built HGraph", K(ret), K(indexed), K(count));
+      }
+    }
+  }
+  return ret;
+}
+
+int ObIvfSSTableCentCache::build_sstable_hgraph(
+    const ObVectorIndexParam &param, const StorageGraphSource *source)
 {
   int ret = OB_SUCCESS;
   const float *centroids = nullptr;
   common::obvsag::VectorIndexPtr existing_hgraph = nullptr;
+  const bool from_storage = source != nullptr;
+  const auto *meta = from_storage ? &source->table_.get_ivf_meta() : nullptr;
   int64_t count = 0;
   int64_t dim = 0;
   bool build_allowed = false;
@@ -1556,34 +1710,60 @@ int ObIvfSSTableCentCache::build_sstable_hgraph(const ObVectorIndexParam &param)
   ObVsagMemContext *new_mem_ctx = nullptr;
   void *mem_ctx_buf = nullptr;
   int64_t *ids = nullptr;
+  uint32_t *child_counts = nullptr;
+  bool release_shared_directory = false;
   ObVectorIndexParam hgraph_param = param;
 
   {
     RLockGuard guard(rwlock_);
+    count = from_storage ? meta->root_centroid_count() : count_;
+    dim = from_storage ? meta->dim_ : cent_vec_dim_;
     if (IVF_SSTABLE_CENTROID_CACHE != get_cache_type() || group_id_ != 0) {
       ret = OB_INVALID_ARGUMENT;
       LOG_WARN("invalid cache type for IVF SSTable HGraph build",
                KR(ret), "cache_type", get_cache_type());
-    } else if (!is_completed()) {
+    } else if (from_storage && (!is_writing() || !should_build_hgraph_from_storage())) {
+      ret = OB_STATE_NOT_MATCH;
+      LOG_WARN("IVF SSTable cache is not ready for storage HGraph build", K(ret), K_(group_id),
+               "is_writing", is_writing(), "from_storage_requested", should_build_hgraph_from_storage());
+    } else if (!from_storage && !is_completed()) {
       ret = OB_ENTRY_NOT_EXIST;
+      LOG_WARN("IVF SSTable ARRAY is not ready for HGraph build", K(ret), K_(group_id), K_(count));
     } else if (OB_NOT_NULL(hgraph_index_)) {
       existing_hgraph = hgraph_index_;
-    } else if (OB_ISNULL(centroids_) || count_ <= 0 || count_ != capacity_
-               || cent_vec_dim_ <= 0) {
+    } else if (from_storage && (count <= 0 || count > INT32_MAX || dim <= 0 || dim != cent_vec_dim_)) {
+      ret = OB_INVALID_DATA;
+      LOG_WARN("invalid IVF SSTable HGraph metadata", K(ret), K(count), K(dim), K_(cent_vec_dim));
+    } else if (!from_storage && (OB_ISNULL(centroids_) || count_ <= 0 || count_ != capacity_
+                                 || cent_vec_dim_ <= 0)) {
       ret = OB_ERR_UNEXPECTED;
       LOG_WARN("invalid ARRAY representation of IVF SSTable centroid cache", KR(ret),
                KP_(centroids), K_(count), K_(cent_vec_dim));
     } else {
       centroids = centroids_;
-      count = count_;
-      dim = cent_vec_dim_;
       // Snapshot eligibility once so a concurrent configuration change cannot
       // start a graph build without its memory context having been allocated.
-      build_allowed = can_build_hgraph();
+      build_allowed = can_build_hgraph(count);
+    }
+  }
+  if (OB_SUCC(ret) && build_allowed && from_storage && meta->is_hierarchical()) {
+    WLockGuard guard(rwlock_);
+    if (!is_writing() || !should_build_hgraph_from_storage() || hgraph_index_ != nullptr) {
+      ret = OB_STATE_NOT_MATCH;
+      LOG_WARN("invalid cache state for storage HGraph leaf directory", K(ret),
+               "is_writing", is_writing(), "from_storage_requested", should_build_hgraph_from_storage(),
+               KP_(hgraph_index));
+    } else if (OB_FAIL(init_shared_leaves(meta->centroid_count_, meta->leaf_cid_base()))) {
+      if (ret == OB_ALLOCATE_MEMORY_FAILED) {
+        release_shared_leaves();
+      }
+      LOG_WARN("failed to initialize shared leaf directory before HGraph build",
+               K(ret), K(meta->centroid_count_));
+    } else {
+      release_shared_directory = true;
     }
   }
   if (OB_FAIL(ret)) {
-    LOG_WARN("failed to read IVF SSTable centroid cache for HGraph build", KR(ret));
   } else if (OB_NOT_NULL(existing_hgraph)) {
     // Another completed build already published the graph.
   } else if (!build_allowed) {
@@ -1618,6 +1798,16 @@ int ObIvfSSTableCentCache::build_sstable_hgraph(const ObVectorIndexParam &param)
             new_mem_ctx, hgraph_param.extra_info_actual_size_, hgraph_param.refine_type_,
             hgraph_param.bq_bits_query_, hgraph_param.bq_use_fht_, store_raw_vector))) {
       LOG_WARN("failed to create IVF SSTable HGraph", KR(ret), K(count), K(dim));
+    } else if (from_storage) {
+      child_counts = static_cast<uint32_t *>(sub_mem_ctx_->Allocate(sizeof(uint32_t) * count));
+      if (child_counts == nullptr) {
+        ret = OB_ALLOCATE_MEMORY_FAILED;
+        LOG_WARN("failed to allocate storage HGraph child counts", K(ret), K(count),
+                 "alloc_size", sizeof(uint32_t) * count, K(source->table_.get_key()));
+      } else if (OB_FAIL(load_root_centroids_into_hgraph(
+          *source, new_hgraph, count, dim, child_counts))) {
+        LOG_WARN("failed to build IVF SSTable HGraph directly from storage", K(ret), K(count), K(dim));
+      }
     } else if (OB_ISNULL(ids = static_cast<int64_t *>(
                    sub_mem_ctx_->Allocate(sizeof(int64_t) * count)))) {
       ret = OB_ALLOCATE_MEMORY_FAILED;
@@ -1641,26 +1831,40 @@ int ObIvfSSTableCentCache::build_sstable_hgraph(const ObVectorIndexParam &param)
 
   if (OB_SUCC(ret) && OB_NOT_NULL(new_hgraph)) {
     WLockGuard guard(rwlock_);
-    if (!is_completed()) {
+    if (from_storage ? (!is_writing() || !should_build_hgraph_from_storage()) : !is_completed()) {
       ret = OB_STATE_NOT_MATCH;
       LOG_WARN("IVF SSTable centroid cache became incomplete during HGraph build",
                KR(ret), K(count), K(dim));
     } else if (OB_NOT_NULL(hgraph_index_)) {
       // Another builder has already completed the one-way representation switch.
-    } else if (centroids_ != centroids || OB_ISNULL(centroids_)) {
+    } else if (!from_storage && (centroids_ != centroids || OB_ISNULL(centroids_))) {
       ret = OB_STATE_NOT_MATCH;
       LOG_WARN("IVF SSTable ARRAY changed during HGraph build", KR(ret),
                KP(centroids), KP_(centroids));
     } else {
+      if (from_storage) {
+        release_shared_directory = false;
+        child_counts_ = child_counts;
+        child_counts = nullptr;
+        capacity_ = nlist_ = count_ = static_cast<int32_t>(count);
+      }
       hgraph_index_ = new_hgraph;
       hgraph_mem_ctx_ = new_mem_ctx;
       new_hgraph = nullptr;
       new_mem_ctx = nullptr;
       mem_ctx_buf = nullptr;
-      sub_mem_ctx_->Deallocate(centroids_);
-      centroids_ = nullptr;
+      if (centroids_ != nullptr) {
+        sub_mem_ctx_->Deallocate(centroids_);
+        centroids_ = nullptr;
+      }
     }
   }
+
+  if (release_shared_directory) {
+    WLockGuard guard(rwlock_);
+    release_shared_leaves();
+  }
+  if (child_counts != nullptr) { sub_mem_ctx_->Deallocate(child_counts); }
 
   if (OB_NOT_NULL(new_hgraph)) {
     obvectorutil::delete_index(new_hgraph);

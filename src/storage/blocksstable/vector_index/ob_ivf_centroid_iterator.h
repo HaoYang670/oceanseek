@@ -8,6 +8,7 @@
 #include "lib/allocator/ob_allocator.h"
 #include "lib/utility/ob_macro_utils.h"
 #include "lib/utility/ob_print_utils.h"
+#include "storage/blocksstable/ob_datum_range.h"
 #include "storage/blocksstable/vector_index/ob_ivf_sstable_struct.h"
 #include "share/vector_index/ob_vector_index_ivf_cache_mgr.h"
 
@@ -26,6 +27,33 @@ class ObIvfSSTable;
 class ObIvfQueryVectorContext;
 struct ObIvfKnnSearchParam;
 struct ObIvfSSTableRowDesc;
+
+// Sequential read of one centroid group. The returned vector borrows the
+// scanner's row buffer until the next get_next() or scanner destruction.
+class ObIvfCentroidScanner final
+{
+public:
+  ObIvfCentroidScanner();
+  ~ObIvfCentroidScanner();
+  int open(ObIvfSSTable &table, const storage::ObTableIterParam &param,
+      storage::ObTableAccessContext &ctx, const ObIvfSSTableRowDesc &desc, int64_t group_id);
+  int get_next(int64_t &cid, const float *&vector, uint32_t &child_count);
+
+private:
+  ObStorageDatum start_datums_[IVF_ROWKEY_COL_COUNT];
+  ObStorageDatum end_datums_[IVF_ROWKEY_COL_COUNT];
+  ObDatumRowkey start_key_;
+  ObDatumRowkey end_key_;
+  ObDatumRange range_;
+  ObIvfSSTableRowDesc row_desc_;
+  const ObIvfSSTableMeta *meta_;
+  storage::ObTableAccessContext *ctx_;
+  storage::ObStoreRowIterator *scanner_;
+  int64_t group_id_;
+  uint64_t saved_order_;
+
+  DISALLOW_COPY_AND_ASSIGN(ObIvfCentroidScanner);
+};
 
 // Shared parent/leaf candidate. A null data_ is valid routing information or
 // an iterative cold candidate awaiting batch materialization. parent_id_ and
@@ -148,7 +176,6 @@ public:
   void release_array_guard();
   TO_STRING_KV(K_(is_inited), K_(centroid_group_id), K_(expected_center_count));
 private:
-  struct ScanContext;
   struct ArrayCacheReadGuard
   {
     ArrayCacheReadGuard() : cache_(nullptr) {}
@@ -171,9 +198,6 @@ private:
     int64_t centroid_dim_;
     bool has_next_;
   };
-  int open_centroid_scanner(ObIvfSSTable &sstable, const storage::ObTableIterParam &iter_param,
-      storage::ObTableAccessContext &access_ctx, ScanContext &scan_ctx,
-      storage::ObStoreRowIterator *&row_scanner);
   int try_open_cache(const ObIvfKnnSearchParam &param, const share::ObLSID &ls_id,
       const share::ObIvfCacheMgrKey &cache_key, bool &cache_hit);
   int bind_cache(share::ObIvfSSTableCentCache &cache, share::ObIvfCacheMgr &cache_mgr);

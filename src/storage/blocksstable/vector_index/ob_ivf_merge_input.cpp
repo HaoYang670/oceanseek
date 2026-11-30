@@ -1219,7 +1219,7 @@ void ObIVFMergeInputAdapter::reuse_centroid_cache(const ObIvfSSTable &output,
         if (group == 0) {
           parent_guard = new_guard;
           inherited_graph = cache->has_hgraph_index();
-          if (!inherited_graph && cache->can_build_hgraph()) {
+          if (!inherited_graph && cache->can_build_hgraph(cache->get_count())) {
             const int enqueue_ret = service->enqueue_ivf_sstable_hgraph_build(ls_id_, target_key);
             if (OB_SUCCESS != enqueue_ret) { LOG_WARN("failed to enqueue inherited IVF ARRAY", K(enqueue_ret)); }
           }

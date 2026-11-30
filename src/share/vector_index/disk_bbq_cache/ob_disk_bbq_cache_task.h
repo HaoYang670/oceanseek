@@ -15,6 +15,9 @@ namespace oceanbase
 namespace storage
 {
 class ObLS;
+class ObTablet;
+class ObTabletHandle;
+class ObTableHandleV2;
 }
 namespace share
 {
@@ -22,9 +25,9 @@ namespace share
 class ObDiskBBQCacheTaskUtil
 {
 public:
-  static int check_sstable_exists(storage::ObLS &ls,
-                                  const ObIvfCacheMgrKey &cache_key,
-                                  bool &exists);
+  // Optional outputs retain the opened handles when exists is true.
+  static int check_sstable_exists(storage::ObLS &ls, const ObIvfCacheMgrKey &cache_key,
+      bool &exists, storage::ObTabletHandle *out_tablet = nullptr, storage::ObTableHandleV2 *out_table = nullptr);
 };
 
 // One standard vector async task for a Tablet's DiskBBQ SSTable caches. A
@@ -46,7 +49,13 @@ private:
   int process_one_hgraph_(const ObIvfCacheMgrKey &cache_key);
   int build_one_hgraph_(ObIvfCacheMgr &cache_mgr,
                         ObIvfSSTableCentCache &cache,
-                        bool &built);
+                        const storage::ObTablet &tablet,
+                        blocksstable::ObIvfSSTable &table,
+                        bool from_storage,
+                        bool &built,
+                        bool &discard_cache);
+  int build_hgraph_from_storage_(const storage::ObTablet &tablet, blocksstable::ObIvfSSTable &table,
+      uint64_t table_id, ObIvfSSTableCentCache &cache, const ObVectorIndexParam &param);
 
   DISALLOW_COPY_AND_ASSIGN(ObDiskBBQCacheAsyncTask);
 };
