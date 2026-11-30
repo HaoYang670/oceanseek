@@ -6,6 +6,9 @@
 #define USING_LOG_PREFIX RS
 
 #include "rootserver/ddl_task/ob_fork_database_dag.h"
+#ifdef ERRSIM
+#include "observer/ob_server_event_history_table_operator.h"
+#endif
 
 #include <algorithm>
 
@@ -200,6 +203,14 @@ int ObForkDatabasePrepareRangeTask::process()
         LOG_WARN("[ForkTable] process fork database batch failed", KR(ret), K(batch_begin), K(batch_end));
       }
       processed_table_count += batch_table_count;
+#ifdef ERRSIM
+      if (OB_SUCC(ret)) {
+        SERVER_EVENT_ADD("FORK_DATABASE_TEST", "PREPARE_BATCH_COMMITTED",
+            "tenant_id", arg_->tenant_id_, "parent_task_id", parent_task_id_,
+            "batch_begin", batch_begin, "batch_end", batch_end,
+            "batch_table_count", batch_table_count, "fork_snapshot", fork_snapshot_version_);
+      }
+#endif
       LOG_INFO("[ForkTable] range batch finished", KR(ret), K(batch_begin), K(batch_end), K(batch_table_count),
                K_(range_begin), K_(range_end), "parent_task_id", parent_task_id_);
       batch_begin = batch_end;
