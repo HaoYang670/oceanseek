@@ -7,8 +7,10 @@
 #include "ob_shared_meta_reserved_mgr.h"
 #include "lib/mysqlclient/ob_mysql_transaction.h"
 #include "lib/oblog/ob_log_module.h"
+#include "lib/utility/utility.h"
 #include "share/ob_define.h"
 #include "share/ob_share_util.h"
+#include "share/resource_manager/ob_cgroup_ctrl.h"
 #include "share/schema/ob_schema_struct.h"
 #include "observer/ob_server_struct.h"
 #include "storage/incremental/atomic_protocol/ob_atomic_protocol_util.h"
@@ -297,8 +299,17 @@ int ObSharedMetaReservedMgr::create_reserved_scn(
     const ObString &owner,
     SCN &meta_scn)
 {
+  return create_reserved_scn(trans, type, owner, meta_scn, true /*need_insert_reserved_meta_scn*/);
+}
+
+int ObSharedMetaReservedMgr::create_reserved_scn(
+    common::ObMySQLTransaction &trans,
+    const ObSharedMetaReservedType &type,
+    const ObString &owner,
+    SCN &meta_scn,
+    const bool need_insert_reserved_meta_scn)
+{
   int ret = OB_SUCCESS;
-  int64_t affected_rows = 0;
   SCN gts;
   ObSharedGCControlInfo gc_info;
   ObSharedMetaReservedInfo max_reserved_info;
@@ -319,7 +330,9 @@ int ObSharedMetaReservedMgr::create_reserved_scn(
     LOG_WARN("invalid owner", KR(ret), K(type), K(owner.length()));
   } else if (OB_FAIL(lock_table_in_exclusive_(trans))) {
     LOG_WARN("failed to lock table in exclusive mode", KR(ret));
-  } else if (OB_FAIL(trans_op.init(trans, SHARED_META_RESERVED_SQL_TIMEOUT_US))) {
+  } else if (!type.is_fork_table() && FALSE_IT(ob_usleep(1000 * 1000))) {
+  } else if (need_insert_reserved_meta_scn
+             && OB_FAIL(trans_op.init(trans, SHARED_META_RESERVED_SQL_TIMEOUT_US))) {
     LOG_WARN("failed to init trans operator", KR(ret));
   } else if (OB_FAIL(ObSharedGCControlOperator::select_tenant_id_for_update(
       trans, tenant_id_, gc_info))) {
@@ -335,14 +348,15 @@ int ObSharedMetaReservedMgr::create_reserved_scn(
         KR(ret), K(gc_info.gc_meta_scn_), K(gts));
   } else if (OB_FAIL(get_max_reserved_info_(trans, max_reserved_info))) {
     LOG_WARN("failed to get max reserved info", KR(ret), K_(tenant_id));
-  } else {
+  } else if (OB_FAIL(update_max_reserved_info_(trans, max_reserved_info, gts))) {
+    LOG_WARN("failed to update max reserved info",
+        KR(ret), K(max_reserved_info), K(gts));
+  } else if (need_insert_reserved_meta_scn) {
+    int64_t affected_rows = 0;
     owner_info.tenant_id_ = tenant_id_;
     owner_info.type_ = type;
     owner_info.meta_scn_ = gts;
-    if (OB_FAIL(update_max_reserved_info_(trans, max_reserved_info, gts))) {
-      LOG_WARN("failed to update max reserved info",
-          KR(ret), K(max_reserved_info), K(gts));
-    } else if (OB_FAIL(trans_op.insert_row(owner_info, affected_rows))) {
+    if (OB_FAIL(trans_op.insert_row(owner_info, affected_rows))) {
       LOG_WARN("failed to insert owner-keyed reserved row", KR(ret), K(owner_info));
     } else if (OB_UNLIKELY(1 != affected_rows)) {
       ret = OB_ERR_UNEXPECTED;
@@ -352,6 +366,44 @@ int ObSharedMetaReservedMgr::create_reserved_scn(
   }
   if (OB_SUCC(ret)) {
     meta_scn = gts;
+  }
+  return ret;
+}
+
+int ObSharedMetaReservedMgr::create_reserved_scn_without_insert(SCN &meta_scn)
+{
+  int ret = OB_SUCCESS;
+  int64_t stmt_timeout = 0;
+  ObTimeoutCtx timeout_ctx;
+  ObMySQLTransaction trans;
+  // used BACKUP type here just for get reserved scn, will not insert backup row.
+  // and the code here will be remove later.
+  const ObSharedMetaReservedType reserved_type(ObSharedMetaReservedTypeEnum::BACKUP);
+  const ObString owner = ObString::make_string("NO_RESERVATION");
+  SCN tmp_meta_scn;
+
+  meta_scn.reset();
+  if (OB_UNLIKELY(!is_inited_)) {
+    ret = OB_NOT_INIT;
+    LOG_WARN("shared meta reserved mgr not init", KR(ret));
+  } else if (OB_FAIL(ObAtomicProtocolUtil::get_trans_timeout_us(tenant_id_, stmt_timeout))) {
+    LOG_WARN("failed to get reserved scn transaction timeout", KR(ret), K_(tenant_id));
+  } else if (OB_FAIL(ObAtomicProtocolUtil::start_trans(
+      tenant_id_, stmt_timeout, false /*with_snapshot*/, OBCG_STORAGE, timeout_ctx, trans))) {
+    LOG_WARN("failed to start reserved scn transaction", KR(ret), K_(tenant_id));
+  } else {
+    if (OB_FAIL(create_reserved_scn(
+        trans, reserved_type, owner, tmp_meta_scn, false /*need_insert_reserved_meta_scn*/))) {
+      LOG_WARN("failed to get reserved scn without insert", KR(ret), K_(tenant_id));
+    }
+    int tmp_ret = OB_SUCCESS;
+    if (OB_TMP_FAIL(commit_trans_(trans, ret))) {
+      LOG_WARN("failed to end reserved scn transaction", KR(tmp_ret), KR(ret), K_(tenant_id));
+      ret = (OB_SUCCESS == ret) ? tmp_ret : ret;
+    }
+  }
+  if (OB_SUCC(ret)) {
+    meta_scn = tmp_meta_scn;
   }
   return ret;
 }

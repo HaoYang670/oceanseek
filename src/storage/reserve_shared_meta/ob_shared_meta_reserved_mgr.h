@@ -56,7 +56,7 @@ public:
 
   // 创建owner-keyed保留行, 使用GTS作为meta_scn。GTS在拿到EXCLUSIVE表锁和
   // gc控制行锁之后才获取, 因此不可能小于已提交的gc_meta_scn(违反该不变式
-  // 返回OB_ERR_UNEXPECTED)。成功时通过meta_scn返回实际写入的GTS；失败时
+  // 返回OB_ERR_UNEXPECTED)。成功时通过meta_scn返回获取的GTS；失败时
   // meta_scn无效。主键或owner唯一键冲突会透传给调用方。
   int create_reserved_scn(
       const ObSharedMetaReservedType &type,
@@ -67,6 +67,16 @@ public:
       const ObSharedMetaReservedType &type,
       const common::ObString &owner,
       share::SCN &meta_scn);
+  // need_insert_reserved_meta_scn 为 false 时，仅更新 MAX_RESERVED 并返回 GTS。
+  int create_reserved_scn(
+      common::ObMySQLTransaction &trans,
+      const ObSharedMetaReservedType &type,
+      const common::ObString &owner,
+      share::SCN &meta_scn,
+      const bool need_insert_reserved_meta_scn);
+  // 在独立事务内获取 GTS 并按需推进 MAX_RESERVED。提交后返回 GTS，
+  // 不插入 owner 保留行。失败时 meta_scn 无效。
+  int create_reserved_scn_without_insert(share::SCN &meta_scn);
 
   // 删除 `(tenant_id_, type, meta_scn)` 对应的 reservation 行。DELETE 前会在
   // 同一事务内获取 reserved 表 EXCLUSIVE 锁，以固定 TABLE -> TABLET 锁序。

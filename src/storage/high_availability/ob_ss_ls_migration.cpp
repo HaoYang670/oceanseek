@@ -13,7 +13,7 @@
 #include "share/location_cache/ob_location_service.h"
 #include "rootserver/restore/ob_restore_util.h"
 #include "storage/meta_store/ob_tenant_storage_meta_service.h"
-#include "storage/incremental/atomic_protocol/ob_atomic_protocol_util.h"
+#include "storage/reserve_shared_meta/ob_shared_meta_reserved_mgr.h"
 
 namespace oceanbase
 {
@@ -1047,9 +1047,12 @@ int ObSSStartMigrationTask::choose_snapshot_()
 {
   int ret = OB_SUCCESS;
   const uint64_t tenant_id = MTL_ID();
-
-  if (OB_FAIL(ObAtomicProtocolUtil::get_gts_sync(tenant_id, snapshot_))) {
-    LOG_WARN("failed to get gts sync", K(ret), K(tenant_id));
+  snapshot_.reset();
+  ObSharedMetaReservedMgr reserved_mgr;
+  if (OB_FAIL(reserved_mgr.init(tenant_id))) {
+    LOG_WARN("failed to init shared meta reserved mgr", K(ret), K(tenant_id));
+  } else if (OB_FAIL(reserved_mgr.create_reserved_scn_without_insert(snapshot_))) {
+    LOG_WARN("failed to get shared meta snapshot", K(ret), K(tenant_id));
   } else {
     LOG_INFO("choose meta service snapshot", KPC_(ctx), K_(snapshot));
   }
