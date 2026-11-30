@@ -318,9 +318,9 @@ public:
   int64_t written_count_ = 0;
 };
 
-TEST(TestCOSSTablePersist, direct_load_co_size_limit_precedes_external_cg_write)
+TEST(TestCOSSTablePersist, direct_load_externalizes_co_above_size_limit)
 {
-  // A direct load can inline a CO at the limit. One byte over must reject before writing its CG.
+  // Direct load inlines a CO at the limit and externalizes its CG when one byte over.
   ObTenantBase tenant(OB_SYS_TENANT_ID);
   ObTenantBase *saved_tenant = ObTenantEnv::get_tenant();
   ObTenantEnv::set_tenant(&tenant);
@@ -385,12 +385,19 @@ TEST(TestCOSSTablePersist, direct_load_co_size_limit_precedes_external_cg_write)
   ASSERT_EQ(0, writes.written_count_);
   ObSSTableMetaPersistHelper over(persist_param, ctx, size - 1, macro_seq);
   ASSERT_EQ(OB_SUCCESS, over.register_write_op(&writes));
-  ASSERT_EQ(OB_NOT_SUPPORTED, over.do_persist_for_full_direct_load(&co, out));
-  ASSERT_EQ(nullptr, out);
-  ASSERT_EQ(0, writes.written_count_);
-  ASSERT_TRUE(linked_blocks.empty());
+  ASSERT_EQ(OB_SUCCESS, over.do_persist_for_full_direct_load(&co, out));
+  ASSERT_NE(nullptr, out);
+  ASSERT_EQ(1, writes.written_count_);
 
   // The same CO in a tablet table store writes the child first and then the root.
+  ObBlockInfoSet store_blocks;
+  ASSERT_EQ(OB_SUCCESS, store_blocks.init(16, 16, 16, 16, 16));
+  ObSEArray<ObSharedObjectsWriteCtx, 1> store_linked_blocks;
+  ObSSTableMetaPersistCtx store_ctx(store_blocks, store_linked_blocks, allocator);
+  ASSERT_EQ(OB_SUCCESS, store_ctx.init(ObCtxIds::DEFAULT_CTX_ID, 16));
+  CountingMetaWriteOp store_writes;
+  ObSSTableMetaPersistHelper store_helper(persist_param, store_ctx, size - 1, macro_seq);
+  ASSERT_EQ(OB_SUCCESS, store_helper.register_write_op(&store_writes));
   ObTabletTableStore store;
   ObTabletTableStore persisted;
   ObTablet tablet;
@@ -398,11 +405,11 @@ TEST(TestCOSSTablePersist, direct_load_co_size_limit_precedes_external_cg_write)
   ASSERT_EQ(OB_SUCCESS, store.major_tables_.init(allocator, &co));
   ObMultiTimeStats stats(&allocator, -1);
   int64_t meta_size = 0;
-  ASSERT_EQ(OB_SUCCESS, over.do_persist_all_sstables(store, allocator, stats,
+  ASSERT_EQ(OB_SUCCESS, store_helper.do_persist_all_sstables(store, allocator, stats,
       persisted, meta_size));
-  ASSERT_EQ(1, ctx.cg_sstable_cnt_);
-  ASSERT_EQ(1, ctx.large_co_sstable_cnt_);
-  ASSERT_EQ(2, writes.written_count_);
+  ASSERT_EQ(1, store_ctx.cg_sstable_cnt_);
+  ASSERT_EQ(1, store_ctx.large_co_sstable_cnt_);
+  ASSERT_EQ(2, store_writes.written_count_);
   ASSERT_EQ(1, persisted.get_major_sstables().count());
 }
 

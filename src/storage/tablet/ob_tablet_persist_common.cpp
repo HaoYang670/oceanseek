@@ -904,10 +904,10 @@ int ObSSTableMetaPersistHelper::inner_do_persist_single_sst_(
     ObCOSSTableV2 &co_sstable = static_cast<ObCOSSTableV2 &>(sstable);
     if (for_end_log_payload) {
       // TODO(cw403059): Log external CG metadata in persist_large_co_sstable_ for direct load.
-      ret = OB_NOT_SUPPORTED;
       STORAGE_LOG(WARN, "CO SSTable exceeds the serialization size limit",
-          KR(ret), "table_key", sstable.get_key(), K_(large_co_sstable_threshold));
-    } else if (OB_FAIL(persist_large_co_sstable_(co_sstable, out_co_sstable))) {
+          "table_key", sstable.get_key(), K_(large_co_sstable_threshold));
+    }
+    if (OB_FAIL(persist_large_co_sstable_(co_sstable, out_co_sstable))) {
       STORAGE_LOG(WARN, "failed to persist large co_sstable", K(ret), K(co_sstable));
     }
   } else if (for_end_log_payload) {
@@ -942,9 +942,9 @@ int ObSSTableMetaPersistHelper::persist_sstable_linked_block_if_need_(ObSSTable 
   if (OB_FAIL(ret)) {
     // if failed, still push_back it to record block_id for active_delete in ss
     int tmp_ret = OB_SUCCESS;
-    if (sstable_linked_write_ctx.block_ids_.count() > 0 
-        && OB_FAIL(ctx_.sstable_meta_write_ctxs_.push_back(sstable_linked_write_ctx))) {
-      STORAGE_LOG(WARN, "failed to push back write ctx", K(ret), K(sstable_linked_write_ctx),
+    if (sstable_linked_write_ctx.block_ids_.count() > 0
+        && OB_TMP_FAIL(ctx_.sstable_meta_write_ctxs_.push_back(sstable_linked_write_ctx))) {
+      STORAGE_LOG(WARN, "failed to push back write ctx", KR(ret), KR(tmp_ret), K(sstable_linked_write_ctx),
         "sstable_meta_write_ctxs", ctx_.sstable_meta_write_ctxs_);
     }
   }
