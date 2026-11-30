@@ -332,6 +332,8 @@ int ObDiskBBQSearcher::prepare_query(
     ret = OB_ALLOCATE_MEMORY_FAILED;
     LOG_WARN("failed to allocate rotated DiskBBQ query", K(ret), K(meta.dim_), K(query_param));
   } else {
+    const bool is_cosine = share::VIDA_COS == metric;
+    double cosine_norm_sqr = 0.0;
     for (int64_t d = 0; OB_SUCC(ret) && d < meta.dim_; ++d) {
       // Query payloads need not be aligned for float loads.
       MEMCPY(prepared_query + d,
@@ -341,10 +343,17 @@ int ObDiskBBQSearcher::prepare_query(
         LOG_USER_ERROR(OB_INVALID_ARGUMENT,
                        "DISK_BBQ search: query vector must contain only finite values (Inf/NaN are not allowed)");
         LOG_WARN("non-finite DiskBBQ query vector", K(ret), K(d));
+      } else if (is_cosine && cosine_norm_sqr < share::DISK_BBQ_COSINE_MIN_NORM_SQR) {
+        const double value = prepared_query[d];
+        cosine_norm_sqr += value * value;
       }
     }
     if (OB_FAIL(ret)) {
-    } else if (share::VIDA_COS == meta.dist_type_
+    } else if (is_cosine && cosine_norm_sqr < share::DISK_BBQ_COSINE_MIN_NORM_SQR) {
+      ret = OB_INVALID_ARGUMENT;
+      LOG_USER_ERROR(OB_INVALID_ARGUMENT,
+                     "DISK_BBQ cosine search: query vector L2 norm must be at least 1e-5");
+    } else if (is_cosine
         && OB_FAIL(share::ObVectorNormalize::L2_normalize_vector(
             meta.dim_, prepared_query, prepared_query))) {
       LOG_WARN("failed to normalize DiskBBQ cosine query", K(ret));

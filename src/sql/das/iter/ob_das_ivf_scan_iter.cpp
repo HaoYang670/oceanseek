@@ -573,7 +573,9 @@ int ObDASIvfBaseScanIter::refresh_query_vector()
     LOG_WARN("failed to get distance type", K(ret));
   } else if (OB_FAIL(ob_write_string(query_vector_alloc_, query_vector, real_search_vec_))) {
     LOG_WARN("failed to copy query vector", K(ret));
-  } else if (ObExprVectorDistance::ObVecDisType::COSINE == dis_type_) {
+  } else if (ObExprVectorDistance::ObVecDisType::COSINE == dis_type_
+      && DAS_ITER_ASYNC_IVF_SCAN != get_type()) {
+    // DiskBBQ validates the original components before normalizing in prepare_query().
     // Own the bytes: normalization must not overwrite an expression's cached datum.
     if (OB_FAIL(ObVectorNormalize::L2_normalize_vector(
                    vec_aux_ctdef_->dim_, reinterpret_cast<float *>(real_search_vec_.ptr()),
@@ -2122,6 +2124,9 @@ ObDASIVFAsyncIter::ObDASIVFAsyncIter()
     async_read_snapshot_(nullptr),
     deletion_bitmap_handle_(),
     filter_rowkey_objs_(),
+    saved_distances_(),
+    distance_output_pos_(0),
+    distance_expr_(nullptr),
     partition_scan_finished_(false),
     is_adaptive_specify_by_hint_(false),
     profile_est_rows_(0),
@@ -2129,6 +2134,7 @@ ObDASIVFAsyncIter::ObDASIVFAsyncIter()
     partition_profile_(nullptr)
 {
   filter_rowkey_objs_.set_attr(ObMemAttr(MTL_ID(), "AsyncIVFRkBuf"));
+  saved_distances_.set_attr(ObMemAttr(MTL_ID(), "AsyncIVFDist"));
 }
 
 void ObDASIVFAsyncIter::bind_partition_profile()
@@ -2170,13 +2176,24 @@ void ObDASIVFAsyncIter::clear_partition_profile()
 int ObDASIVFAsyncIter::inner_get_next_row()
 {
   int ret = ObDASIvfBaseScanIter::inner_get_next_row();
+  if (OB_SUCC(ret) && OB_NOT_NULL(distance_expr_) && OB_FAIL(project_distances(1))) {
+    LOG_WARN("failed to project async IVF distance", K(ret));
+  }
   record_profile_finish(ret);
   return ret;
 }
 
 int ObDASIVFAsyncIter::inner_get_next_rows(int64_t &count, int64_t capacity)
 {
-  int ret = ObDASIvfBaseScanIter::inner_get_next_rows(count, capacity);
+  count = 0;
+  int ret = ObDASIvfBaseScanIter::inner_get_next_rows(count, std::min(capacity, max_size_));
+  if ((OB_SUCC(ret) || OB_ITER_END == ret) && count > 0 && OB_NOT_NULL(distance_expr_)) {
+    const int project_ret = project_distances(count);
+    if (OB_SUCCESS != project_ret) {
+      ret = project_ret;
+      LOG_WARN("failed to project async IVF distances", K(ret), K(count));
+    }
+  }
   record_profile_finish(ret);
   return ret;
 }
@@ -2195,6 +2212,7 @@ int ObDASIVFAsyncIter::inner_init(ObDASIterParam &param)
     async_ivf_index_tablet_id_ = async_param.async_ivf_index_tablet_id_;
     async_delete_tablet_id_ = async_param.async_delete_tablet_id_;
     is_adaptive_specify_by_hint_ = async_param.is_adaptive_specify_by_hint_;
+    distance_expr_ = async_param.distance_expr_;
     sql_snapshot_ = snapshot_;
     partition_scan_finished_ = false;
     if (OB_NOT_NULL(data_filter_iter_)) {
@@ -2525,6 +2543,7 @@ int ObDASIVFAsyncIter::inner_release()
   async_ivf_index_tablet_id_.reset();
   async_delete_tablet_id_.reset();
   sql_snapshot_ = nullptr;
+  distance_expr_ = nullptr;
   is_adaptive_specify_by_hint_ = false;
   return ret;
 }
@@ -2533,6 +2552,8 @@ void ObDASIVFAsyncIter::reset_async_read_state()
 {
   // Each search releases its Segment iterators before the read state is reset.
   adaptive_ctx_.pre_scan_row_cnt_ = 0;
+  saved_distances_.reset();
+  distance_output_pos_ = 0;
   deletion_bitmap_handle_.reset();
   ObDasVecScanUtils::release_scan_param(async_ivf_scan_param_);
   ObDasVecScanUtils::release_scan_param(async_delete_scan_param_);
@@ -2807,6 +2828,32 @@ int ObDASIVFAsyncIter::prepare_filter_input_scan_params()
   return ret;
 }
 
+static int convert_disk_bbq_to_ob_distance(
+    const double disk_bbq_distance, const ObItemType expr_type, double &ob_distance)
+{
+  int ret = OB_SUCCESS;
+  switch (expr_type) {
+    case T_FUN_SYS_L2_DISTANCE:
+      ob_distance = std::sqrt(disk_bbq_distance < 0 ? 0 : disk_bbq_distance);
+      break;
+    case T_FUN_SYS_L2_SQUARED:
+    case T_FUN_SYS_COSINE_DISTANCE:
+      ob_distance = disk_bbq_distance;
+      break;
+    case T_FUN_SYS_INNER_PRODUCT:
+      ob_distance = 1.0 - disk_bbq_distance;
+      break;
+    case T_FUN_SYS_NEGATIVE_INNER_PRODUCT:
+      ob_distance = disk_bbq_distance - 1.0;
+      break;
+    default:
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("unexpected DiskBBQ distance expr type", K(ret), K(expr_type));
+      break;
+  }
+  return ret;
+}
+
 int ObDASIVFAsyncIter::prepare_async_ivf_scan(
     const int64_t search_k,
     const blocksstable::ObIvfPreFilter *pre_filter,
@@ -3075,7 +3122,48 @@ int ObDASIVFAsyncIter::append_async_ivf_topk(ObIvfTopKCollector &collector)
       ObRowkey rowkey(rowkey_obj, 1);
       if (OB_FAIL(saved_rowkeys_.push_back(rowkey))) {
         LOG_WARN("failed to append async ivf rowkey", K(ret), K(i), K(topk_result.at(i)));
+      } else if (OB_NOT_NULL(distance_expr_) && OB_FAIL(saved_distances_.push_back(topk_result.at(i).distance_))) {
+        LOG_WARN("failed to append async IVF distance", K(ret), K(i));
       }
+    }
+  }
+  return ret;
+}
+
+int ObDASIVFAsyncIter::project_distances(int64_t count)
+{
+  int ret = OB_SUCCESS;
+  ObItemType metric = T_INVALID;
+  if (OB_UNLIKELY(saved_distances_.count() != saved_rowkeys_.count()
+                  || count > saved_distances_.count() - distance_output_pos_)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("async IVF distance and rowkey counts do not match", K(ret), K(count),
+             K_(distance_output_pos), K(saved_distances_.count()), K(saved_rowkeys_.count()));
+  } else if (OB_FAIL(ObVectorIndexUtil::resolve_distance_expr_type(
+                 distance_expr_->type_, search_param_.dist_algorithm_, metric))) {
+    LOG_WARN("failed to resolve async IVF distance type", K(ret));
+  } else {
+    ObEvalCtx &eval_ctx = *sort_rtdef_->eval_ctx_;
+    ObEvalCtx::BatchInfoScopeGuard guard(eval_ctx);
+    guard.set_batch_size(count);
+    for (int64_t i = 0; OB_SUCC(ret) && i < count; ++i) {
+      double distance = 0;
+      if (OB_FAIL(convert_disk_bbq_to_ob_distance(
+                     saved_distances_.at(distance_output_pos_ + i), metric, distance))) {
+        LOG_WARN("failed to convert async IVF refinement distance", K(ret), K(metric));
+      } else {
+        guard.set_batch_idx(i);
+        ObDatum &datum = distance_expr_->locate_datum_for_write(eval_ctx);
+        if (std::isnan(distance)) {
+          datum.set_null();
+        } else {
+          datum.set_double(distance);
+        }
+      }
+    }
+    if (OB_SUCC(ret)) {
+      distance_expr_->set_evaluated_projected(eval_ctx);
+      distance_output_pos_ += count;
     }
   }
   return ret;

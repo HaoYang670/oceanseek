@@ -1863,7 +1863,8 @@ int ObJoinOrder::process_basic_vec_info_for_index_merge_node(const ObDMLStmt *st
                                                                 index_merge_path->vec_idx_info_->vec_extra_info_,
                                                                 selectivity, 
                                                                 vector_expr,
-                                                                stmt))) {
+                                                                stmt,
+                                                                get_plan()->has_special_filters()))) {
       LOG_WARN("failed to set vector index parameters", K(ret));
     } else if (OPT_CTX.get_is_weak_read()
                && (index_merge_path->vec_idx_info_->vec_extra_info_.is_hnsw_vec_scan()
@@ -1898,7 +1899,8 @@ int ObJoinOrder::process_basic_vec_info_for_index_merge_node(const ObDMLStmt *st
                                                           index_merge_path->vec_idx_info_->vec_extra_info_,
                                                           selectivity,
                                                           vector_expr,
-                                                          stmt))) {
+                                                          stmt,
+                                                          get_plan()->has_special_filters()))) {
       LOG_WARN("failed to set vector index parameters", K(ret));
     } else {
       index_merge_path->vec_idx_info_->vec_extra_info_.set_row_count(table_meta_info_.table_row_count_);
@@ -2096,7 +2098,8 @@ int ObJoinOrder::process_vec_index_info(const ObDMLStmt *stmt,
                                                                  access_path.vec_idx_info_->vec_extra_info_,
                                                                  selectivity, 
                                                                  vector_expr,
-                                                                 stmt))) {
+                                                                 stmt,
+                                                                 get_plan()->has_special_filters()))) {
       LOG_WARN("failed to set vector index parameters", K(ret));
     } else if (OPT_CTX.get_is_weak_read()
                && (access_path.vec_idx_info_->vec_extra_info_.is_hnsw_vec_scan()

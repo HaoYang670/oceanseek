@@ -147,7 +147,8 @@ public:
     : ObDASIvfScanIterParam(ObVectorIndexAlgorithmType::VIAT_DISK_BBQ),
       async_ivf_index_tablet_id_(),
       async_delete_tablet_id_(),
-      is_adaptive_specify_by_hint_(false)
+      is_adaptive_specify_by_hint_(false),
+      distance_expr_(nullptr)
   {
     type_ = ObDASIterType::DAS_ITER_ASYNC_IVF_SCAN;
   }
@@ -176,6 +177,7 @@ public:
   common::ObTabletID async_ivf_index_tablet_id_;
   common::ObTabletID async_delete_tablet_id_;
   bool is_adaptive_specify_by_hint_;
+  ObExpr *distance_expr_;
 };
 
 struct ObIvfRowkeyDistItem
@@ -866,6 +868,7 @@ private:
       blocksstable::ObIvfTopKCollector &collector,
       int64_t &collected_count);
   int append_async_ivf_topk(blocksstable::ObIvfTopKCollector &collector);
+  int project_distances(int64_t count);
 
 private:
   common::ObTabletID async_ivf_index_tablet_id_;
@@ -879,6 +882,10 @@ private:
   // Rowkeys borrow this buffer through lookup; reuse only after the previous
   // round finishes. Keep it alive on errors until the lookup is reused/released.
   common::ObSEArray<common::ObObj, 16> filter_rowkey_objs_;
+  // Entries follow saved_rowkeys_ in final Top-K order.
+  common::ObSEArray<float, 16> saved_distances_;
+  int64_t distance_output_pos_;
+  ObExpr *distance_expr_;
   bool partition_scan_finished_;
   bool is_adaptive_specify_by_hint_;
   // Preserve tree-construction estimates until Profile binding.

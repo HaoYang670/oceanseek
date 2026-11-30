@@ -5863,6 +5863,36 @@ int ObTscCgService::check_lookup_iter_type(ObDASBaseCtDef *scan_ctdef, bool &nee
   return ret;
 }
 
+int ObTscCgService::check_vec_lookup_iter_type(const ObLogTableScan &op,
+                                               const ObDASBaseCtDef *scan_ctdef,
+                                               const ExprFixedArray *&index_proj_exprs)
+{
+  int ret = OB_SUCCESS;
+  index_proj_exprs = nullptr;
+  const ObVecIndexInfo *vec_info = op.get_vector_index_info();
+  if (OB_ISNULL(vec_info) || OB_ISNULL(scan_ctdef)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("unexpected null vector lookup input", K(ret), KP(vec_info), KP(scan_ctdef));
+  } else if (vec_info->is_async_ivf_scan() && OB_NOT_NULL(vec_info->sort_key_.expr_)
+             && vec_info->sort_key_.expr_->has_flag(IS_CUT_CALC_EXPR)) {
+    if (OB_UNLIKELY(DAS_OP_SORT != scan_ctdef->op_type_)) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("expected sort for async IVF distance projection", K(ret), K(scan_ctdef->op_type_));
+    } else {
+      const ObDASSortCtDef *sort_ctdef = static_cast<const ObDASSortCtDef *>(scan_ctdef);
+      if (OB_UNLIKELY(sort_ctdef->sort_exprs_.count() != 1)
+          || OB_ISNULL(sort_ctdef->sort_exprs_.at(0))
+          || OB_UNLIKELY(!sort_ctdef->sort_exprs_.at(0)->is_vector_sort_expr())) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("invalid async IVF sort definition for distance projection", K(ret), KPC(sort_ctdef));
+      } else {
+        index_proj_exprs = &sort_ctdef->sort_exprs_;
+      }
+    }
+  }
+  return ret;
+}
+
 int ObTscCgService::generate_table_lookup_ctdef(const ObLogTableScan &op,
                                                 ObTableScanCtDef &tsc_ctdef,
                                                 ObDASBaseCtDef *scan_ctdef,
@@ -5945,6 +5975,7 @@ int ObTscCgService::generate_table_lookup_ctdef(const ObLogTableScan &op,
     }
   }
 
+  const ExprFixedArray *index_proj_exprs = nullptr;
   if (OB_SUCC(ret)) {
     ObDASOpType lookup_type = ObDASOpType::DAS_OP_INVALID;
     bool need_proj_relevance_score = false;
@@ -5952,9 +5983,12 @@ int ObTscCgService::generate_table_lookup_ctdef(const ObLogTableScan &op,
     
     if (OB_FAIL(check_lookup_iter_type(scan_ctdef, need_proj_relevance_score))) {
       LOG_WARN("check lookup iter type failed", K(ret));
+    } else if (op.is_vec_idx_scan() && OB_FAIL(check_vec_lookup_iter_type(op, scan_ctdef, index_proj_exprs))) {
+      LOG_WARN("check vector lookup iter type failed", K(ret));
     } else if (need_proj_relevance_score && OB_FAIL(GET_MIN_DATA_VERSION(MTL_ID(), data_version))) {
       LOG_WARN("get tenant data version failed", K(ret), K(data_version), K(MTL_ID()));
-    } else if (FALSE_IT(lookup_type = (need_proj_relevance_score && (data_version >= DATA_VERSION_4_3_5_1)) ?
+    } else if (FALSE_IT(lookup_type = (OB_NOT_NULL(index_proj_exprs)
+                                      || (need_proj_relevance_score && data_version >= DATA_VERSION_4_3_5_1)) ?
                                           ObDASOpType::DAS_OP_INDEX_PROJ_LOOKUP :
                                           ObDASOpType::DAS_OP_TABLE_LOOKUP)) {
     } else if (OB_FAIL(ObDASTaskFactory::alloc_das_ctdef(lookup_type, allocator, lookup_ctdef))) {
@@ -6033,11 +6067,16 @@ int ObTscCgService::generate_table_lookup_ctdef(const ObLogTableScan &op,
         ret = OB_ERR_UNEXPECTED;
         LOG_WARN("cast lookup ctdef to the op type struct failed", K(ret), K(lookup_ctdef->op_type_));
       } else {
-        ObIArray<ObExpr *> &rowkey_scan_output = ObDASTaskFactory::is_attached(scan_ctdef->op_type_) ?
-                                                     static_cast<ObDASAttachCtDef *>(scan_ctdef)->result_output_ :
-                                                     static_cast<ObDASScanCtDef *>(scan_ctdef)->result_output_;
-        if (OB_FAIL(cache_lookup_ctdef->index_scan_proj_exprs_.assign(rowkey_scan_output))) {
-          LOG_WARN("failed to assign index scan project column exprs", K(ret));
+        if (OB_NOT_NULL(index_proj_exprs)) {
+          ret = cache_lookup_ctdef->index_scan_proj_exprs_.assign(*index_proj_exprs);
+        } else {
+          ret = cache_lookup_ctdef->index_scan_proj_exprs_.assign(
+              ObDASTaskFactory::is_attached(scan_ctdef->op_type_)
+                  ? static_cast<ObDASAttachCtDef *>(scan_ctdef)->result_output_
+                  : static_cast<ObDASScanCtDef *>(scan_ctdef)->result_output_);
+        }
+        if (OB_FAIL(ret)) {
+          LOG_WARN("failed to assign index scan projection exprs", K(ret));
         } else if (OB_FAIL(append_array_no_dup(result_outputs, cache_lookup_ctdef->index_scan_proj_exprs_))) {
           LOG_WARN("failed to append final result outputs", K(ret));
         }

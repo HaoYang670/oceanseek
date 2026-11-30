@@ -9273,7 +9273,8 @@ int ObVectorIndexUtil::set_vector_index_param(const ObTableSchema *&vec_index_sc
                                               ObVecIdxExtraInfo &vec_extra_info,
                                               double &selectivity,
                                               sql::ObRawExpr *&vector_expr,
-                                              const sql::ObDMLStmt *&stmt)
+                                              const sql::ObDMLStmt *&stmt,
+                                              const bool has_special_filters)
 {
   int ret = OB_SUCCESS;
   if (OB_FAIL(vec_extra_info.set_vec_param_info(vec_index_schema))) {
@@ -9293,7 +9294,7 @@ int ObVectorIndexUtil::set_vector_index_param(const ObTableSchema *&vec_index_sc
                                       && query_param->is_set_last_distance_;
       const bool select_output_distance = stmt->is_contain_vector_origin_distance_calc();
       const bool has_offset = OB_NOT_NULL(stmt->get_offset_expr());
-      bool hnsw_can_cut = vec_extra_info.is_hnsw_vec_scan()
+      bool hnsw_can_cut = vec_extra_info.is_hnsw_vec_scan() && !has_special_filters
                        && (!vec_extra_info.is_hnsw_bq_scan() || bq_with_last_distance);
       // SELECT distance must be recalculated when VSAG distance cannot be safely reused.
       // Treat any OFFSET expression conservatively because its value may change when a
@@ -9304,7 +9305,11 @@ int ObVectorIndexUtil::set_vector_index_param(const ObTableSchema *&vec_index_sc
       }
       const bool hybrid_can_cut = vec_extra_info.is_hybrid_index() && !select_output_distance;
       const bool ipivf_can_cut = vec_extra_info.is_ipivf_scan() && !select_output_distance;
-      if (hnsw_can_cut || hybrid_can_cut || ipivf_can_cut) {
+      // Positional distance restore requires lookup to return every candidate in order.
+      const bool disk_bbq_can_cut = vec_extra_info.is_async_ivf_scan()
+                                && GET_MIN_CLUSTER_VERSION() >= CLUSTER_VERSION_4_6_3_1
+                                && !has_offset && !has_special_filters;
+      if (hnsw_can_cut || hybrid_can_cut || ipivf_can_cut || disk_bbq_can_cut) {
         FLOG_INFO("distance needn't calc", K(ret));
         vector_expr->add_flag(IS_CUT_CALC_EXPR);
       }

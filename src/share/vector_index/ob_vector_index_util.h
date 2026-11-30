@@ -1277,7 +1277,8 @@ public:
                                     ObVecIdxExtraInfo &vec_extra_info,
                                     double &selectivity,
                                     sql::ObRawExpr *&vector_expr,
-                                    const sql::ObDMLStmt *&stmt);
+                                    const sql::ObDMLStmt *&stmt,
+                                    const bool has_special_filters);
   static int set_adaptive_try_path(ObVecIdxExtraInfo& vc_info,
                                    const ObVectorIndexQueryParam *query_param,
                                    const bool is_primary_idx,

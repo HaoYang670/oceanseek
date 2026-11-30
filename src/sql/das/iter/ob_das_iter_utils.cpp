@@ -4626,7 +4626,7 @@ int ObDASIterUtils::create_vec_lookup_tree(ObTableScanParam &scan_param,
 /*
  * Async IVF CtDef Tree:
  *
- * ObDASTableLookupCtDef
+ * ObDASTableLookupCtDef or ObDASIndexProjLookupCtDef (with distance projection)
  * |-- ObDASSortCtDef
  * |   `-- ObDASVecAuxScanCtDef
  * |       |-- children_[0]: Filter/Input CtDef
@@ -4640,7 +4640,7 @@ int ObDASIterUtils::create_vec_lookup_tree(ObTableScanParam &scan_param,
  *
  * Async IVF Runtime Iter Tree:
  *
- *                            ObDASLocalLookupIter
+ *                   ObDASLocalLookupIter or ObDASCacheLookupIter
  *                           /                    \
  *                          /                      \
  * children_[0] / index_table_iter_    children_[1] / data_table_iter_
@@ -4684,12 +4684,16 @@ int ObDASIterUtils::create_async_ivf_lookup_tree(
   ObDASIVFAsyncIter *async_ivf_iter = nullptr;
   ObDASLocalLookupIter *lookup_iter = nullptr;
   ObDASScanIter *data_filter_iter = nullptr;
+  const bool project_distance = OB_NOT_NULL(attach_ctdef) &&
+      DAS_OP_INDEX_PROJ_LOOKUP == attach_ctdef->op_type_;
 
   if (OB_ISNULL(attach_ctdef) || OB_ISNULL(attach_rtdef)) {
     ret = OB_INVALID_ARGUMENT;
     LOG_WARN("invalid async ivf lookup definition", K(ret), KP(attach_ctdef), KP(attach_rtdef));
   } else if (OB_FAIL(ObDASUtils::find_target_das_def(
-                 attach_ctdef, attach_rtdef, DAS_OP_TABLE_LOOKUP, lookup_ctdef, lookup_rtdef))) {
+                 attach_ctdef, attach_rtdef,
+                 project_distance ? DAS_OP_INDEX_PROJ_LOOKUP : DAS_OP_TABLE_LOOKUP,
+                 lookup_ctdef, lookup_rtdef))) {
     LOG_WARN("failed to find async ivf table lookup definition", K(ret));
   } else if (OB_FAIL(ObDASUtils::find_target_das_def(
                  attach_ctdef, attach_rtdef, DAS_OP_SORT, sort_ctdef, sort_rtdef))) {
@@ -4732,7 +4736,23 @@ int ObDASIterUtils::create_async_ivf_lookup_tree(
     async_ivf_param.data_filter_ctdef_ = data_table_ctdef;
     async_ivf_param.data_filter_rtdef_ = lookup_rtdef->get_lookup_scan_rtdef();
 
-    if (OB_FAIL(create_das_scan_iter(
+    if (project_distance) {
+      const auto *proj_ctdef = static_cast<const ObDASIndexProjLookupCtDef *>(lookup_ctdef);
+      if (OB_ISNULL(sort_rtdef->eval_ctx_)
+          || OB_UNLIKELY(proj_ctdef->index_scan_proj_exprs_.count() != 1
+                      || sort_ctdef->sort_exprs_.count() != 1)
+          || OB_ISNULL(sort_ctdef->sort_exprs_.at(0))
+          || OB_UNLIKELY(proj_ctdef->index_scan_proj_exprs_.at(0) != sort_ctdef->sort_exprs_.at(0))) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("invalid async IVF distance projection", K(ret), KPC(proj_ctdef), KPC(sort_ctdef));
+      } else {
+        async_ivf_param.distance_expr_ = sort_ctdef->sort_exprs_.at(0);
+        async_ivf_param.output_ = &sort_ctdef->result_output_;
+      }
+    }
+
+    if (OB_FAIL(ret)) {
+    } else if (OB_FAIL(create_das_scan_iter(
             alloc,
             async_ivf_param.data_filter_ctdef_,
             async_ivf_param.data_filter_rtdef_,
@@ -4749,6 +4769,16 @@ int ObDASIterUtils::create_async_ivf_lookup_tree(
       LOG_WARN("failed to create async ivf filter input iter", K(ret));
     } else if (OB_FAIL(async_ivf_iter->refresh_partition_filter_path())) {
       LOG_WARN("failed to select async ivf partition filter path", K(ret));
+    } else if (project_distance) {
+      ObDASCacheLookupIter *cache_lookup_iter = nullptr;
+      if (OB_FAIL(create_cache_lookup_sub_tree(
+              scan_param, alloc, lookup_ctdef, lookup_rtdef, trans_desc,
+              async_ivf_iter->get_async_read_snapshot(), async_ivf_iter,
+              related_tablet_ids, cache_lookup_iter))) {
+        LOG_WARN("failed to create async IVF cache lookup iter", K(ret));
+      } else {
+        lookup_iter = cache_lookup_iter;
+      }
     } else if (OB_FAIL(create_local_lookup_sub_tree(
                    scan_param, alloc, vec_aux_ctdef, vec_aux_rtdef,
                    lookup_ctdef->get_lookup_scan_ctdef(),

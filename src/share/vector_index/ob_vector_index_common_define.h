@@ -22,6 +22,10 @@ constexpr static int64_t  OB_VECTOR_INDEX_MERGE_BASE_PERCENTAGE = 20;
 // TODO @lyl512932: DiskBBQ currently supports only 1-bit quantization;
 // revisit this default when additional bit widths are supported.
 constexpr static int8_t DISK_BBQ_RABITQ_BITS = 1;
+// Use the FP32 representation of the cutoff so a component of 1e-5 is accepted.
+constexpr static double DISK_BBQ_COSINE_MIN_NORM = 1e-5F;
+constexpr static double DISK_BBQ_COSINE_MIN_NORM_SQR =
+    DISK_BBQ_COSINE_MIN_NORM * DISK_BBQ_COSINE_MIN_NORM;
 constexpr static int64_t OB_ALTER_INDEX_PARAMS_MIN_PARALLEL_BUILD = 0;
 constexpr static int64_t OB_ALTER_INDEX_PARAMS_MAX_PARALLEL_BUILD = 64;
 

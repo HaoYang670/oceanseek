@@ -8,6 +8,7 @@
 #include "storage/blocksstable/vector_index/ob_ivf_capture_pipeline.h"
 #include "storage/blocksstable/vector_index/ob_ivf_tablet_context.h"
 #include "share/vector_index/hca/ob_vector_hca_common.h"
+#include "share/vector_index/ob_vector_index_common_define.h"
 #include "share/vector_type/ob_vector_common_util.h"
 #include "storage/ddl/ob_cg_row_tmp_file.h"
 #include "storage/direct_load/ob_direct_load_batch_datum_rows.h"
@@ -229,16 +230,26 @@ int ObIVFCaptureOperator::consume_batch(
                    K_(vector_dim), "vector_bytes", vector_bytes.length());
         }
         bool is_finite = true;
+        double cosine_norm_sqr = 0.0;
         for (int64_t d = 0; OB_SUCC(ret) && is_finite && d < vector_dim_; ++d) {
           float value = 0.0F;
           MEMCPY(&value, vector_bytes.ptr() + d * sizeof(float), sizeof(value));
           is_finite = std::isfinite(value);
+          if (is_finite && is_cosine_ && cosine_norm_sqr < DISK_BBQ_COSINE_MIN_NORM_SQR) {
+            const double component = value;
+            cosine_norm_sqr += component * component;
+          }
         }
         if (OB_SUCC(ret) && !is_finite) {
           // Like NULL, a source vector containing Inf/NaN is not indexable.
           // Skip before sampling/normalization/rotation; the deletion index
           // still invalidates any previously indexed version of this row.
           LOG_TRACE("non-finite IVF source vector", K(ret), K(i), K(row));
+          continue;
+        }
+        if (OB_SUCC(ret) && is_cosine_ && cosine_norm_sqr < DISK_BBQ_COSINE_MIN_NORM_SQR) {
+          // Skip near-zero cosine vectors like NULL sources.
+          LOG_TRACE("near-zero cosine IVF source vector", K(cosine_norm_sqr), K(i), K(row));
           continue;
         }
         if (OB_FAIL(ret)) {

@@ -271,6 +271,7 @@ public:
   inline common::ObString &get_sql_text() {return sql_text_;}
   // @brief Get the corresponding stmt
   inline virtual const ObDMLStmt *get_stmt() const { return stmt_; }
+  bool has_special_filters() const { return !special_filters_.empty(); }
 
   inline int get_stmt_type(stmt::StmtType &stmt_type) const
   {

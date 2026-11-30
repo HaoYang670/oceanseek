@@ -453,6 +453,9 @@ private:
                                        const bool is_vec_pre_filter = false,
                                        const bool is_vec_iter_filter = false);
   int check_lookup_iter_type(ObDASBaseCtDef *scan_ctdef, bool &need_proj_relevance_score);
+  int check_vec_lookup_iter_type(const ObLogTableScan &op,
+                                 const ObDASBaseCtDef *scan_ctdef,
+                                 const ExprFixedArray *&index_proj_exprs);
   int generate_match_ctdef(const ObLogTableScan &op,
                                  ObTableScanCtDef &tsc_ctdef,
                                  ObDASBaseCtDef *&root_ctdef);

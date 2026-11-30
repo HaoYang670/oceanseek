@@ -15,6 +15,7 @@
 #define private public
 #define protected public
 #include "sql/das/iter/ob_das_iter_utils.h"
+#include "sql/das/iter/ob_das_cache_lookup_iter.h"
 #include "sql/das/iter/ob_das_ivf_scan_iter.h"
 #include "sql/das/iter/ob_das_local_lookup_iter.h"
 #include "sql/das/iter/ob_das_scan_iter.h"
@@ -363,7 +364,8 @@ protected:
                             const bool primary_scan = false,
                             const ObVecIdxAdaTryPath try_path = ObVecIdxAdaTryPath::VEC_PATH_UNCHOSEN,
                             const int expected_ret = OB_SUCCESS,
-                            const ObVecIdxQueryStrategy strategy = ObVecIdxQueryStrategy::RECALL_FIRST)
+                            const ObVecIdxQueryStrategy strategy = ObVecIdxQueryStrategy::RECALL_FIRST,
+                            const bool project_distance = false)
   {
     const int64_t async_ivf_child_count = 3;
     const uint64_t data_table_id = 50001;
@@ -384,14 +386,18 @@ protected:
               init_vector_lookup_exprs(eval_ctx, query_vector, sizeof(query_vector),
                                        rowkey_expr, query_expr, limit_expr, distance_expr));
 
-    ObDASTableLookupCtDef lookup_ctdef(allocator_);
+    ObDASTableLookupCtDef table_lookup_ctdef(allocator_);
+    ObDASIndexProjLookupCtDef cache_lookup_ctdef(allocator_);
+    ObDASTableLookupCtDef &lookup_ctdef = project_distance ? cache_lookup_ctdef : table_lookup_ctdef;
     ObDASSortCtDef sort_ctdef(allocator_);
     ObDASVecAuxScanCtDef vec_scan_ctdef(allocator_);
     ObDASScanCtDef filter_input_ctdef(allocator_);
     ObDASScanCtDef ivf_scan_ctdef(allocator_);
     ObDASScanCtDef delete_scan_ctdef(allocator_);
     ObDASScanCtDef lookup_scan_ctdef(allocator_);
-    ObDASTableLookupRtDef lookup_rtdef;
+    ObDASTableLookupRtDef table_lookup_rtdef;
+    ObDASIndexProjLookupRtDef cache_lookup_rtdef;
+    ObDASTableLookupRtDef &lookup_rtdef = project_distance ? cache_lookup_rtdef : table_lookup_rtdef;
     ObDASSortRtDef sort_rtdef;
     ObDASVecAuxScanRtDef vec_scan_rtdef;
     ObDASScanRtDef filter_input_rtdef;
@@ -437,6 +443,15 @@ protected:
     ASSERT_EQ(OB_SUCCESS, lookup_scan_ctdef.rowkey_exprs_.init(1));
     ASSERT_EQ(OB_SUCCESS, lookup_scan_ctdef.result_output_.init(1));
     ASSERT_EQ(OB_SUCCESS, sort_ctdef.sort_exprs_.push_back(&distance_expr));
+    if (project_distance) {
+      int64_t frame_pos = 512;
+      init_expr_frame(distance_expr, ObDoubleType, OBJ_DATUM_8BYTE_DATA, sizeof(double), frame_pos);
+      ASSERT_EQ(OB_SUCCESS, sort_ctdef.result_output_.init(2));
+      ASSERT_EQ(OB_SUCCESS, sort_ctdef.result_output_.push_back(&rowkey_expr));
+      ASSERT_EQ(OB_SUCCESS, sort_ctdef.result_output_.push_back(&distance_expr));
+      ASSERT_EQ(OB_SUCCESS, cache_lookup_ctdef.index_scan_proj_exprs_.assign(sort_ctdef.sort_exprs_));
+      ASSERT_EQ(OB_SUCCESS, cache_lookup_ctdef.result_output_.assign(sort_ctdef.result_output_));
+    }
     sort_ctdef.limit_expr_ = &limit_expr;
     ASSERT_EQ(OB_SUCCESS, vec_scan_ctdef.result_output_.push_back(&rowkey_expr));
     ASSERT_EQ(OB_SUCCESS, ivf_scan_ctdef.rowkey_exprs_.push_back(&rowkey_expr));
@@ -514,6 +529,29 @@ protected:
       ObDASLocalLookupIter *lookup_iter = static_cast<ObDASLocalLookupIter *>(iter_tree);
       EXPECT_EQ(&snapshot, async_ivf_iter->sql_snapshot_);
       EXPECT_EQ(async_ivf_iter->get_async_read_snapshot(), lookup_iter->snapshot_);
+      if (project_distance) {
+        EXPECT_EQ(&sort_ctdef.result_output_, async_ivf_iter->get_output());
+        EXPECT_EQ(&cache_lookup_ctdef.result_output_, lookup_iter->get_output());
+        EXPECT_EQ(int64_t{ObDASLookupIterParam::LOCAL_LOOKUP_ITER_DEFAULT_BATCH_ROW_COUNT},
+                  lookup_iter->default_batch_row_count_);
+        EXPECT_EQ(ObQueryFlag::KeepOrder, lookup_scan_rtdef.scan_flag_.scan_order_);
+        blocksstable::ObIvfTopKCollector collector;
+        ASSERT_EQ(OB_SUCCESS, collector.init(2, allocator_));
+        ASSERT_EQ(OB_SUCCESS, collector.push(0, 70, 9.0F));
+        ASSERT_EQ(OB_SUCCESS, collector.push(0, 50, 4.0F));
+        ASSERT_EQ(OB_SUCCESS, async_ivf_iter->append_async_ivf_topk(collector));
+        ASSERT_EQ(OB_SUCCESS, async_ivf_iter->gen_rowkeys_itr());
+        ASSERT_EQ(OB_SUCCESS, async_ivf_iter->get_next_row());
+        EXPECT_EQ(50, rowkey_expr.locate_expr_datum(eval_ctx).get_uint64());
+        EXPECT_DOUBLE_EQ(2.0, distance_expr.locate_expr_datum(eval_ctx).get_double());
+        int64_t count = 0;
+        ASSERT_EQ(OB_SUCCESS, async_ivf_iter->get_next_rows(count, 1));
+        EXPECT_EQ(1, count);
+        EXPECT_EQ(70, rowkey_expr.locate_expr_datum(eval_ctx).get_uint64());
+        EXPECT_DOUBLE_EQ(3.0, distance_expr.locate_expr_datum(eval_ctx).get_double());
+        EXPECT_EQ(OB_ITER_END, async_ivf_iter->get_next_rows(count, 1));
+        EXPECT_EQ(0, count);
+      }
       EXPECT_EQ(try_path, async_ivf_iter->vec_idx_try_path_);
       ObDASIter *filter_iter = async_ivf_iter->get_inv_idx_scan_iter();
       ASSERT_NE(nullptr, filter_iter);
@@ -980,6 +1018,12 @@ TEST_F(TestDASAsyncIVFScanIter, ordinary_query_builds_async_ivf_local_lookup_tre
   verify_runtime_tree(ObVecIndexType::VEC_INDEX_POST_WITHOUT_FILTER);
 }
 
+TEST_F(TestDASAsyncIVFScanIter, projected_distance_uses_cache_lookup_with_async_snapshot)
+{
+  verify_runtime_tree(ObVecIndexType::VEC_INDEX_POST_WITHOUT_FILTER, false, false,
+      ObVecIdxAdaTryPath::VEC_PATH_UNCHOSEN, OB_SUCCESS, ObVecIdxQueryStrategy::RECALL_FIRST, true);
+}
+
 TEST_F(TestDASAsyncIVFScanIter, iterative_filter_builds_async_ivf_local_lookup_tree)
 {
   verify_runtime_tree(ObVecIndexType::VEC_INDEX_POST_ITERATIVE_FILTER);
@@ -1397,6 +1441,63 @@ TEST_F(TestDASAsyncIVFScanIter, residual_lookup_creation_failure_releases_only_o
     }
     EXPECT_TRUE(index_iter.inited_);
   }
+}
+
+TEST_F(TestDASAsyncIVFScanIter, cache_lookup_creation_failure_keeps_async_ivf_child_alive)
+{
+  const float query_vector[] = {1.0F, 0.0F};
+  ObExecContext exec_ctx(allocator_);
+  ObEvalCtx eval_ctx(exec_ctx);
+  ObExpr rowkey_expr;
+  ObExpr query_expr;
+  ObExpr limit_expr;
+  ObExpr distance_expr;
+  ASSERT_EQ(OB_SUCCESS, init_vector_lookup_exprs(eval_ctx, query_vector, sizeof(query_vector),
+      rowkey_expr, query_expr, limit_expr, distance_expr));
+  ObDASVecAuxScanCtDef index_ctdef(allocator_);
+  ObDASVecAuxScanRtDef index_rtdef;
+  index_rtdef.eval_ctx_ = &eval_ctx;
+  index_rtdef.ctdef_ = &index_ctdef;
+  ObDASScanCtDef lookup_ctdef(allocator_);
+  ObDASScanRtDef lookup_rtdef;
+  lookup_rtdef.eval_ctx_ = &eval_ctx;
+  lookup_rtdef.ctdef_ = &lookup_ctdef;
+  ASSERT_EQ(OB_SUCCESS, lookup_ctdef.rowkey_exprs_.init(1));
+  ASSERT_EQ(OB_SUCCESS, lookup_ctdef.rowkey_exprs_.push_back(&rowkey_expr));
+  ObDASIndexProjLookupCtDef cache_ctdef(allocator_);
+  ObDASIndexProjLookupRtDef cache_rtdef;
+  ObDASBaseCtDef *ctdef_children[] = {&index_ctdef, &lookup_ctdef};
+  ObDASBaseRtDef *rtdef_children[] = {&index_rtdef, &lookup_rtdef};
+  cache_ctdef.children_cnt_ = ARRAYSIZEOF(ctdef_children);
+  cache_ctdef.children_ = ctdef_children;
+  cache_rtdef.children_cnt_ = ARRAYSIZEOF(rtdef_children);
+  cache_rtdef.children_ = rtdef_children;
+  cache_rtdef.ctdef_ = &cache_ctdef;
+  ASSERT_EQ(OB_SUCCESS, cache_ctdef.index_scan_proj_exprs_.init(1));
+  ASSERT_EQ(OB_SUCCESS, cache_ctdef.index_scan_proj_exprs_.push_back(&distance_expr));
+  ObTableScanParam scan_param;
+  scan_param.ls_id_ = ObLSID(1);
+  ObDASRelatedTabletID tablet_ids(allocator_);
+  tablet_ids.lookup_tablet_id_ = ObTabletID(100001);
+  transaction::ObTxReadSnapshot snapshot;
+  ASSERT_EQ(OB_SUCCESS, snapshot.core_.version_.convert_for_tx(120));
+  ObDASIVFAsyncIter index_iter;
+  index_iter.inited_ = true;
+  // The factory must release its cache and scan if allocating the child array fails.
+  AsyncIVFFailAllocator fail_allocator(allocator_, 3);
+  ObDASCacheLookupIter *lookup_iter = nullptr;
+  EXPECT_EQ(OB_ALLOCATE_MEMORY_FAILED, ObDASIterUtils::create_cache_lookup_sub_tree(
+      scan_param, fail_allocator, &cache_ctdef, &cache_rtdef, nullptr, &snapshot,
+      &index_iter, tablet_ids, lookup_iter));
+  EXPECT_EQ(nullptr, lookup_iter);
+  EXPECT_TRUE(index_iter.is_inited());
+  ASSERT_EQ(2, fail_allocator.allocations_.size());
+  for (void *ptr : fail_allocator.allocations_) {
+    EXPECT_FALSE(static_cast<ObDASIter *>(ptr)->is_inited());
+  }
+  auto *released_lookup = static_cast<ObDASCacheLookupIter *>(
+      static_cast<ObDASIter *>(fail_allocator.allocations_.back()));
+  EXPECT_EQ(nullptr, released_lookup->index_proj_rows_.store_rows_);
 }
 
 TEST_F(TestDASAsyncIVFScanIter, pre_filter_merges_segment_topk_before_limit_and_offset)

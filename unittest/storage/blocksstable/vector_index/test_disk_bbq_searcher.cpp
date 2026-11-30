@@ -3333,7 +3333,7 @@ TEST_F(TestIVFSSTableWriter,
 }
 
 TEST_F(TestIVFSSTableWriter,
-    disk_bbq_cos_zero_query_searches_cold_and_cached_centroids_and_brute_force)
+    disk_bbq_cos_zero_query_rejected_with_cold_and_cached_centroids_and_brute_force)
 {
   const int32_t dim = 4;
   const int64_t cids[] = {0, 0};
@@ -3341,7 +3341,8 @@ TEST_F(TestIVFSSTableWriter,
   float vectors[] = {1.0F, 0.0F, 0.0F, 0.0F,
                      0.0F, 1.0F, 0.0F, 0.0F};
   float centroid[] = {1.0F, 1.0F, 0.0F, 0.0F};
-  float query[dim] = {0};
+  float query[dim] = {1.0F, 0.0F, 0.0F, 0.0F};
+  float zero_query[dim] = {-0.0F, 0.0F, 0.0F, 0.0F};
   char flip[4 * dim / CHAR_BIT] = {0};
   ASSERT_EQ(OB_SUCCESS, prepare_write_env());
   ASSERT_EQ(OB_SUCCESS, write_disk_bbq_index(vectors, cids, vids, 2,
@@ -3357,20 +3358,33 @@ TEST_F(TestIVFSSTableWriter,
       share::ObLSID(IVF_LS_ID), ls_mgr, false /* check_ls_exist */));
 
   scan_context_.ls_id_ = IVF_LS_ID;
-  const int64_t limits[] = {1, 1, 10};
-  for (const int64_t k : limits) {
+  for (const bool cache_warmed : {false, true}) {
     ObIvfKnnSearchParam query_param;
-    fill_search_params(query_param, query, dim, k);
+    fill_search_params(query_param, zero_query, dim, 10);
     ObIvfKnnSearchResult result;
     {
       ObIvfSearcherGuard searcher;
       ASSERT_EQ(OB_SUCCESS,
           create_ivf_searcher(sstable_, scan_param_, scan_context_, searcher.get()));
-      ASSERT_EQ(OB_SUCCESS, searcher->knn_search(query_param, result));
+      ASSERT_EQ(OB_INVALID_ARGUMENT, searcher->knn_search(query_param, result));
     }
-    ASSERT_EQ(std::min(k, static_cast<int64_t>(2)), result.count());
-    for (int64_t i = 0; i < result.count(); ++i) {
-      EXPECT_FLOAT_EQ(1.0F, result.at(i).distance_);
+    ASSERT_EQ(0, result.count());
+
+    ObIvfSearcherGuard post_searcher;
+    ASSERT_EQ(OB_SUCCESS,
+        create_ivf_searcher(sstable_, scan_param_, scan_context_, post_searcher.get()));
+    ObIvfCandidateProgress progress;
+    ASSERT_EQ(OB_INVALID_ARGUMENT, post_searcher->next_candidate_batch(query_param,
+        std::numeric_limits<float>::infinity(), result, progress, 32));
+    ASSERT_EQ(0, result.count());
+
+    if (!cache_warmed) {
+      ObIvfSearcherGuard searcher;
+      ASSERT_EQ(OB_SUCCESS,
+          create_ivf_searcher(sstable_, scan_param_, scan_context_, searcher.get()));
+      fill_search_params(query_param, query, dim, 10);
+      ASSERT_EQ(OB_SUCCESS, searcher->knn_search(query_param, result));
+      ASSERT_EQ(2, result.count());
     }
     ObIvfCacheMgrGuard cache_guard;
     ASSERT_EQ(OB_SUCCESS, service->acquire_ivf_cache_mgr_guard(
@@ -3380,18 +3394,6 @@ TEST_F(TestIVFSSTableWriter,
         IVF_SSTABLE_CENTROID_CACHE, cache));
     ASSERT_NE(nullptr, cache);
     EXPECT_TRUE(cache->is_completed());
-
-    ObIvfSearcherGuard post_searcher;
-    ASSERT_EQ(OB_SUCCESS,
-        create_ivf_searcher(sstable_, scan_param_, scan_context_, post_searcher.get()));
-    ObIvfCandidateProgress progress;
-    ASSERT_EQ(OB_SUCCESS, post_searcher->next_candidate_batch(query_param,
-        std::numeric_limits<float>::infinity(), result, progress, 32));
-    ASSERT_EQ(2, result.count());
-    for (int64_t i = 0; i < result.count(); ++i) {
-      EXPECT_EQ(vids[i], result.at(i).vid_);
-      EXPECT_FLOAT_EQ(1.0F, result.at(i).distance_);
-    }
   }
 
   {
@@ -3416,16 +3418,14 @@ TEST_F(TestIVFSSTableWriter,
   ObIvfPreFilter filter;
   ASSERT_EQ(OB_SUCCESS, filter.init(allowed));
   ObIvfKnnSearchParam query_param;
-  fill_search_params(query_param, query, dim, 10);
+  fill_search_params(query_param, zero_query, dim, 10);
   query_param.pre_filter_ = &filter;
   ObIvfSearcherGuard searcher;
   ASSERT_EQ(OB_SUCCESS,
       create_ivf_searcher(sstable_, scan_param_, scan_context_, searcher.get()));
   ObIvfKnnSearchResult result;
-  ASSERT_EQ(OB_SUCCESS, searcher->brute_force_search(query_param, result));
-  ASSERT_EQ(1, result.count());
-  EXPECT_EQ(vids[1], result.at(0).vid_);
-  EXPECT_FLOAT_EQ(1.0F, result.at(0).distance_);
+  ASSERT_EQ(OB_INVALID_ARGUMENT, searcher->brute_force_search(query_param, result));
+  ASSERT_EQ(0, result.count());
 }
 
 TEST_F(TestIVFSSTableWriter,
