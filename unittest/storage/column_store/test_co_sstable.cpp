@@ -10,6 +10,7 @@
 #define protected public
 
 #include "storage/schema_utils.h"
+#include "storage/tablet/ob_tablet_persist_common.h"
 #include "mtlenv/mock_tenant_module_env.h"
 
 
@@ -290,6 +291,120 @@ TEST_F(TestCOSSTable, co_table_basic_test)
   ASSERT_EQ(buf_len, pos);
 }
 
+
+class CountingMetaWriteOp : public ObSSTableMetaPersistHelper::IWriteOperator
+{
+public:
+  bool is_valid() const override { return true; }
+
+  int do_write(const ObIArray<ObSharedObjectWriteInfo> &infos) override
+  {
+    int ret = IWriteOperator::do_write(infos);
+    for (int64_t i = 0; OB_SUCC(ret) && i < infos.count(); ++i) {
+      ObMetaDiskAddr addr;
+      MacroBlockId id;
+      id.set_storage_object_type(
+          static_cast<uint64_t>(ObStorageObjectType::SHARED_MAJOR_META_MACRO));
+      id.set_second_id(TestCOSSTable::TEST_TABLET_ID);
+      id.set_fourth_id(100);
+      id.set_fifth_id(++written_count_);
+      if (OB_FAIL(addr.set_block_addr(id, 0, infos.at(i).size_, ObMetaDiskAddr::BLOCK))) {
+      } else if (OB_FAIL(written_addrs_.push_back(addr))) {
+      }
+    }
+    return ret;
+  }
+
+  int64_t written_count_ = 0;
+};
+
+TEST(TestCOSSTablePersist, direct_load_co_size_limit_precedes_external_cg_write)
+{
+  // A direct load can inline a CO at the limit. One byte over must reject before writing its CG.
+  ObTenantBase tenant(OB_SYS_TENANT_ID);
+  ObTenantBase *saved_tenant = ObTenantEnv::get_tenant();
+  ObTenantEnv::set_tenant(&tenant);
+  const uint64_t version = DATA_VERSION_4_6_3_1;
+  const uint64_t saved_mock = ATOMIC_LOAD(&ODV_MGR.mock_data_version_);
+  ODV_MGR.set_mock_data_version(version);
+  const ObServerMode saved_mode = GCTX.startup_mode_;
+  GCTX.startup_mode_ = ObServerMode::SHARED_STORAGE_MODE;
+  DEFER({
+    GCTX.startup_mode_ = saved_mode;
+    ODV_MGR.set_mock_data_version(saved_mock);
+    ObTenantEnv::set_tenant(saved_tenant);
+  });
+  ObArenaAllocator allocator;
+  const ObTabletID tablet_id(TestCOSSTable::TEST_TABLET_ID);
+  const int64_t snapshot = 100;
+  ObTableSchema table_schema;
+  TestSchemaUtils::prepare_data_schema(table_schema);
+  ObStorageSchema schema;
+  ASSERT_EQ(OB_SUCCESS, schema.init(allocator, table_schema, lib::Worker::CompatMode::MYSQL,
+      false, version, false));
+  ObTabletCreateSSTableParam param;
+  ASSERT_EQ(OB_SUCCESS, param.init_for_empty_major_sstable(tablet_id, schema, snapshot,
+      -1, false, false));
+  param.row_count_ = 1;
+  param.micro_block_cnt_ = 1;
+  param.data_blocks_cnt_ = 1;
+  TestCOSSTable::generate_table_key(ObITable::COLUMN_ORIENTED_SSTABLE, 0, snapshot,
+      param.table_key_);
+  param.co_base_type_ = ObCOSSTableBaseType::ALL_CG_TYPE;
+  param.column_group_cnt_ = 2;
+  ObCOSSTableV2 co;
+  ASSERT_EQ(OB_SUCCESS, co.init(param, &allocator));
+  TestCOSSTable::generate_table_key(ObITable::NORMAL_COLUMN_GROUP_SSTABLE, 0, snapshot,
+      param.table_key_);
+  param.table_key_.column_group_idx_ = 1;
+  param.co_base_type_ = ObCOSSTableBaseType::INVALID_TYPE;
+  param.column_group_cnt_ = 1;
+  ObSSTable cg;
+  ASSERT_EQ(OB_SUCCESS, cg.init(param, &allocator));
+  ASSERT_FALSE(cg.is_empty());
+  ObSEArray<ObITable *, 1> children;
+  ASSERT_EQ(OB_SUCCESS, children.push_back(&cg));
+  ASSERT_EQ(OB_SUCCESS, co.fill_cg_sstables(children, OB_INVALID_INDEX_INT64));
+  ASSERT_TRUE(co.is_loaded());
+  const int64_t size = co.get_serialize_size(version);
+  ASSERT_GT(size, 1);
+  ObBlockInfoSet blocks;
+  ASSERT_EQ(OB_SUCCESS, blocks.init(16, 16, 16, 16, 16));
+  ObSEArray<ObSharedObjectsWriteCtx, 1> linked_blocks;
+  ObSSTableMetaPersistCtx ctx(blocks, linked_blocks, allocator);
+  ASSERT_EQ(OB_SUCCESS, ctx.init(ObCtxIds::DEFAULT_CTX_ID, 16));
+  ObTabletPersisterParam persist_param(version, ObLSID(1001), tablet_id, 0, snapshot, 0,
+      nullptr, nullptr, false, SCN::min_scn(), 0);
+  int64_t macro_seq = 0;
+  CountingMetaWriteOp writes;
+  ObCOSSTableV2 *out = nullptr;
+  ObSSTableMetaPersistHelper exact(persist_param, ctx, size, macro_seq);
+  ASSERT_EQ(OB_SUCCESS, exact.register_write_op(&writes));
+  ASSERT_EQ(OB_SUCCESS, exact.do_persist_for_full_direct_load(&co, out));
+  ASSERT_EQ(nullptr, out);
+  ASSERT_EQ(0, writes.written_count_);
+  ObSSTableMetaPersistHelper over(persist_param, ctx, size - 1, macro_seq);
+  ASSERT_EQ(OB_SUCCESS, over.register_write_op(&writes));
+  ASSERT_EQ(OB_NOT_SUPPORTED, over.do_persist_for_full_direct_load(&co, out));
+  ASSERT_EQ(nullptr, out);
+  ASSERT_EQ(0, writes.written_count_);
+  ASSERT_TRUE(linked_blocks.empty());
+
+  // The same CO in a tablet table store writes the child first and then the root.
+  ObTabletTableStore store;
+  ObTabletTableStore persisted;
+  ObTablet tablet;
+  ASSERT_EQ(OB_SUCCESS, store.init(allocator, tablet, nullptr, nullptr));
+  ASSERT_EQ(OB_SUCCESS, store.major_tables_.init(allocator, &co));
+  ObMultiTimeStats stats(&allocator, -1);
+  int64_t meta_size = 0;
+  ASSERT_EQ(OB_SUCCESS, over.do_persist_all_sstables(store, allocator, stats,
+      persisted, meta_size));
+  ASSERT_EQ(1, ctx.cg_sstable_cnt_);
+  ASSERT_EQ(1, ctx.large_co_sstable_cnt_);
+  ASSERT_EQ(2, writes.written_count_);
+  ASSERT_EQ(1, persisted.get_major_sstables().count());
+}
 
 TEST_F(TestCOSSTable, get_cg_table_test)
 {

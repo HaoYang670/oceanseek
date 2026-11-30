@@ -2,6 +2,7 @@
  * Copyright (C) 2026 OceanBase
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <future>
 #include "deps/oblib/unittest/lib/unittest_diagnostic_info_util.h"
 #include "test_shared_meta_common.h"
 #include "mittest/shared_storage/clean_residual_data.h"
@@ -29,6 +30,7 @@
 #include "storage/tx/ob_tx_log.h"
 #include "logservice/ob_log_handler.h"
 #include "share/ob_async_index_refresh_util.h"
+#include "share/ob_debug_sync.h"
 #include "unittest/storage/init_basic_struct.h"
 #include "storage/schema_utils.h"
 #include "sensitive_test/object_storage/object_storage_authorization_info.h"
@@ -114,6 +116,22 @@ public:
 private:
   share::ObTenantRole::Role role_;
 };
+
+// A 4.6.3.0 END stores the piece buffer last, with no checkpoint flag or table type.
+struct LegacyLobEnd
+{
+  OB_UNIS_VERSION(1);
+public:
+  ObDDLIncLogBasic basic_;
+  bool is_rollback_;
+  bool is_co_sstable_;
+  ObString data_;
+  ObString lob_meta_;
+  SCN start_scn_;
+  ObString lob_piece_;
+};
+OB_SERIALIZE_MEMBER(LegacyLobEnd, basic_, is_rollback_, is_co_sstable_, data_, lob_meta_,
+    start_scn_, lob_piece_);
 
 struct RecEndContext
 {
@@ -394,6 +412,7 @@ protected:
   }
 
   void check_lob_end_retry(const bool empty_lob_piece);
+  void insert_across_end_version_change(const char *sql);
 
 #ifdef ERRSIM
   int prepare_full_inc_kv_queue(RecEndContext &ctx, const ObTransID &trans_id,
@@ -1588,6 +1607,33 @@ void TestDliEndRecCheckpoint::check_lob_end_retry(const bool empty_lob_piece)
       }
     }
   }
+  if (empty_lob_piece) {
+    // Main and LOB meta already cover END. A finite empty piece still needs Link for a legacy END.
+    RecEndContext &piece = contexts[2];
+    ASSERT_EQ(OB_SUCCESS, record_replay_start(piece, 77023));
+    ASSERT_TRUE(tables[2].get_end_scn().is_valid_and_not_min());
+    const LegacyLobEnd legacy{log.get_log_basic(), log.is_rollback(), log.is_co_sstable(),
+        log.get_data_inc_major_buffer(), log.get_lob_meta_inc_major_buffer(), log.get_start_scn(),
+        log.get_lob_piece_inc_major_buffer()};
+    const int64_t size = legacy.get_serialize_size();
+    char *buf = static_cast<char *>(main.allocator_.alloc(size));
+    ASSERT_NE(nullptr, buf);
+    int64_t pos = 0;
+    ASSERT_EQ(OB_SUCCESS, legacy.serialize(buf, size, pos));
+    ASSERT_EQ(size, pos);
+    ObDDLIncCommitLog decoded;
+    pos = 0;
+    ASSERT_EQ(OB_SUCCESS, decoded.deserialize(buf, size, pos));
+    ASSERT_EQ(size, pos);
+    ASSERT_FALSE(decoded.need_check_ddl_checkpoint());
+    MTL_SET_TENANT_ROLE_CACHE(share::ObTenantRole::STANDBY_TENANT);
+    ASSERT_EQ(OB_SUCCESS, replayer.replay_inc_commit(decoded, main.end_scn_));
+    ASSERT_EQ(OB_SUCCESS, piece.ls_.get_ls()->get_tablet(piece.tablet_id_, piece.local_));
+    ASSERT_EQ(main.end_scn_, piece.local_.get_obj()->get_ddl_checkpoint_scn());
+    int64_t count = 0;
+    ASSERT_EQ(OB_SUCCESS, inc_major_count(piece.local_, count));
+    ASSERT_EQ(1, count);
+  }
   role_guard.restore();
   ObSqlString drop;
   ASSERT_EQ(OB_SUCCESS, drop.assign_fmt("drop table %s", name));
@@ -1763,9 +1809,50 @@ TEST_F(TestDliEndRecCheckpoint, final_publication_uses_latest_batch_scn_without_
   ASSERT_EQ(OB_SUCCESS, exe_sql("drop table rec_end_publish_boundary"));
 }
 
+void TestDliEndRecCheckpoint::insert_across_end_version_change(const char *sql)
+{
+  ObMalloc allocator;
+  ObDSSessionActions actions;
+  ASSERT_EQ(OB_SUCCESS, actions.init(1024, allocator));
+  ObDebugSyncAction pause;
+  pause.sync_point_ = BEFORE_WRITE_INC_MAJOR_END;
+  pause.execute_ = 1;
+  pause.timeout_ = 120_s;
+  ASSERT_EQ(OB_SUCCESS, pause.signal_.assign("rec_end_version_paused"));
+  ASSERT_EQ(OB_SUCCESS, pause.wait_.assign("rec_end_version_resume"));
+  char saved_timeout[32];
+  ASSERT_EQ(OB_SUCCESS, databuff_printf(saved_timeout, sizeof(saved_timeout), "%ldus",
+      static_cast<int64_t>(GCONF.debug_sync_timeout)));
+  ASSERT_TRUE(GCONF.debug_sync_timeout.set_value("120s"));
+  const char *resume = "now signal rec_end_version_resume";
+  std::future<int> insert;
+  DEFER({
+    EXPECT_EQ(OB_SUCCESS, GDS.set_global_action(false, true, pause));
+    if (insert.valid()) {
+      EXPECT_EQ(OB_SUCCESS, GDS.add_debug_sync(resume, false, actions));
+      EXPECT_EQ(OB_SUCCESS, insert.get());
+    }
+    EXPECT_TRUE(GCONF.debug_sync_timeout.set_value(saved_timeout));
+  });
+  ASSERT_EQ(OB_SUCCESS, GDS.set_global_action(false, false, pause));
+  insert = std::async(std::launch::async, &TestSharedMetaService::exe_sql, this, sql);
+  const int64_t start = ObTimeUtility::current_monotonic_time();
+  ASSERT_EQ(OB_SUCCESS, GDS.add_debug_sync(
+      "now wait_for rec_end_version_paused timeout 60000000", false, actions));
+  // A debug-sync wait also returns success on timeout; require the writer to reach the point.
+  ASSERT_LT(ObTimeUtility::current_monotonic_time() - start, 59_s);
+  ASSERT_TRUE(std::future_status::timeout == insert.wait_for(std::chrono::seconds(0)));
+  ODV_MGR.set_mock_data_version(DATA_VERSION_4_6_3_1);
+  uint64_t live_version = 0;
+  ASSERT_EQ(OB_SUCCESS, GET_MIN_DATA_VERSION(MTL_ID(), live_version));
+  ASSERT_EQ(DATA_VERSION_4_6_3_1, live_version);
+  ASSERT_EQ(OB_SUCCESS, GDS.add_debug_sync(resume, false, actions));
+  ASSERT_EQ(OB_SUCCESS, insert.get());
+}
+
 TEST_F(TestDliEndRecCheckpoint, primary_end_checkpoint_flag_follows_async_index_activation)
 {
-  // Real 4.6.3.0 ENDs retain their opt-in flag after the tenant configuration changes.
+  // An END uses the legacy opt-in in 4.6.3.0 and enables checkpoint checks by version in 4.6.3.1.
   share::ObTenantSwitchGuard tenant;
   ASSERT_EQ(OB_SUCCESS, tenant.switch_to(run_ctx_.tenant_id_));
   omt::ObTenantConfigGuard config(TENANT_CONF(MTL_ID()));
@@ -1780,12 +1867,27 @@ TEST_F(TestDliEndRecCheckpoint, primary_end_checkpoint_flag_follows_async_index_
     ODV_MGR.set_mock_data_version(saved_mock);
   });
   version.update_data_version(0);
-  ODV_MGR.set_mock_data_version(DATA_VERSION_4_6_3_0);
-  for (int64_t mode = 0; mode < 2; ++mode) {
-    const bool enabled = mode != 0;
-    config->_enable_async_index = enabled;
-    ASSERT_EQ(enabled, ObAsyncIndexRefreshUtil::is_async_index_enabled(MTL_ID()));
-    const char *name = enabled ? "rec_end_gate_on" : "rec_end_gate_off";
+  struct EndFlagCase {
+    uint64_t data_version_;
+    bool async_index_enabled_;
+    bool expected_flag_;
+    bool upgrade_before_end_;
+    const char *table_name_;
+  };
+  const EndFlagCase cases[] = {
+    {DATA_VERSION_4_6_3_0, false, false, false, "rec_end_gate_off"},
+    {DATA_VERSION_4_6_3_0, true, true, false, "rec_end_gate_on"},
+    // The batch captured 4.6.3.0 before the live version crossed the END flag boundary.
+    {DATA_VERSION_4_6_3_0, false, false, true, "rec_end_gate_upgrade"},
+    {DATA_VERSION_4_6_3_1, false, true, false, "rec_end_gate_4631_off"},
+  };
+  for (const EndFlagCase &test_case : cases) {
+    const char *name = test_case.table_name_;
+    SCOPED_TRACE(name);
+    ODV_MGR.set_mock_data_version(test_case.data_version_);
+    config->_enable_async_index = test_case.async_index_enabled_;
+    ASSERT_EQ(test_case.async_index_enabled_,
+        ObAsyncIndexRefreshUtil::is_async_index_enabled(MTL_ID()));
     ObSqlString sql;
     ASSERT_EQ(OB_SUCCESS, sql.assign_fmt("create table %s (a bigint primary key)", name));
     ASSERT_EQ(OB_SUCCESS, exe_sql(sql.ptr()));
@@ -1793,7 +1895,11 @@ TEST_F(TestDliEndRecCheckpoint, primary_end_checkpoint_flag_follows_async_index_
         "insert /*+ direct(true, 0, 'inc_replace') enable_parallel_dml parallel(2) "
         "query_timeout(120000000) */ into %s "
         "select row_number() over() from table(generator(4))", name));
-    ASSERT_EQ(OB_SUCCESS, exe_sql(sql.ptr()));
+    if (test_case.upgrade_before_end_) {
+      ASSERT_NO_FATAL_FAILURE(insert_across_end_version_change(sql.ptr()));
+    } else {
+      ASSERT_EQ(OB_SUCCESS, exe_sql(sql.ptr()));
+    }
     ObTabletID tablet_id;
     ObLSID ls_id;
     ASSERT_EQ(OB_SUCCESS, get_tablet_and_ls_id(name, tablet_id, ls_id));
@@ -1817,8 +1923,8 @@ TEST_F(TestDliEndRecCheckpoint, primary_end_checkpoint_flag_follows_async_index_
         SCN::max_scn(), allocator, ObTabletDDLCompleteMdsUserDataKey(trans_id), completed));
     ASSERT_TRUE(completed.inc_major_commit_scn_.is_valid_and_not_min());
 
-    // Read the committed transaction log, not the current parameter or an archive filename.
-    config->_enable_async_index = !enabled;
+    // Read the persisted flag with the live switch set opposite to its expected value.
+    config->_enable_async_index = !test_case.expected_flag_;
     palf::PalfBufferIterator iterator;
     ASSERT_EQ(OB_SUCCESS, ls.get_ls()->get_log_handler()->seek(
         completed.inc_major_commit_scn_, iterator));
@@ -1846,8 +1952,8 @@ TEST_F(TestDliEndRecCheckpoint, primary_end_checkpoint_flag_follows_async_index_
           ObDDLIncCommitLog end;
           ASSERT_EQ(OB_SUCCESS, tx_log.get_dli_buf().deserialize_log_object(&end));
           ASSERT_EQ(tablet_id, end.get_log_basic().get_tablet_id());
-          ASSERT_EQ(DATA_VERSION_4_6_3_0, end.get_log_basic().get_data_format_version());
-          ASSERT_EQ(enabled, end.need_check_ddl_checkpoint());
+          ASSERT_EQ(test_case.data_version_, end.get_log_basic().get_data_format_version());
+          ASSERT_EQ(test_case.expected_flag_, end.need_check_ddl_checkpoint());
           found_end = true;
         }
       }

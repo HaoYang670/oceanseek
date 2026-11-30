@@ -802,7 +802,7 @@ int ObSSTableMetaPersistHelper::do_persist_all_sstables(
         STORAGE_LOG(WARN, "unexpected null itable", K(ret), KP(itable));
       } else if (FALSE_IT(sstable = static_cast<ObSSTable *>(itable))) {
       } else if (OB_FAIL(inner_do_persist_single_sst_(*sstable, 
-                                                      /*skip_normal_sst*/ false,
+                                                      /*for_end_log_payload*/ false,
                                                       out_co_sstable))) {
         STORAGE_LOG(WARN, "failed to persist sstable", K(ret), KPC(this));
       }
@@ -874,7 +874,7 @@ int ObSSTableMetaPersistHelper::do_persist_for_full_direct_load(
     ret = OB_INVALID_ARGUMENT;
     STORAGE_LOG(WARN, "invalid null sstable", K(ret), KP(sstable));
   } else if (OB_FAIL(inner_do_persist_single_sst_(*sstable,
-                                                  /*skip_normal_sst*/true,
+                                                  /*for_end_log_payload*/ true,
                                                   out_co_sstable))) {
     STORAGE_LOG(WARN, "failed to persist sstable", K(ret), K(sstable), KPC(this));
   }
@@ -892,7 +892,7 @@ bool ObSSTableMetaPersistHelper::is_ready_for_persist_() const
 
 int ObSSTableMetaPersistHelper::inner_do_persist_single_sst_(
     ObSSTable &sstable, 
-    const bool skip_normal_sst,
+    const bool for_end_log_payload,
     ObCOSSTableV2 *&out_co_sstable)
 {
   OB_ASSERT(is_ready_for_persist_());
@@ -901,12 +901,16 @@ int ObSSTableMetaPersistHelper::inner_do_persist_single_sst_(
   if (OB_FAIL(persist_sstable_linked_block_if_need_(sstable))) {
     STORAGE_LOG(WARN, "failed to persist sstable linked block if need", K(ret), K(sstable));
   } else if (sstable.is_co_sstable() && sstable.get_serialize_size(data_version_) > large_co_sstable_threshold_) {
-    // persist large co sstable
     ObCOSSTableV2 &co_sstable = static_cast<ObCOSSTableV2 &>(sstable);
-    if (OB_FAIL(persist_large_co_sstable_(co_sstable, out_co_sstable))) {
+    if (for_end_log_payload) {
+      // TODO(cw403059): Log external CG metadata in persist_large_co_sstable_ for direct load.
+      ret = OB_NOT_SUPPORTED;
+      STORAGE_LOG(WARN, "CO SSTable exceeds the serialization size limit",
+          KR(ret), "table_key", sstable.get_key(), K_(large_co_sstable_threshold));
+    } else if (OB_FAIL(persist_large_co_sstable_(co_sstable, out_co_sstable))) {
       STORAGE_LOG(WARN, "failed to persist large co_sstable", K(ret), K(co_sstable));
     }
-  } else if (skip_normal_sst) {
+  } else if (for_end_log_payload) {
     // just do nothing
     STORAGE_LOG(INFO, "not large co sstable, skip it", K(ret), K(sstable));
   } else if (OB_FAIL(persist_normal_sstable_(sstable))) {

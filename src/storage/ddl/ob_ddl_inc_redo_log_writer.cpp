@@ -247,9 +247,9 @@ int ObDDLIncRedoLogWriter::write_inc_commit_log(
   } else if (!remote_write_) {
     ObDDLIncLogBasic log_basic;
     ObDDLIncCommitLog log;
-    // Temporarily use the async-index switch for the 4.6.3.0 cherry-pick.
-    // TODO: Use data_format_version >= DATA_VERSION_4_6_3_1 in 4.6.3.1.
-    bool need_check_ddl_checkpoint = ObAsyncIndexRefreshUtil::is_async_index_enabled(MTL_ID());
+    // Preserve the async-index opt-in used by the 4.6.3.0 backport.
+    const bool need_check_ddl_checkpoint = data_format_version >= DATA_VERSION_4_6_3_1
+        || ObAsyncIndexRefreshUtil::is_async_index_enabled(MTL_ID());
     if (OB_FAIL(log_basic.init(tablet_id_, lob_meta_tablet_id, lob_piece_tablet_id,
           direct_load_type_, trans_id_, seq_no_, snapshot_version, data_format_version))) {
       LOG_WARN("fail to init log_basic", K(ret), K_(tablet_id), K(lob_meta_tablet_id), K(lob_piece_tablet_id),

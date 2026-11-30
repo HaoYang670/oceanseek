@@ -396,7 +396,7 @@ public:
       /*out*/ ObMultiTimeStats &multi_stats,
       /*out*/ ObTabletTableStore &new_table_store,
       /*out*/ int64_t &sst_meta_size_aligned);
-  /// @brief: only be called by fully direct load
+  /// Prepare an SSTable for full or incremental direct load.
   int do_persist_for_full_direct_load(
       ObSSTable *sstable, 
       ObCOSSTableV2 *&out_co_sstable);
@@ -412,11 +412,12 @@ private:
   bool is_ready_for_persist_() const;
   // to avoid redundant check, all methods below assume that all parameters are valid. 
   /// @brief: inner method for sstable persist
-  /// @param skip_normal_sst: true if skip normal sstable(sstable is not a large co sstable), only when processing fully direct load.
+  /// @param for_end_log_payload True when preparing an SSTable for DDL_FINISH or DLI_END,
+  ///        false when persisting the tablet's table store.
   /// @param[out] out_co_sstable: return nullptr if @param sstable is not a large co sstable.
   int inner_do_persist_single_sst_(
       ObSSTable &sstable, 
-      const bool skip_normal_sst, 
+      const bool for_end_log_payload,
       ObCOSSTableV2 *&out_co_sstable);
   int persist_sstable_linked_block_if_need_(ObSSTable &sstable);
   int persist_large_co_sstable_(
