@@ -1789,15 +1789,6 @@ int ObBasicTabletMergeCtx::prepare_from_medium_compaction_info(const ObMediumCom
       && OB_FAIL(filter_ctx_.mds_filter_info_.assign(mem_ctx_.get_allocator(), medium_info->mds_filter_info_))) {
     LOG_WARN("failed to assign mds filter info", KR(ret), KPC(medium_info));
   }
-  if (OB_SUCC(ret) && get_schema()->is_async_delete_index()) {
-    // Keep the DROP check formerly performed by GC calculation, without reading
-    // sibling progress or changing the persisted filter boundary.
-    const ObTableSchema *table_schema = nullptr;
-    ObSchemaGetterGuard schema_guard;
-    if (OB_FAIL(get_table_schema(get_schema()->get_schema_version(), table_schema, schema_guard))) {
-      LOG_WARN("failed to check deletion table schema", KR(ret), K(get_tablet_id()));
-    }
-  }
 
   return ret;
 }

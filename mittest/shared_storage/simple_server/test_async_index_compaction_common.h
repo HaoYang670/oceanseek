@@ -3036,7 +3036,26 @@ void ObAsyncIndexCompactionTest::build_and_submit_medium_info(
       0,
       nullptr);
   ASSERT_EQ(OB_SUCCESS, index_schedule_func.init_tablet_handle(index_handle));
-  ASSERT_EQ(OB_SUCCESS, index_schedule_func.build_async_index_medium_info(merge_version_range, expected_info));
+  if (index_handle.get_obj()->is_async_delete_index()) {
+    // Delete uses the ordinary Medium plan and its persisted MDS GC filter.
+    // Only FT/Search/IVF need the specialized execution description builder.
+    uint64_t data_version = 0;
+    int64_t schema_version = 0;
+    ObGetMergeTablesResult result;
+    ASSERT_EQ(OB_SUCCESS, GET_MIN_DATA_VERSION(MTL_ID(), data_version));
+    ASSERT_EQ(OB_SUCCESS, expected_info.init_data_version(data_version));
+    expected_info.set_basic_info(ObMediumCompactionInfo::MEDIUM_COMPACTION,
+        merge_reason, merge_version_range.snapshot_version_);
+    ASSERT_EQ(OB_SUCCESS, index_schedule_func.get_valid_schema_version(
+        *index_handle.get_obj(), schema_version));
+    ASSERT_EQ(OB_SUCCESS, ObPartitionMergePolicy::get_result_by_snapshot(
+        *ls_handle.get_ls(), *index_handle.get_obj(), merge_version_range.snapshot_version_,
+        result, false /*need_check_tablet*/));
+    ASSERT_EQ(OB_SUCCESS, index_schedule_func.prepare_medium_info(result, schema_version, expected_info));
+    expected_info.clear_parallel_range();
+  } else {
+    ASSERT_EQ(OB_SUCCESS, index_schedule_func.build_async_index_medium_info(merge_version_range, expected_info));
+  }
   int64_t tablet_inc_major_cnt = 0;
   ASSERT_EQ(OB_SUCCESS, get_tablet_inc_major_cnt(*index_handle.get_obj(), tablet_inc_major_cnt));
   mds_arg.ls_id_ = ls_handle.get_ls()->get_ls_id();

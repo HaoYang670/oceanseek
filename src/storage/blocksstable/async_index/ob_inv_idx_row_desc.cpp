@@ -22,6 +22,43 @@ namespace oceanbase
 namespace blocksstable
 {
 
+OB_DEF_SERIALIZE(ObInvIdxRowDesc)
+{
+  int ret = OB_SUCCESS;
+  LST_DO_CODE(OB_UNIS_ENCODE, index_type_, doc_id_col_idx_, token_freq_col_idx_,
+      doc_length_col_idx_, pos_list_col_idx_, nested_key_col_idx_);
+  return ret;
+}
+
+OB_DEF_DESERIALIZE(ObInvIdxRowDesc)
+{
+  int ret = OB_SUCCESS;
+  reset();
+  LST_DO_CODE(OB_UNIS_DECODE, index_type_, doc_id_col_idx_, token_freq_col_idx_,
+      doc_length_col_idx_, pos_list_col_idx_);
+  // All six v1 fields are required, including nested_key_col_idx_ when it is -1.
+  // Future optional fields go after it; reset() supplies their defaults.
+  if (OB_SUCC(ret) && pos >= data_len) {
+    ret = OB_DESERIALIZE_ERROR;
+    STORAGE_LOG(WARN, "missing required field in inverted index row descriptor",
+        K(ret), K(data_len), K(pos));
+  } else {
+    OB_UNIS_DECODE(nested_key_col_idx_);
+  }
+  if (OB_FAIL(ret)) {
+    reset();
+  }
+  return ret;
+}
+
+OB_DEF_SERIALIZE_SIZE(ObInvIdxRowDesc)
+{
+  int64_t len = 0;
+  LST_DO_CODE(OB_UNIS_ADD_LEN, index_type_, doc_id_col_idx_, token_freq_col_idx_,
+      doc_length_col_idx_, pos_list_col_idx_, nested_key_col_idx_);
+  return len;
+}
+
 void ObInvIdxRowDesc::reset()
 {
   doc_id_col_idx_ = -1;

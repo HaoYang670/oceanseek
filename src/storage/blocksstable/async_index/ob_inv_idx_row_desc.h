@@ -9,6 +9,7 @@
 #include "lib/container/ob_iarray.h"
 #include "lib/container/ob_se_array.h"
 #include "lib/utility/ob_print_utils.h"
+#include "lib/utility/ob_unify_serialize.h"
 #include "storage/blocksstable/async_index/ob_inv_idx_agg_data_encoder.h"
 #include "storage/blocksstable/async_index/ob_inv_sstable_struct.h"
 #include "storage/blocksstable/ob_datum_rowkey.h"
@@ -34,6 +35,10 @@ struct ObPostingValueBlockWriteParam;
 
 struct ObInvIdxRowDesc
 {
+  // Append only optional serialized fields with reset defaults. Change the
+  // version when an older executor must not ignore new row semantics.
+  OB_UNIS_VERSION(1);
+public:
   ObInvIdxRowDesc()
     : doc_id_col_idx_(-1),
       token_freq_col_idx_(-1),

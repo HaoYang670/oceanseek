@@ -24,6 +24,7 @@ struct ObDASScalarScanRtDef;
 }
 namespace storage
 {
+struct ObAsyncDeleteReadInfo;
 
 class ObDeletionBitmapHandle
 {
@@ -82,12 +83,11 @@ public:
   // A failed preparation/scan propagates to the caller and never populates the cache.
   static int get_or_build_bitmap(
       const share::ObLSID &ls_id,
-      const common::ObTabletID &delete_log_tablet_id,
-      const uint64_t table_id,
       const int64_t async_snapshot,
       common::ObIAllocator &allocator,
       ObDeletionBitmapHandle &handle,
-      const int64_t base_snapshot);
+      const int64_t base_snapshot,
+      const ObAsyncDeleteReadInfo &read_info);
 
   // DAS query path: scan with ctdef/rtdef (vectorized get_next_rows)
   static int get_or_build_bitmap(
@@ -113,12 +113,11 @@ public:
 private:
   static int scan_and_build_bitmap(
       const share::ObLSID &ls_id,
-      const common::ObTabletID &delete_log_tablet_id,
-      const uint64_t table_id,
       const int64_t async_snapshot,
       common::ObIAllocator &allocator,
       common::ObRoaringBitmap *&bitmap,
-      const int64_t base_snapshot);
+      const int64_t base_snapshot,
+      const ObAsyncDeleteReadInfo &read_info);
 
   static int scan_and_build_bitmap(
       common::ObIAllocator &allocator,

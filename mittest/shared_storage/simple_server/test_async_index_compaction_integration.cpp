@@ -49,7 +49,7 @@
  *     验证读取边界 R 下的删除过滤、bitmap 缓存与 SQL 检索结果。
  * 13. async_read_boundary_refresh_visibility
  *     验证刷新提交前后查询发布水位及读取边界的可见性。
- * 14. async_read_boundary_unreadable_and_replay
+ * 14. async_read_boundary_internal_scan_and_replay
  *     验证删除表暂不可读和 LS 重启后的读取与缓存行为。
  * 15. deletion_bitmap_survives_mvs_advance
  *     推进删除索引 MVS 并淘汰旧 Major 后，验证 bitmap 仍保留旧索引段需要的删除记录，同时过滤晚于读取快照的删除。
@@ -59,12 +59,12 @@
  *     验证已完成索引触发的新一轮 medium 调度受暂停开关约束，恢复调度后注册新的合并信息。
  * 18. deleted_for_gc_data_tablet_skips_async_index_medium_submission
  *     主表进入 DELETED_FOR_GC 后，验证异步索引调度跳过该主表，不再提交 medium 日志。
- * 19. deleted_for_gc_async_index_tablet_skips_pending_medium_execution
- *     索引 tablet 已有待执行 medium，随后进入 DELETED_FOR_GC 时，验证不会再为该任务调度合并 DAG。
+ * 19. deleted_async_index_keeps_pending_medium_admission_and_blocks_new_plan
+ *     索引 tablet 删除后，已有 medium 仍进入通用状态检查；新 medium 的生成继续被拒绝。
  * 20. recycled_table_continues_pending_async_index_merge
  *     表进入回收站后继续执行已有 medium；flashback 恢复后保留索引映射及合并结果。
- * 21. deleted_async_delete_tablet_skips_pending_and_inflight_medium
- *     删除索引 tablet 进入 DELETED_FOR_GC 后，验证不再调度待执行 medium，已创建 DAG 在准备阶段终止。
+ * 21. deleted_async_delete_tablet_blocks_new_plan_and_keeps_committed_plan
+ *     删除索引已有 medium 仍进入通用状态检查；新计划被拒绝，已提交的 GC 边界继续生效。
  * 22. recycled_async_delete_tablet_prepares_pending_medium_before_flashback
  *     删除索引进入回收站后，验证保留 medium 和 GC 边界；flashback 后可恢复合并准备。
  * 23. dropping_one_sibling_keeps_async_delete_gc_active
@@ -109,6 +109,8 @@
  *     commit 回放先安装结果，完成当前 LINK 后再验证旧 LINK；检查同/不同物理键下数据保留及完成水位保护。
  * 40b. async_index_major_link_rechecks_completed_snapshot
  *     Major/Medium LINK 在外层检查后落后于新 Major，验证锁内拒绝旧及相同快照，重试不再安装。
+ * 40c. current_end_replay_retries_after_pending_medium_reduces_64_segments
+ *     当前 END 回放遇到第 65 段时重试；消费已回放的 Medium 后，同一 END 安装成功且重放幂等。
  * 41. async_index_inc_major_same_end_scn_logic_ids
  *     两轮 IncMajor 保持相同 end_scn，验证复用与新写块仅靠合并代次区分同号逻辑 ID。
  * 42. async_index_inc_major_compaction_schedule_and_execute
@@ -135,8 +137,13 @@
  * 52. scalar_tablets_keep_async_published_snapshot
  *     [破坏性 GC 参数化] 检查主表、本地索引、GLOBAL LOCAL STORAGE 索引（含普通/唯一）、堆表主键、search data 和 LOB meta/piece tablet 在 GC 后仍保留异步查询发布快照。
  */
+#include <algorithm>
 #include <atomic>
+#include <set>
+#include <string>
+#include <utility>
 #include <memory>
+#include <vector>
 #include "test_async_index_compaction_common.h"
 #include "storage/compaction_v2/ob_ss_major_merge_ctx.h"
 #include "observer/report/ob_tablet_table_updater.h"
@@ -145,6 +152,7 @@
 #include "storage/incremental/ob_shared_meta_service.h"
 #include "storage/async_index/ob_async_index_segment_group.h"
 #include "storage/ddl/ob_ddl_replay_executor.h"
+#include "storage/ddl/ob_ddl_redo_log_replayer.h"
 #include "storage/ddl/ob_inc_ddl_merge_task_utils.h"
 #include "storage/ddl/ob_inc_ddl_merge_helper.h"
 #include "unittest/storage/schema_utils.h"
@@ -159,12 +167,20 @@
 #include "storage/ddl/ob_writer_args_struct.h"
 #include "storage/ob_common_id_utils.h"
 #include "storage/compaction_v2/ob_ss_compact_helper.h"
+#include "storage/compaction_v2/ob_ss_schedule_tablet_func.h"
 #include "storage/slog_ckpt/ob_linked_macro_block_struct.h"
 #include "storage/tablet/ob_tablet_persist_common.h"
 #include "storage/tx/ob_trans_define_v4.h"
 #include "share/ob_ddl_common.h"
 #include "storage/tx/ob_trans_service.h"
 #include "storage/tx_storage/ob_access_service.h"
+#include "storage/tx_storage/ob_tablet_gc_service.h"
+#include "storage/blocksstable/vector_index/ob_ivf_merge_input.h"
+#include "storage/blocksstable/vector_index/ob_ivf_sstable.h"
+#include "storage/access/ob_store_row_iterator.h"
+#include "storage/access/ob_table_access_context.h"
+#include "storage/access/ob_table_access_param.h"
+#include "share/vector_index/hca/ob_vector_hca_common.h"
 #include "storage/shared_storage/ob_ss_reader_writer.h"
 #include "storage/shared_storage/ob_ss_object_access_util.h"
 #include "storage/shared_storage/ob_file_manager.h"
@@ -192,6 +208,129 @@ namespace unittest
 
 namespace
 {
+// Setup adapters for the existing bitmap tests, whose logical schemas are live.
+// Tests for execution after DROP use the saved ObAsyncDeleteReadInfo directly.
+int prepare_test_delete_read_info(const uint64_t table_id, const ObTabletID &tablet_id,
+    ObAsyncDeleteReadInfo &info)
+{
+  int ret = OB_SUCCESS;
+  ObSchemaGetterGuard guard;
+  const ObTableSchema *schema = nullptr;
+  auto *service = MTL(ObTenantSchemaService *)->get_schema_service();
+  if (OB_FAIL(service->get_tenant_schema_guard(MTL_ID(), guard))) {
+  } else if (OB_FAIL(guard.get_table_schema(MTL_ID(), table_id, schema))) {
+  } else if (nullptr == schema) {
+    ret = OB_TABLE_IS_DELETED;
+  } else {
+    ret = info.init(*schema, tablet_id);
+  }
+  return ret;
+}
+
+int get_test_deletion_bitmap(const ObLSID &ls_id, const ObTabletID &tablet_id,
+    const uint64_t table_id, const int64_t snapshot, ObIAllocator &allocator,
+    ObDeletionBitmapHandle &handle, const int64_t base)
+{
+  ObAsyncDeleteReadInfo info;
+  int ret = prepare_test_delete_read_info(table_id, tablet_id, info);
+  if (OB_SUCC(ret)) {
+    ret = ObDeletionBitmapProvider::get_or_build_bitmap(ls_id, snapshot, allocator, handle, base, info);
+  }
+  return ret;
+}
+
+int init_test_deletion_rows(ObDeletionRowIter &iter, const ObLSID &ls_id,
+    const ObTabletID &tablet_id, const uint64_t table_id, const int64_t snapshot,
+    ObIAllocator &allocator, const int64_t base = 0)
+{
+  ObAsyncDeleteReadInfo info;
+  int ret = prepare_test_delete_read_info(table_id, tablet_id, info);
+  if (OB_SUCC(ret)) {
+    ret = iter.init(ls_id, snapshot, allocator, base, info);
+  }
+  return ret;
+}
+
+// Use the production scheduling helpers so row roles and the physical schema
+// are selected together. The output owns a copy after the scheduler is destroyed.
+void prepare_test_execution_medium(ObTabletHandle &tablet, ObArenaAllocator &allocator,
+    ObMediumCompactionInfo &medium, const bool incremental = false)
+{
+  ObLSHandle ls;
+  ASSERT_EQ(OB_SUCCESS, MTL(ObLSService *)->get_ls(
+      tablet.get_obj()->get_ls_id(), ls, ObLSGetMod::STORAGE_MOD));
+  const ObMediumCompactionInfoList *list = nullptr;
+  ASSERT_EQ(OB_SUCCESS, tablet.get_obj()->read_medium_info_list(allocator, list));
+  ASSERT_NE(nullptr, list);
+  SCN weak_read;
+  ASSERT_EQ(OB_SUCCESS, weak_read.convert_for_tx(ObTimeUtility::current_time_ns()));
+  ObMediumCompactionScheduleFunc schedule(*ls.get_ls(), weak_read, *list,
+      nullptr, ObAdaptiveMergePolicy::USER_REQUEST, 0, nullptr);
+  ASSERT_EQ(OB_SUCCESS, schedule.init_tablet_handle(tablet));
+  int64_t schema_version = 0;
+  uint64_t data_version = 0;
+  ASSERT_EQ(OB_SUCCESS, tablet.get_obj()->get_newest_schema_version(schema_version));
+  ASSERT_EQ(OB_SUCCESS, GET_MIN_DATA_VERSION(MTL_ID(), data_version));
+  ObMediumCompactionInfo generated(allocator);
+  ASSERT_EQ(OB_SUCCESS, generated.init_data_version(data_version));
+  generated.set_basic_info(incremental ? ObMediumCompactionInfo::INC_MAJOR_COMPACTION
+      : ObMediumCompactionInfo::MEDIUM_COMPACTION,
+      ObAdaptiveMergePolicy::USER_REQUEST, tablet.get_obj()->get_snapshot_version() + 1);
+  generated.last_medium_snapshot_ = tablet.get_obj()->get_last_major_snapshot_version();
+  generated.merge_base_version_ = incremental ? generated.last_medium_snapshot_ : 0;
+  generated.cluster_id_ = GCONF.cluster_id;
+  generated.tenant_id_ = MTL_ID();
+  ASSERT_EQ(OB_SUCCESS, schedule.get_table_schema_to_merge(
+      *MTL(ObTenantSchemaService *)->get_schema_service(), *tablet.get_obj(),
+      schema_version, data_version, allocator, generated.storage_schema_,
+      schedule.table_id_));
+  ASSERT_EQ(OB_SUCCESS, schedule.prepare_async_index_compaction_info(schema_version, generated));
+  ASSERT_TRUE(generated.contain_async_index_compaction_info_);
+  ASSERT_EQ(!incremental, generated.async_index_compaction_info_.has_deletion_info());
+  ASSERT_EQ(OB_SUCCESS, medium.assign(allocator, generated));
+}
+
+void wait_for_test_medium_round_checked(ObLSHandle &ls_handle,
+    const ObTabletID &tablet_id, const int64_t merge_snapshot)
+{
+  const ObLSID &ls_id = ls_handle.get_ls()->get_ls_id();
+  ObTabletHandle tablet;
+  // A finished DAG still needs replica/checksum reporting and medium-checker
+  // confirmation before another round can be scheduled. The checker drops
+  // unfinished items; normally MediumLoop reports/re-enqueues them. Drive that
+  // protocol explicitly here while background major scheduling is paused.
+  observer::ObTabletTableUpdater *updater = MTL(observer::ObTabletTableUpdater *);
+  ObTenantMediumChecker *checker = MTL(ObTenantMediumChecker *);
+  ASSERT_NE(nullptr, updater);
+  ASSERT_NE(nullptr, checker);
+  ObSEArray<observer::ObTabletTableUpdateTask, 1> report_tasks;
+  ASSERT_EQ(OB_SUCCESS, report_tasks.push_back(observer::ObTabletTableUpdateTask(
+      ls_id, tablet_id, ObTimeUtility::current_time())));
+  bool stopped = false;
+  bool round_finished = false;
+  ObArenaAllocator check_allocator(ObMemAttr(MTL_ID(), "TestMedFinish"));
+  const int64_t check_deadline = ObTimeUtility::current_time() + 60L * 1000 * 1000;
+  while (!round_finished && ObTimeUtility::current_time() < check_deadline) {
+    check_allocator.reuse();
+    const ObMediumCompactionInfoList *completed_list = nullptr;
+    ASSERT_EQ(OB_SUCCESS, ls_handle.get_ls()->get_tablet(tablet_id, tablet));
+    ASSERT_EQ(OB_SUCCESS, tablet.get_obj()->read_medium_info_list(check_allocator, completed_list));
+    ASSERT_NE(nullptr, completed_list);
+    round_finished = completed_list->could_schedule_next_round(
+        tablet.get_obj()->get_last_major_snapshot_version(),
+        tablet.get_obj()->get_last_inc_major_snapshot_version());
+    if (!round_finished) {
+      ASSERT_EQ(OB_SUCCESS, ls_handle.get_ls()->get_tablet_svr()->update_tablet_report_status(
+          tablet_id));
+      ASSERT_EQ(OB_SUCCESS, updater->batch_process_tasks(report_tasks, stopped));
+      ASSERT_EQ(OB_SUCCESS, checker->add_tablet_ls(
+          tablet_id, ls_id, merge_snapshot));
+      ob_usleep(1000 * 1000);
+    }
+  }
+  ASSERT_TRUE(round_finished) << "medium checker has not confirmed the completed round";
+}
+
 #ifdef ERRSIM
 int set_async_index_link_error(
     const ObTabletID &tablet_id,
@@ -2265,7 +2404,7 @@ void ObAsyncIndexCompactionTest::verify_delete_index_doc_ids_on_tablet(
   ASSERT_EQ(OB_SUCCESS, provider.set_async_index_refresh_info(
       MTL_ID(), ls.get_ls(), ctx.delete_index_tablet_id_, publication));
   ObDeletionRowIter row_iter;
-  ASSERT_EQ(OB_SUCCESS, row_iter.init(
+  ASSERT_EQ(OB_SUCCESS, init_test_deletion_rows(row_iter,
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
       snapshot_version, allocator_));
   ASSERT_FALSE(row_iter.is_empty());
@@ -3447,40 +3586,8 @@ void ObAsyncIndexCompactionTest::schedule_and_execute_medium_major_merge(
     ASSERT_EQ(merge_version_range.snapshot_version_,
               reload_fts_handle.get_obj()->get_last_major_snapshot_version());
 
-    // A finished DAG still needs replica/checksum reporting and medium-checker
-    // confirmation before another round can be scheduled. The checker drops
-    // unfinished items; normally MediumLoop reports/re-enqueues them. Drive that
-    // protocol explicitly here while background major scheduling is paused.
-    observer::ObTabletTableUpdater *updater = MTL(observer::ObTabletTableUpdater *);
-    ObTenantMediumChecker *checker = MTL(ObTenantMediumChecker *);
-    ASSERT_NE(nullptr, updater);
-    ASSERT_NE(nullptr, checker);
-    ObSEArray<observer::ObTabletTableUpdateTask, 1> report_tasks;
-    ASSERT_EQ(OB_SUCCESS, report_tasks.push_back(observer::ObTabletTableUpdateTask(
-        ctx.ls_id_, fts_index_tablet_id, ObTimeUtility::current_time())));
-    bool stopped = false;
-    bool round_finished = false;
-    ObArenaAllocator check_allocator(ObMemAttr(MTL_ID(), "TestMedFinish"));
-    const int64_t check_deadline = ObTimeUtility::current_time() + 60L * 1000 * 1000;
-    while (!round_finished && ObTimeUtility::current_time() < check_deadline) {
-      check_allocator.reuse();
-      const ObMediumCompactionInfoList *completed_list = nullptr;
-      ASSERT_EQ(OB_SUCCESS, ls_handle.get_ls()->get_tablet(fts_index_tablet_id, reload_fts_handle));
-      ASSERT_EQ(OB_SUCCESS, reload_fts_handle.get_obj()->read_medium_info_list(check_allocator, completed_list));
-      ASSERT_NE(nullptr, completed_list);
-      round_finished = completed_list->could_schedule_next_round(
-          reload_fts_handle.get_obj()->get_last_major_snapshot_version(),
-          reload_fts_handle.get_obj()->get_last_inc_major_snapshot_version());
-      if (!round_finished) {
-        ASSERT_EQ(OB_SUCCESS, ls_handle.get_ls()->get_tablet_svr()->update_tablet_report_status(
-            fts_index_tablet_id));
-        ASSERT_EQ(OB_SUCCESS, updater->batch_process_tasks(report_tasks, stopped));
-        ASSERT_EQ(OB_SUCCESS, checker->add_tablet_ls(
-            fts_index_tablet_id, ctx.ls_id_, merge_version_range.snapshot_version_));
-        ob_usleep(1000 * 1000);
-      }
-    }
-    ASSERT_TRUE(round_finished) << "medium checker has not confirmed the completed round";
+    ASSERT_NO_FATAL_FAILURE(wait_for_test_medium_round_checked(
+        ls_handle, fts_index_tablet_id, merge_version_range.snapshot_version_));
   }
 }
 
@@ -4115,8 +4222,11 @@ TEST_F(ObAsyncIndexCompactionTest, async_index_merge_waits_for_delete_publish)
       index_tablet_handle.get_obj()->get_last_major_snapshot_version();
   ASSERT_GE(merge_ctx.get_read_base_version(), 0);
   ASSERT_LE(merge_ctx.get_read_base_version(), merge_snapshot);
+  ObMediumCompactionInfo execution_medium(allocator_);
+  ASSERT_NO_FATAL_FAILURE(prepare_test_execution_medium(index_tablet_handle, allocator_, execution_medium));
+  ASSERT_EQ(OB_SUCCESS, merge_ctx.load_async_index_compaction_info(execution_medium));
   ASSERT_EQ(OB_NEED_RETRY, merge_ctx.prepare_deletion_bitmap());
-  ASSERT_EQ(ctx.delete_index_tablet_id_, merge_ctx.delete_index_tablet_id_);
+  ASSERT_EQ(ctx.delete_index_tablet_id_, merge_ctx.async_index_compaction_info_.deletion_info_.tablet_id_);
 
   const uint64_t deleted_doc_id = 1;
   ASSERT_EQ(OB_SUCCESS, add_non_empty_delete_index_major_to_tablet(
@@ -4523,7 +4633,7 @@ TEST_F(ObAsyncIndexCompactionTest, deletion_empty_major_creation_cold_scans)
   {
     // This is a real ordinary-build scan even when the deletion MAJOR is empty.
     ObDeletionRowIter rows;
-    ASSERT_EQ(OB_SUCCESS, rows.init(ctx.ls_id_, ctx.delete_index_tablet_id_,
+    ASSERT_EQ(OB_SUCCESS, init_test_deletion_rows(rows, ctx.ls_id_, ctx.delete_index_tablet_id_,
         ctx.delete_index_table_id_, logical, allocator_));
     ASSERT_TRUE(rows.is_empty());
     ASSERT_NE(nullptr, rows.row_iter_);
@@ -4557,7 +4667,7 @@ TEST_F(ObAsyncIndexCompactionTest, deletion_empty_major_creation_cold_scans)
       ASSERT_EQ(OB_SUCCESS, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
     }
     ObDeletionBitmapHandle bitmap;
-    ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(ctx.ls_id_,
+    ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(ctx.ls_id_,
         ctx.delete_index_tablet_id_, ctx.delete_index_table_id_, logical, allocator_, bitmap, 0 /*base_snapshot*/));
     ASSERT_NO_FATAL_FAILURE(verify_read_boundary_bitmap(bitmap, expected));
   }
@@ -5169,7 +5279,7 @@ TEST_F(ObAsyncIndexCompactionTest, async_read_boundary_bitmap_filter_and_cache)
   const ObDeletionBitmapCacheKey upper_key(MTL_ID(), ctx.delete_index_tablet_id_, upper);
   ASSERT_EQ(OB_ENTRY_NOT_EXIST, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
   ObDeletionBitmapHandle bitmap;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
       read_version, allocator_, bitmap, 0 /*base_snapshot*/));
   ObSEArray<uint64_t, 2> expected;
@@ -5192,13 +5302,13 @@ TEST_F(ObAsyncIndexCompactionTest, async_read_boundary_bitmap_filter_and_cache)
   ASSERT_EQ(OB_SUCCESS, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
   cache.reset();
   ObDeletionBitmapHandle cached_bitmap;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
       read_version, allocator_, cached_bitmap, 0 /*base_snapshot*/));
   ASSERT_TRUE(cached_bitmap.cache_handle_.is_valid());
   ASSERT_NO_FATAL_FAILURE(verify_read_boundary_bitmap(cached_bitmap, expected));
   ObDeletionRowIter iter;
-  ASSERT_EQ(OB_SUCCESS, iter.init(ctx.ls_id_, ctx.delete_index_tablet_id_,
+  ASSERT_EQ(OB_SUCCESS, init_test_deletion_rows(iter, ctx.ls_id_, ctx.delete_index_tablet_id_,
       ctx.delete_index_table_id_, read_version, allocator_));
   ASSERT_EQ(read_version, iter.async_snapshot_);
   ASSERT_TRUE(iter.scan_param_.snapshot_.is_special());
@@ -5236,7 +5346,7 @@ TEST_F(ObAsyncIndexCompactionTest, merge_bitmap_snapshot_bounds_and_cache_isolat
 
   // Populate the query cache first. A Major must not reuse this full bitmap.
   ObDeletionBitmapHandle query;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_, snapshot, allocator_, query, 0 /*base_snapshot*/));
   ASSERT_EQ(4, query.get_deletion_count());
   for (uint64_t id : {2, 4, 6, 8}) {
@@ -5244,7 +5354,7 @@ TEST_F(ObAsyncIndexCompactionTest, merge_bitmap_snapshot_bounds_and_cache_isolat
   }
   ASSERT_FALSE(query.contains(10));
   ObDeletionBitmapHandle merge;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_, snapshot, allocator_, merge, base));
   ASSERT_EQ(2, merge.get_deletion_count());
   ASSERT_FALSE(merge.contains(2));
@@ -5253,7 +5363,7 @@ TEST_F(ObAsyncIndexCompactionTest, merge_bitmap_snapshot_bounds_and_cache_isolat
   ASSERT_TRUE(merge.contains(8));
   ASSERT_FALSE(merge.contains(10));
   ObDeletionBitmapHandle cached_merge;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_, snapshot,
       allocator_, cached_merge, base));
   ASSERT_TRUE(cached_merge.cache_handle_.is_valid());
@@ -5263,18 +5373,18 @@ TEST_F(ObAsyncIndexCompactionTest, merge_bitmap_snapshot_bounds_and_cache_isolat
 
   // The same upper snapshot with a different baseline has a different key.
   ObDeletionBitmapHandle later_merge;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_, snapshot,
       allocator_, later_merge, base + 1));
   ASSERT_EQ(1, later_merge.get_deletion_count());
   ASSERT_TRUE(later_merge.contains(8));
   ObDeletionBitmapHandle empty;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_, snapshot,
       allocator_, empty, snapshot));
   ASSERT_TRUE(empty.is_empty());
   ObDeletionBitmapHandle cached_query;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_, snapshot,
       allocator_, cached_query, 0 /*base_snapshot*/));
   ASSERT_TRUE(cached_query.cache_handle_.is_valid());
@@ -5282,10 +5392,10 @@ TEST_F(ObAsyncIndexCompactionTest, merge_bitmap_snapshot_bounds_and_cache_isolat
   ASSERT_TRUE(cached_query.contains(4));
 
   ObDeletionBitmapHandle invalid;
-  ASSERT_EQ(OB_INVALID_ARGUMENT, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_INVALID_ARGUMENT, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_, snapshot,
       allocator_, invalid, snapshot + 1));
-  ASSERT_EQ(OB_INVALID_ARGUMENT, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_INVALID_ARGUMENT, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_, snapshot,
       allocator_, invalid, -1));
 }
@@ -5329,13 +5439,13 @@ TEST_F(ObAsyncIndexCompactionTest, async_read_boundary_refresh_visibility)
   const ObDeletionBitmapCacheKey key(MTL_ID(), ctx.delete_index_tablet_id_, read_version);
   ASSERT_EQ(OB_ENTRY_NOT_EXIST, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
   ObDeletionBitmapHandle bitmap;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
       read_version, allocator_, bitmap, 0 /*base_snapshot*/));
   ASSERT_NO_FATAL_FAILURE(verify_read_boundary_bitmap(bitmap, deleted_doc_ids));
   {
     ObDeletionRowIter iter;
-    ASSERT_EQ(OB_SUCCESS, iter.init(ctx.ls_id_, ctx.delete_index_tablet_id_,
+    ASSERT_EQ(OB_SUCCESS, init_test_deletion_rows(iter, ctx.ls_id_, ctx.delete_index_tablet_id_,
         ctx.delete_index_table_id_, read_version, allocator_));
     ASSERT_TRUE(iter.scan_param_.snapshot_.is_valid());
     ASSERT_TRUE(iter.scan_param_.snapshot_.is_special());
@@ -5373,14 +5483,14 @@ TEST_F(ObAsyncIndexCompactionTest, async_read_boundary_refresh_visibility)
   ASSERT_EQ(OB_SUCCESS, ret);
   ASSERT_EQ(OB_SUCCESS, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
   ObDeletionBitmapHandle batch_bitmap;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
       read_version, allocator_, batch_bitmap, 0 /*base_snapshot*/));
   ASSERT_TRUE(batch_bitmap.cache_handle_.is_valid());
   ASSERT_NO_FATAL_FAILURE(verify_read_boundary_bitmap(batch_bitmap, deleted_doc_ids));
 }
 
-TEST_F(ObAsyncIndexCompactionTest, async_read_boundary_unreadable_and_replay)
+TEST_F(ObAsyncIndexCompactionTest, async_read_boundary_internal_scan_and_replay)
 {
   share::ObTenantSwitchGuard tguard;
   OK(tguard.switch_to(run_ctx_.tenant_id_));
@@ -5405,11 +5515,14 @@ TEST_F(ObAsyncIndexCompactionTest, async_read_boundary_unreadable_and_replay)
       {
         DEFER(ls_handle.get_ls()->enable_to_read());
         ls_handle.get_ls()->disable_to_read();
-        ASSERT_EQ(OB_REPLICA_NOT_READABLE, ObDeletionBitmapProvider::get_or_build_bitmap(
+        // Compaction scans the pinned Delete input internally even while
+        // the LS does not serve external reads. The publication boundary remains checked.
+        ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
             ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
             read_version, allocator_, bitmap, 0 /*base_snapshot*/));
-        ASSERT_FALSE(bitmap.is_valid());
-        ASSERT_EQ(OB_ENTRY_NOT_EXIST, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
+        ASSERT_TRUE(bitmap.is_valid());
+        ASSERT_NO_FATAL_FAILURE(verify_read_boundary_bitmap(bitmap, deleted_doc_ids));
+        ASSERT_EQ(OB_SUCCESS, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
       }
     } else {
       // Release all old tablet/LS references before reboot; keep only the observed R.
@@ -5430,7 +5543,7 @@ TEST_F(ObAsyncIndexCompactionTest, async_read_boundary_unreadable_and_replay)
             *ls_handle.get_ls(), ctx.delete_index_tablet_id_, read_version);
       }
       if (OB_SUCCESS == read_ret) {
-        read_ret = ObDeletionBitmapProvider::get_or_build_bitmap(
+        read_ret = get_test_deletion_bitmap(
             ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
             read_version, allocator_, bitmap, 0 /*base_snapshot*/);
       }
@@ -5596,7 +5709,7 @@ TEST_F(ObAsyncIndexCompactionTest, deletion_bitmap_survives_mvs_advance)
   // These cache misses scan the installed deletion major: row 2 was purged,
   // rows 4/6 are still needed, and row 8 is newer than the first logical target.
   ObDeletionBitmapHandle bitmap_handle;
-  const int scan_ret = ObDeletionBitmapProvider::get_or_build_bitmap(
+  const int scan_ret = get_test_deletion_bitmap(
       ctx.ls_id_,
       ctx.delete_index_tablet_id_,
       ctx.delete_index_table_id_,
@@ -5612,7 +5725,7 @@ TEST_F(ObAsyncIndexCompactionTest, deletion_bitmap_survives_mvs_advance)
   EXPECT_TRUE(bitmap_handle.contains(6));
   EXPECT_FALSE(bitmap_handle.contains(8));
   ObDeletionBitmapHandle later_bitmap;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
       deletion_latest_snapshot, allocator_, later_bitmap, 0 /*base_snapshot*/));
   ASSERT_TRUE(later_bitmap.is_valid());
@@ -5766,7 +5879,7 @@ TEST_F(ObAsyncIndexCompactionTest, deletion_tablet_keep_inc_major_base_version_z
   const ObDeletionBitmapCacheKey cache_key(MTL_ID(), ctx.delete_index_tablet_id_, keep_snapshot);
   ASSERT_EQ(OB_ENTRY_NOT_EXIST, OB_DELETION_BITMAP_CACHE.get_bitmap(cache_key, cache_handle));
   ObDeletionBitmapHandle bitmap_handle;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
       keep_snapshot, allocator_, bitmap_handle, 0 /*base_snapshot*/));
   ASSERT_TRUE(bitmap_handle.is_valid());
@@ -5780,7 +5893,7 @@ TEST_F(ObAsyncIndexCompactionTest, deletion_tablet_keep_inc_major_base_version_z
       MTL_ID(), ctx.delete_index_tablet_id_, sibling_latest_snapshot);
   ASSERT_EQ(OB_ENTRY_NOT_EXIST, OB_DELETION_BITMAP_CACHE.get_bitmap(later_cache_key, cache_handle));
   ObDeletionBitmapHandle later_bitmap;
-  ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+  ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
       ctx.ls_id_, ctx.delete_index_tablet_id_, ctx.delete_index_table_id_,
       sibling_latest_snapshot, allocator_, later_bitmap, 0 /*base_snapshot*/));
   ASSERT_TRUE(later_bitmap.is_valid());
@@ -5920,7 +6033,7 @@ TEST_F(ObAsyncIndexCompactionTest, deleted_for_gc_data_tablet_skips_async_index_
   ASSERT_EQ(0, schedule_cnt.submit_clog_cnt_);
 }
 
-TEST_F(ObAsyncIndexCompactionTest, deleted_for_gc_async_index_tablet_skips_pending_medium_execution)
+TEST_F(ObAsyncIndexCompactionTest, deleted_async_index_keeps_pending_medium_admission_and_blocks_new_plan)
 {
   share::ObTenantSwitchGuard tguard;
   OK(tguard.switch_to(run_ctx_.tenant_id_));
@@ -5961,11 +6074,23 @@ TEST_F(ObAsyncIndexCompactionTest, deleted_for_gc_async_index_tablet_skips_pendi
 
   ObScheduleTabletFunc schedule_func(merge_version_range.snapshot_version_);
   ASSERT_EQ(OB_SUCCESS, schedule_func.switch_ls(ls_handle));
-  bool tablet_merge_finish = false;
-  ASSERT_EQ(OB_SUCCESS, schedule_func.switch_and_schedule_tablet(
-      fts_index_handle, tablet_merge_finish));
-  ASSERT_TRUE(tablet_merge_finish);
-  ASSERT_EQ(0, schedule_func.get_schedule_tablet_cnt().schedule_dag_cnt_);
+  bool can_merge = false;
+  bool need_schedule = false;
+  ASSERT_EQ(OB_SUCCESS, schedule_func.iterate_switch_tablet(
+      fts_index_handle, can_merge, need_schedule));
+  ASSERT_TRUE(need_schedule);
+  ASSERT_TRUE(schedule_func.get_tablet_status().is_inited());
+  // Admission of a committed plan follows the same checks as an ordinary
+  // tablet. This does not assert that a locally deleted tablet must produce data.
+  compaction::ObTabletStatusCache ordinary_status(schedule_func.tenant_status_snapshot_);
+  ASSERT_EQ(OB_SUCCESS, ordinary_status.init_for_major(*ls_handle.get_ls(),
+      merge_version_range.snapshot_version_, *fts_index_handle.get_obj(), false));
+  ASSERT_EQ(ordinary_status.can_merge(), can_merge);
+  ASSERT_EQ(ordinary_status.tablet_merge_finish(),
+      schedule_func.get_tablet_status().tablet_merge_finish());
+  ASSERT_EQ(OB_SUCCESS, schedule_func.schedule_tablet_new_round(fts_index_handle, false));
+  ASSERT_EQ(0, schedule_func.get_schedule_tablet_cnt().submit_clog_cnt_);
+  schedule_func.destroy_tablet_status();
 }
 
 TEST_F(ObAsyncIndexCompactionTest, recycled_table_continues_pending_async_index_merge)
@@ -6053,10 +6178,6 @@ TEST_F(ObAsyncIndexCompactionTest, recycled_table_continues_pending_async_index_
 
   ObScheduleTabletFunc schedule_func(merge_version_range.snapshot_version_);
   ASSERT_EQ(OB_SUCCESS, schedule_func.switch_ls(ls_handle));
-  bool skip_schedule = true;
-  ASSERT_EQ(OB_SUCCESS, schedule_func.check_async_index_tablet_status_for_schedule_(
-      *fts_index_handle.get_obj(), skip_schedule));
-  ASSERT_FALSE(skip_schedule);
   bool can_merge = false;
   bool need_schedule = false;
   const int iter_ret = schedule_func.iterate_switch_tablet(fts_index_handle, can_merge, need_schedule);
@@ -6249,6 +6370,13 @@ void ObAsyncIndexCompactionTest::verify_async_delete_drop(const bool recyclebin)
   ASSERT_GT(gc_scn, 0);
   ASSERT_LE(gc_scn, base_snapshot);
   const int64_t kept_gc_scn = gc_scn;
+  const ObMediumCompactionInfoList *delete_plans = nullptr;
+  ASSERT_EQ(OB_SUCCESS, delete_handle.get_obj()->read_medium_info_list(allocator_, delete_plans));
+  const ObMediumCompactionInfo *delete_plan = find_medium_info_by_snapshot(delete_plans, merge_snapshot);
+  ASSERT_NE(nullptr, delete_plan);
+  ASSERT_FALSE(delete_plan->contain_async_index_compaction_info_);
+  ASSERT_TRUE(delete_plan->contain_mds_filter_info_);
+
 
   // Initialize a DAG before DROP, but delay preparation until the latest schema has changed.
   ObTabletMergeDagParam param;
@@ -6277,13 +6405,19 @@ void ObAsyncIndexCompactionTest::verify_async_delete_drop(const bool recyclebin)
       bool can_merge = false;
       bool need_schedule = true;
       ASSERT_EQ(OB_SUCCESS, schedule_func.iterate_switch_tablet(delete_handle, can_merge, need_schedule));
-      ASSERT_FALSE(need_schedule);
+      ASSERT_TRUE(need_schedule);
+      ASSERT_TRUE(schedule_func.get_tablet_status().is_inited());
+      compaction::ObTabletStatusCache ordinary_status(schedule_func.tenant_status_snapshot_);
+      ASSERT_EQ(OB_SUCCESS, ordinary_status.init_for_major(*ls_handle.get_ls(),
+          merge_snapshot, *delete_handle.get_obj(), false));
+      ASSERT_EQ(ordinary_status.can_merge(), can_merge);
+      ASSERT_EQ(ordinary_status.tablet_merge_finish(),
+          schedule_func.get_tablet_status().tablet_merge_finish());
+      ASSERT_EQ(OB_SUCCESS, schedule_func.schedule_tablet_new_round(delete_handle, false));
       schedule_func.destroy_tablet_status();
-      bool tablet_merge_finish = false;
-      ASSERT_EQ(OB_SUCCESS, schedule_func.switch_and_schedule_tablet(delete_handle, tablet_merge_finish));
-      ASSERT_TRUE(tablet_merge_finish);
-      ASSERT_EQ(0, schedule_func.get_schedule_tablet_cnt().schedule_dag_cnt_);
-      ASSERT_EQ(OB_SUCCESS, schedule_func.request_schedule_new_round(delete_handle, true, true));
+      // An explicit request follows the ordinary pending-Medium contract.
+      ASSERT_EQ(OB_MAJOR_FREEZE_NOT_FINISHED,
+          schedule_func.request_schedule_new_round(delete_handle, true, true));
       ASSERT_EQ(0, schedule_func.get_schedule_tablet_cnt().submit_clog_cnt_);
     }
   }
@@ -6299,21 +6433,13 @@ void ObAsyncIndexCompactionTest::verify_async_delete_drop(const bool recyclebin)
   scheduler->resume_major_merge();
   const int prepare_ret = dag.prepare_merge_ctx(finish_flag);
   scheduler->stop_major_merge();
-  ASSERT_EQ(recyclebin ? OB_SUCCESS : OB_TABLE_IS_DELETED, prepare_ret);
+  ASSERT_EQ(OB_SUCCESS, prepare_ret);
   ASSERT_NE(nullptr, dag.get_ctx());
   ASSERT_NE(nullptr, dag.get_ctx()->get_schema());
-  if (recyclebin) {
-    // An already registered deletion medium can prepare before FLASHBACK.
-    ASSERT_FALSE(finish_flag);
-    ASSERT_NE(nullptr, dag.get_ctx()->get_compaction_filter());
-  } else {
-    // Deleted tablets use the same non-retry policy as other row-store major merge DAGs.
-    dag.set_dag_ret(prepare_ret);
-    ASSERT_TRUE(dag.ignore_warning());
-    ASSERT_EQ(OB_SUCCESS, dag.handle_retry_strategy(prepare_ret));
-    ASSERT_FALSE(dag.check_can_retry());
-    ASSERT_EQ(nullptr, dag.get_ctx()->get_compaction_filter());
-  }
+  // Both DROP forms consume the already committed filter description; generation
+  // of a later plan remains guarded separately by the scheduler.
+  ASSERT_FALSE(finish_flag);
+  ASSERT_NE(nullptr, dag.get_ctx()->get_compaction_filter());
   ASSERT_EQ(OB_SUCCESS, ls_handle.get_ls()->get_tablet(ctx.delete_index_tablet_id_, delete_handle,
       0 /*timeout*/, ObMDSGetTabletMode::READ_WITHOUT_CHECK));
   ASSERT_EQ(base_snapshot, delete_handle.get_obj()->get_last_major_snapshot_version());
@@ -6361,7 +6487,7 @@ void ObAsyncIndexCompactionTest::verify_async_delete_drop(const bool recyclebin)
   }
 }
 
-TEST_F(ObAsyncIndexCompactionTest, deleted_async_delete_tablet_skips_pending_and_inflight_medium)
+TEST_F(ObAsyncIndexCompactionTest, deleted_async_delete_tablet_blocks_new_plan_and_keeps_committed_plan)
 {
   share::ObTenantSwitchGuard tguard;
   OK(tguard.switch_to(run_ctx_.tenant_id_));
@@ -6403,11 +6529,14 @@ TEST_F(ObAsyncIndexCompactionTest, dropping_one_sibling_keeps_async_delete_gc_ac
       *ls_handle.get_ls(), ctx.delete_index_tablet_id_, schema_version, gc_scn));
   ASSERT_GT(gc_scn, 0);
   ASSERT_LE(gc_scn, base_snapshot);
-  ObScheduleTabletFunc schedule_func(base_snapshot);
-  bool skip_schedule = true;
-  ASSERT_EQ(OB_SUCCESS, schedule_func.check_async_index_tablet_status_for_schedule_(
-      *delete_handle.get_obj(), skip_schedule));
-  ASSERT_FALSE(skip_schedule);
+  ObScheduleTabletFunc schedule_func(base_snapshot + 1);
+  ASSERT_EQ(OB_SUCCESS, schedule_func.switch_ls(ls_handle));
+  bool can_merge = false;
+  bool need_schedule = false;
+  ASSERT_EQ(OB_SUCCESS, schedule_func.iterate_switch_tablet(
+      delete_handle, can_merge, need_schedule));
+  ASSERT_TRUE(need_schedule);
+  schedule_func.destroy_tablet_status();
   ASSERT_NO_FATAL_FAILURE(drop_table_with_recyclebin_mode(table_name, false));
 }
 
@@ -6739,27 +6868,103 @@ public:
     EXPECT_EQ(expected.nested_key_col_idx_, actual.nested_key_col_idx_);
   }
 
-  void prepare_merge_row_desc(const ObTabletHandle &tablet, const ObStorageSchema &schema,
-      const ObMergeType merge_type, ObInvIdxRowDesc &desc, const int expected_ret = OB_SUCCESS)
+  void prepare_merge_row_desc(const ObTabletHandle &tablet, const ObMediumCompactionInfo &medium,
+      const ObMergeType merge_type, ObInvIdxRowDesc &desc)
   {
+    ObMediumCompactionInfo execution(allocator_);
+    ASSERT_EQ(OB_SUCCESS, execution.assign(allocator_, medium));
+    if (INC_MAJOR_MERGE == merge_type) {
+      execution.compaction_type_ = ObMediumCompactionInfo::INC_MAJOR_COMPACTION;
+      execution.merge_base_version_ = execution.last_medium_snapshot_;
+      execution.async_index_compaction_info_.contain_deletion_info_ = false;
+      execution.async_index_compaction_info_.deletion_info_.reset();
+    }
     ObTabletMergeDagParam param;
     param.merge_type_ = merge_type;
     param.tablet_id_ = tablet.get_obj()->get_tablet_id();
-    param.merge_version_ = tablet.get_obj()->get_snapshot_version();
+    param.merge_version_ = medium.medium_snapshot_;
     ObAsyncIndexMergeCtx ctx(param, allocator_);
     ASSERT_EQ(OB_SUCCESS, ctx.tablet_handle_.assign(tablet));
-    ctx.static_param_.schema_ = &schema;
-    // This focused test borrows the schema; the merge context normally owns it.
+    ctx.static_param_.schema_ = &execution.storage_schema_;
     DEFER(ctx.static_param_.schema_ = nullptr);
-    ASSERT_EQ(expected_ret, ctx.prepare_inv_row_desc());
+    ASSERT_EQ(OB_SUCCESS, ctx.load_async_index_compaction_info(execution));
+    ASSERT_EQ(OB_SUCCESS, ctx.prepare_inv_row_desc());
     desc = ctx.inv_idx_row_desc_;
-    if (OB_SUCCESS != expected_ret) {
-      ASSERT_FALSE(desc.is_valid());
-    }
   }
 };
 
-TEST_F(ObAsyncIndexRowDescSchemaTest, current_row_desc_with_fixed_storage_schema)
+// Exercise the real refresh and merge-range selection before generating Medium.
+// A newly created Search DATA tablet may have an earlier schema version than its DEF parent.
+TEST_F(ObAsyncIndexRowDescSchemaTest, search_plan_after_real_refresh_uses_complete_schema_view)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  const char *name = "t_search_plan_schema_view";
+  ObTabletHandle tablet;
+  ASSERT_NO_FATAL_FAILURE(prepare_index(name, 0 /*scalar Search*/, tablet));
+  DEFER((void)exe_sql("drop table if exists t_search_plan_schema_view"));
+  ASSERT_EQ(OB_SUCCESS, exe_sql("insert into t_search_plan_schema_view "
+      "values (1, '{\"a\":1}', 'first'), (2, '{\"a\":2}', 'second')"));
+  ASSERT_EQ(OB_SUCCESS, exe_sql("call dbms_async_index.refresh('t_search_plan_schema_view')"));
+  ASSERT_EQ(OB_SUCCESS, exe_sql("update t_search_plan_schema_view set doc='{\"a\":3}' where id=1"));
+  ASSERT_EQ(OB_SUCCESS, exe_sql("call dbms_async_index.refresh('t_search_plan_schema_view')"));
+
+  const ObLSID ls_id = tablet.get_obj()->get_ls_id();
+  const ObTabletID tablet_id = tablet.get_obj()->get_tablet_id();
+  const ObTabletID data_tablet_id = tablet.get_obj()->get_data_tablet_id();
+  ObLSHandle ls;
+  ObTabletHandle data_tablet;
+  ASSERT_EQ(OB_SUCCESS, get_ls_handle(ls_id, ls));
+  ASSERT_EQ(OB_SUCCESS, get_tablet_handle(ls_id, tablet_id, tablet));
+  ASSERT_EQ(OB_SUCCESS, get_tablet_handle(ls_id, data_tablet_id, data_tablet));
+  ObSEArray<ObTabletID, 4> indexes;
+  ObTabletID deletion;
+  ObAsyncIndexParams params;
+  ASSERT_EQ(OB_SUCCESS, ObMediumCompactionScheduleFunc::get_async_index_tablet_ids(
+      *data_tablet.get_obj(), indexes, deletion, params));
+  ASSERT_EQ(1, indexes.count());
+  ASSERT_EQ(tablet_id, indexes.at(0));
+  ObNewVersionRange range;
+  ASSERT_EQ(OB_SUCCESS, ObAsyncIndexMergePolicy::choose_async_index_merge_range(
+      *ls.get_ls(), *data_tablet.get_obj(), indexes, deletion,
+      ObAdaptiveMergePolicy::ASYNC_INDEX_FORCE_MERGE, params, range));
+  ASSERT_EQ(0, range.base_version_);
+  ASSERT_GT(range.snapshot_version_, tablet.get_obj()->get_last_major_snapshot_version());
+  int64_t inc_count = 0;
+  ASSERT_EQ(OB_SUCCESS, get_tablet_inc_major_cnt(*tablet.get_obj(), inc_count));
+  ASSERT_GT(inc_count, 0);
+  ASSERT_NO_FATAL_FAILURE(ensure_ls_reserved_snapshot_ready(ls_id));
+  ASSERT_EQ(OB_SUCCESS, wait_ls_weak_read_ts(*ls.get_ls(), range.snapshot_version_));
+  const ObMediumCompactionInfoList *list = nullptr;
+  ASSERT_EQ(OB_SUCCESS, tablet.get_obj()->read_medium_info_list(allocator_, list));
+  ASSERT_NE(nullptr, list);
+  SCN weak_read;
+  ASSERT_EQ(OB_SUCCESS, weak_read.convert_for_tx(range.snapshot_version_));
+  ObMediumCompactionScheduleFunc schedule(*ls.get_ls(), weak_read, *list,
+      nullptr, ObAdaptiveMergePolicy::ASYNC_INDEX_FORCE_MERGE, 0, nullptr);
+  ASSERT_EQ(OB_SUCCESS, schedule.init_tablet_handle(tablet));
+  int64_t selected_version = 0;
+  ASSERT_EQ(OB_SUCCESS, schedule.get_valid_schema_version(*tablet.get_obj(), selected_version));
+  ObSchemaGetterGuard latest;
+  const ObTableSchema *index_schema = nullptr;
+  const ObTableSchema *parent_schema = nullptr;
+  ASSERT_EQ(OB_SUCCESS, get_table_schema_for_tablet(tablet_id, selected_version, latest, index_schema));
+  ASSERT_NE(nullptr, index_schema);
+  ASSERT_EQ(OB_SUCCESS, latest.get_table_schema(MTL_ID(), index_schema->get_data_table_id(), parent_schema));
+  ASSERT_NE(nullptr, parent_schema);
+  std::cout << "search_plan_schema_view: selected=" << selected_version
+      << " index=" << index_schema->get_schema_version()
+      << " parent=" << parent_schema->get_schema_version()
+      << " inc_count=" << inc_count << " snapshot=" << range.snapshot_version_ << std::endl;
+  ObMediumCompactionInfo medium(allocator_);
+  ASSERT_EQ(OB_SUCCESS, schedule.build_async_index_medium_info(range, medium));
+  // Resolving the later-created DEF must not change the selected physical schema.
+  EXPECT_EQ(selected_version, medium.storage_schema_.get_schema_version());
+  ASSERT_TRUE(medium.contain_async_index_compaction_info_);
+  ASSERT_TRUE(medium.is_valid());
+}
+
+TEST_F(ObAsyncIndexRowDescSchemaTest, persisted_row_desc_keeps_all_index_layouts)
 {
   ObTenantSwitchGuard guard;
   ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
@@ -6769,32 +6974,1075 @@ TEST_F(ObAsyncIndexRowDescSchemaTest, current_row_desc_with_fixed_storage_schema
     SCOPED_TRACE(kind);
     ObTabletHandle tablet;
     ASSERT_NO_FATAL_FAILURE(prepare_index(names[kind], kind, tablet));
-    ObStorageSchema *schema = nullptr;
-    ASSERT_EQ(OB_SUCCESS, tablet.get_obj()->load_storage_schema(allocator_, schema));
-    DEFER(ObTabletObjLoadHelper::free(allocator_, schema));
-    uint64_t index_table_id = OB_INVALID_ID;
+    ObMediumCompactionInfo source(allocator_), restored(allocator_);
+    ASSERT_NO_FATAL_FAILURE(prepare_test_execution_medium(tablet, allocator_, source));
+    uint64_t index_id = OB_INVALID_ID;
     ObInvIdxRowDesc expected;
-    ASSERT_NO_FATAL_FAILURE(get_expected_desc(*tablet.get_obj(), *schema, index_table_id, expected));
+    ASSERT_NO_FATAL_FAILURE(get_expected_desc(*tablet.get_obj(), source.storage_schema_, index_id, expected));
     ASSERT_EQ(kind < 2 ? INV_IDX_TYPE_SEARCH : INV_IDX_TYPE_FTS, expected.index_type_);
     ASSERT_EQ(1 == kind, expected.nested_key_col_idx_ >= 0);
     ASSERT_EQ(3 == kind, expected.pos_list_col_idx_ >= 0);
     ASSERT_EQ(kind >= 2, expected.token_freq_col_idx_ >= 0);
     ASSERT_EQ(kind >= 2, expected.doc_length_col_idx_ >= 0);
-
-    const int64_t size = schema->get_serialize_size();
-    char *buf = static_cast<char *>(allocator_.alloc(size));
-    ASSERT_NE(nullptr, buf);
+    std::vector<char> buffer(source.get_serialize_size());
     int64_t pos = 0;
-    ASSERT_EQ(OB_SUCCESS, schema->serialize(buf, size, pos));
-    ObStorageSchema restored;
+    ASSERT_EQ(OB_SUCCESS, source.serialize(buffer.data(), buffer.size(), pos));
+    ASSERT_EQ(buffer.size(), pos);
     pos = 0;
-    ASSERT_EQ(OB_SUCCESS, restored.deserialize(allocator_, buf, size, pos));
-    ASSERT_EQ(size, pos);
+    ASSERT_EQ(OB_SUCCESS, restored.deserialize(allocator_, buffer.data(), buffer.size(), pos));
+    ASSERT_EQ(buffer.size(), pos);
+    source.reset();
     for (const ObMergeType type : {MAJOR_MERGE, MEDIUM_MERGE, INC_MAJOR_MERGE}) {
       ObInvIdxRowDesc actual;
       ASSERT_NO_FATAL_FAILURE(prepare_merge_row_desc(tablet, restored, type, actual));
       ASSERT_NO_FATAL_FAILURE(expect_same_desc(expected, actual));
     }
+  }
+}
+
+// Use real DDL and the scheduler's descriptor builder. Only the Medium envelope
+// is supplied here; execution fields must all come from the pinned schema view.
+class ObAsyncIndexPersistedDescTest : public ObAsyncIndexRowDescSchemaTest
+{
+public:
+  struct Plan
+  {
+    ObTabletHandle tablet_;
+    ObTablesHandleArray inputs_;
+    ObLSID ls_id_;
+    ObTabletID data_tablet_id_;
+    ObTabletID delete_tablet_id_;
+    ObInvIdxRowDesc expected_desc_;
+    uint64_t index_table_id_ = OB_INVALID_ID;
+    ObIndexType type_ = INDEX_TYPE_IS_NOT;
+    char *buf_ = nullptr;
+    int64_t size_ = 0;
+    char *inc_buf_ = nullptr;
+    int64_t inc_size_ = 0;
+  };
+
+  void resolve_partition(const int64_t table_id, const char *part_name,
+      ObTabletID &tablet_id, ObLSID &ls_id)
+  {
+    common::ObMySQLProxy &proxy = get_curr_simple_server().get_sql_proxy2();
+    if (nullptr == part_name) {
+      ASSERT_EQ(OB_SUCCESS, get_tablet_and_ls_id_by_table_id(proxy, table_id, tablet_id, ls_id));
+    } else {
+      ObSqlString sql;
+      int64_t value = 0;
+      ASSERT_EQ(OB_SUCCESS, sql.assign_fmt("select tablet_id as val from oceanbase.__all_part "
+          "where table_id=%ld and part_name='%s'", table_id, part_name));
+      ASSERT_EQ(OB_SUCCESS, SimpleServerHelper::select_int64(proxy, sql.ptr(), value));
+      tablet_id = ObTabletID(value);
+      sql.reuse();
+      ASSERT_EQ(OB_SUCCESS, sql.assign_fmt("select ls_id as val from oceanbase.__all_tablet_to_ls "
+          "where tablet_id=%ld", value));
+      ASSERT_EQ(OB_SUCCESS, SimpleServerHelper::select_int64(proxy, sql.ptr(), value));
+      ls_id = ObLSID(value);
+    }
+  }
+
+  void generate_plan(const int64_t index_id, const ObIndexType type,
+      const int64_t data_id, const int64_t delete_id, const char *part_name, Plan &plan)
+  {
+    plan.index_table_id_ = index_id;
+    plan.type_ = type;
+    ObTabletID index_tablet_id;
+    ObLSID data_ls_id, delete_ls_id;
+    ASSERT_NO_FATAL_FAILURE(resolve_partition(index_id, part_name, index_tablet_id, plan.ls_id_));
+    ASSERT_NO_FATAL_FAILURE(resolve_partition(data_id, part_name, plan.data_tablet_id_, data_ls_id));
+    ASSERT_NO_FATAL_FAILURE(resolve_partition(delete_id, part_name, plan.delete_tablet_id_, delete_ls_id));
+    ASSERT_EQ(plan.ls_id_, data_ls_id);
+    ASSERT_EQ(plan.ls_id_, delete_ls_id);
+    ASSERT_EQ(OB_SUCCESS, get_tablet_handle(plan.ls_id_, index_tablet_id, plan.tablet_));
+    ObMediumCompactionInfo generated(allocator_);
+    ASSERT_NO_FATAL_FAILURE(prepare_test_execution_medium(plan.tablet_, allocator_, generated));
+    ASSERT_TRUE(generated.is_valid());
+    const ObAsyncIndexCompactionInfo &info = generated.async_index_compaction_info_;
+    ASSERT_EQ(type, info.physical_index_type_);
+    ASSERT_EQ(plan.delete_tablet_id_, info.deletion_info_.tablet_id_);
+    ASSERT_EQ(OB_SUCCESS, info.validate(generated.storage_schema_));
+    ObTableParam delete_param(allocator_);
+    ASSERT_EQ(OB_SUCCESS, info.deletion_info_.build_table_param(delete_param));
+    ASSERT_EQ(delete_id, delete_param.get_table_id());
+    {
+      // Compare against the DDL-created schema, including partitioned Delete
+      // tables, before that online schema is removed by the DROP test below.
+      ObSchemaGetterGuard guard;
+      const ObTableSchema *delete_schema = nullptr;
+      ASSERT_EQ(OB_SUCCESS, MTL(ObTenantSchemaService *)->get_schema_service()->
+          get_tenant_schema_guard(MTL_ID(), guard));
+      ASSERT_EQ(OB_SUCCESS, guard.get_table_schema(MTL_ID(), delete_id, delete_schema));
+      ASSERT_NE(nullptr, delete_schema);
+      ObSEArray<uint64_t, 2> columns;
+      ASSERT_EQ(OB_SUCCESS, columns.push_back(OB_HIDDEN_PK_INCREMENT_COLUMN_ID));
+      ASSERT_EQ(OB_SUCCESS, columns.push_back(OB_HIDDEN_TRANS_VERSION_COLUMN_ID));
+      ObTableParam original(allocator_);
+      ASSERT_EQ(OB_SUCCESS, original.convert(*delete_schema, columns, sql::ObStoragePushdownFlag()));
+      const auto &expected = original.get_read_info();
+      const auto &actual = delete_param.get_read_info();
+      ASSERT_EQ(expected.get_schema_column_count(), actual.get_schema_column_count());
+      ASSERT_EQ(expected.get_schema_rowkey_count(), actual.get_schema_rowkey_count());
+      ASSERT_EQ(expected.get_rowkey_count(), actual.get_rowkey_count());
+      ASSERT_EQ(expected.get_trans_col_index(), actual.get_trans_col_index());
+      ASSERT_EQ(expected.get_micro_block_format_version(), actual.get_micro_block_format_version());
+      ASSERT_EQ(expected.get_columns_desc().count(), actual.get_columns_desc().count());
+      for (int64_t i = 0; i < expected.get_columns_desc().count(); ++i) {
+        ASSERT_EQ(expected.get_columns_desc().at(i).col_id_, actual.get_columns_desc().at(i).col_id_);
+        ASSERT_EQ(expected.get_columns_desc().at(i).col_type_, actual.get_columns_desc().at(i).col_type_);
+        ASSERT_EQ(expected.get_columns_desc().at(i).col_order_, actual.get_columns_desc().at(i).col_order_);
+        ASSERT_EQ(expected.get_columns_index().at(i), actual.get_columns_index().at(i));
+        ASSERT_EQ(expected.get_memtable_columns_index().at(i), actual.get_memtable_columns_index().at(i));
+      }
+      ASSERT_NE(nullptr, expected.get_columns());
+      ASSERT_NE(nullptr, actual.get_columns());
+      ASSERT_EQ(expected.get_columns()->count(), actual.get_columns()->count());
+      for (int64_t i = 0; i < expected.get_columns()->count(); ++i) {
+        const auto *expected_column = expected.get_columns()->at(i);
+        const auto *actual_column = actual.get_columns()->at(i);
+        ASSERT_NE(nullptr, expected_column);
+        ASSERT_NE(nullptr, actual_column);
+        ASSERT_EQ(expected_column->get_accuracy(), actual_column->get_accuracy());
+        ASSERT_EQ(expected_column->get_orig_default_value(), actual_column->get_orig_default_value());
+        ASSERT_EQ(expected_column->get_cur_default_value(), actual_column->get_cur_default_value());
+        ASSERT_EQ(expected_column->is_nullable_for_read(), actual_column->is_nullable_for_read());
+        ASSERT_EQ(expected_column->is_nullable_for_write(), actual_column->is_nullable_for_write());
+      }
+      ASSERT_EQ(original.get_output_projector().count(), delete_param.get_output_projector().count());
+      for (int64_t i = 0; i < original.get_output_projector().count(); ++i) {
+        ASSERT_EQ(original.get_output_projector().at(i), delete_param.get_output_projector().at(i));
+      }
+    }
+    if (info.has_inverted_info()) {
+      uint64_t expected_id = OB_INVALID_ID;
+      ASSERT_NO_FATAL_FAILURE(get_expected_desc(*plan.tablet_.get_obj(),
+          generated.storage_schema_, expected_id, plan.expected_desc_));
+      ASSERT_EQ(index_id, expected_id);
+      const bool scalar = INDEX_TYPE_ASYNC_SEARCH_DATA_INDEX_LOCAL == type;
+      ASSERT_EQ(scalar ? INV_IDX_TYPE_SEARCH : INV_IDX_TYPE_SEARCH_TEXT,
+          plan.expected_desc_.index_type_);
+      ASSERT_EQ(scalar, plan.expected_desc_.nested_key_col_idx_ >= 0);
+      ASSERT_EQ(INDEX_TYPE_ASYNC_SEARCH_TEXT_MATCH_PHRASE_INDEX_LOCAL == type,
+          plan.expected_desc_.pos_list_col_idx_ >= 0);
+      ASSERT_EQ(!scalar, plan.expected_desc_.token_freq_col_idx_ >= 0);
+      ASSERT_EQ(!scalar, plan.expected_desc_.doc_length_col_idx_ >= 0);
+    } else {
+      ASSERT_TRUE(info.has_ivf_info());
+      ASSERT_EQ(4, info.ivf_info_.vector_dim_);
+      ASSERT_EQ(VIDA_COS, info.ivf_info_.dist_algorithm_);
+      ASSERT_EQ(64, info.ivf_info_.cluster_size_);
+      ASSERT_EQ(index_id, info.ivf_info_.index_table_id_);
+      ObTabletMemberWrapper<ObTabletTableStore> store;
+      ASSERT_EQ(OB_SUCCESS, plan.tablet_.get_obj()->fetch_table_store(store));
+      ObITable *major = store.get_member()->get_major_sstables().get_boundary_table(true);
+      ASSERT_NE(nullptr, major);
+      ASSERT_TRUE(major->is_ivf_sstable());
+      ASSERT_EQ(OB_SUCCESS, plan.inputs_.add_sstable(major, store.get_meta_handle()));
+    }
+    plan.size_ = generated.get_serialize_size();
+    plan.buf_ = static_cast<char *>(allocator_.alloc(plan.size_));
+    ASSERT_NE(nullptr, plan.buf_);
+    int64_t pos = 0;
+    ASSERT_EQ(OB_SUCCESS, generated.serialize(plan.buf_, plan.size_, pos));
+    ASSERT_EQ(plan.size_, pos);
+    ObMediumCompactionInfo incremental(allocator_);
+    ASSERT_NO_FATAL_FAILURE(prepare_test_execution_medium(plan.tablet_, allocator_, incremental, true));
+    ASSERT_FALSE(incremental.async_index_compaction_info_.has_deletion_info());
+    ASSERT_FALSE(incremental.async_index_compaction_info_.deletion_info_.is_valid());
+    plan.inc_size_ = incremental.get_serialize_size();
+    plan.inc_buf_ = static_cast<char *>(allocator_.alloc(plan.inc_size_));
+    ASSERT_NE(nullptr, plan.inc_buf_);
+    pos = 0;
+    ASSERT_EQ(OB_SUCCESS, incremental.serialize(plan.inc_buf_, plan.inc_size_, pos));
+    ASSERT_EQ(plan.inc_size_, pos);
+    // No logical schema or generated descriptor survives this helper.
+  }
+
+  void check_ivf_input_metadata(ObAsyncIndexMergeCtx &ctx)
+  {
+    const ObAsyncIvfCompactionInfo &info = ctx.async_index_compaction_info_.ivf_info_;
+    ObTableHandleV2 handles[2];
+    ObIvfSSTable *tables[2] = {};
+    for (int i = 0; i < 2; ++i) {
+      ObTabletCreateSSTableParam param;
+      ASSERT_EQ(OB_SUCCESS, param.init_for_empty_major_sstable(
+          ctx.get_tablet_id(), *ctx.get_schema(), ctx.get_merge_version() + i,
+          -1, false, false));
+      param.table_key_.table_type_ = ObITable::IVF_INDEX_SSTABLE;
+      param.ivf_meta_.set_empty();
+      tables[i] = OB_NEWx(ObIvfSSTable, &allocator_);
+      ASSERT_NE(nullptr, tables[i]);
+      ASSERT_EQ(OB_SUCCESS, tables[i]->init(param, &allocator_));
+      ASSERT_EQ(OB_SUCCESS, handles[i].set_sstable(tables[i], &allocator_));
+      // The adapter only reads metadata in this method, not centroids or rows.
+      auto &meta = tables[i]->ivf_meta_;
+      meta.reset();
+      meta.index_type_ = VIAT_DISK_BBQ;
+      meta.dist_type_ = info.dist_algorithm_;
+      meta.dim_ = info.vector_dim_;
+      meta.format_version_ = IVF_SSTABLE_FORMAT_VERSION;
+      meta.nbits_ = 1;
+      meta.fht_algo_version_ = quantization::ObFhtKacRotator::CURRENT_FHT_ALGO_VERSION;
+      ASSERT_TRUE(meta.is_valid());
+    }
+    ctx.static_param_.tables_handle_.reset();
+    DEFER(ctx.static_param_.tables_handle_.reset());
+    for (auto &handle : handles) {
+      ASSERT_EQ(OB_SUCCESS, ctx.static_param_.tables_handle_.add_table(handle));
+    }
+    {
+      ObIVFMergeInputAdapter adapter(allocator_);
+      ASSERT_EQ(OB_SUCCESS, adapter.prepare_schema_and_meta_(ctx));
+      EXPECT_EQ(info.vector_dim_, adapter.get_dimension());
+      EXPECT_EQ(info.dist_algorithm_, adapter.dist_type_);
+      EXPECT_EQ(info.cluster_size_, adapter.cluster_size_);
+    }
+    const ObIvfSSTableMeta valid = tables[1]->ivf_meta_;
+    for (int mismatch = 0; mismatch < 5; ++mismatch) {
+      SCOPED_TRACE(mismatch);
+      auto &meta = tables[1]->ivf_meta_;
+      meta = valid;
+      switch (mismatch) {
+        case 0: ++meta.dim_; break;
+        case 1: meta.dist_type_ = VIDA_L2; break; // Plan uses COS.
+        case 2: ++meta.format_version_; break;
+        case 3: ++meta.nbits_; break;
+        case 4: ++meta.fht_algo_version_; break;
+      }
+      ObIVFMergeInputAdapter adapter(allocator_);
+      EXPECT_EQ(OB_SCHEMA_ERROR, adapter.prepare_schema_and_meta_(ctx));
+      EXPECT_EQ(0, adapter.get_dimension());
+    }
+    tables[1]->ivf_meta_ = valid;
+    {
+      // An absent input is different from the real canonical empty Major used
+      // by restore_execution_after_drop above.
+      ctx.static_param_.tables_handle_.reset();
+      ObIVFMergeInputAdapter adapter(allocator_);
+      EXPECT_EQ(OB_INVALID_ARGUMENT, adapter.prepare_schema_and_meta_(ctx));
+    }
+    ASSERT_EQ(OB_SUCCESS, ctx.static_param_.tables_handle_.add_table(handles[0]));
+    const ObAsyncIvfCompactionInfo saved = ctx.async_index_compaction_info_.ivf_info_;
+    ctx.async_index_compaction_info_.ivf_info_.reset();
+    {
+      ObIVFMergeInputAdapter adapter(allocator_);
+      EXPECT_EQ(OB_SCHEMA_ERROR, adapter.prepare_schema_and_meta_(ctx));
+    }
+    ctx.async_index_compaction_info_.ivf_info_ = saved;
+  }
+
+  void restore_execution_after_drop(Plan &plan, const int64_t data_id, const int64_t delete_id)
+  {
+    ObSchemaGetterGuard latest;
+    ASSERT_EQ(OB_SUCCESS, MTL(ObTenantSchemaService *)->get_schema_service()->get_tenant_schema_guard(
+        MTL_ID(), latest));
+    for (const uint64_t table_id : {static_cast<uint64_t>(data_id),
+        plan.index_table_id_, static_cast<uint64_t>(delete_id)}) {
+      const ObTableSchema *schema = nullptr;
+      ASSERT_EQ(OB_SUCCESS, latest.get_table_schema(MTL_ID(), table_id, schema));
+      ASSERT_EQ(nullptr, schema);
+    }
+    ObMediumCompactionInfo restored(allocator_);
+    int64_t pos = 0;
+    ASSERT_EQ(OB_SUCCESS, restored.deserialize(allocator_, plan.buf_, plan.size_, pos));
+    ASSERT_EQ(plan.size_, pos);
+    ASSERT_TRUE(restored.is_valid());
+    ASSERT_TRUE(restored.contain_async_index_compaction_info_);
+    {
+      ObLSHandle ls;
+      ASSERT_EQ(OB_SUCCESS, get_ls_handle(plan.ls_id_, ls));
+      const ObMediumCompactionInfoList *list = nullptr;
+      ASSERT_EQ(OB_SUCCESS, plan.tablet_.get_obj()->read_medium_info_list(allocator_, list));
+      ASSERT_NE(nullptr, list);
+      SCN weak_read;
+      ASSERT_EQ(OB_SUCCESS, weak_read.convert_for_tx(ObTimeUtility::current_time_ns()));
+      ObMediumCompactionScheduleFunc schedule(*ls.get_ls(), weak_read, *list,
+          nullptr, ObAdaptiveMergePolicy::USER_REQUEST, 0, nullptr);
+      ASSERT_EQ(OB_SUCCESS, schedule.init_tablet_handle(plan.tablet_));
+      schedule.table_id_ = plan.index_table_id_;
+      ObMediumCompactionInfo next;
+      ASSERT_EQ(OB_SUCCESS, next.assign(allocator_, restored));
+      next.contain_async_index_compaction_info_ = false;
+      EXPECT_EQ(OB_NO_NEED_MERGE, schedule.prepare_async_index_compaction_info(next.storage_schema_.get_schema_version(), next));
+      EXPECT_FALSE(next.contain_async_index_compaction_info_);
+    }
+    for (const ObMergeType type : {MEDIUM_MERGE, INC_MAJOR_MERGE}) {
+      SCOPED_TRACE(type);
+      ObMediumCompactionInfo execution(allocator_);
+      if (INC_MAJOR_MERGE == type) {
+        int64_t inc_pos = 0;
+        ASSERT_EQ(OB_SUCCESS, execution.deserialize(allocator_, plan.inc_buf_, plan.inc_size_, inc_pos));
+        ASSERT_EQ(plan.inc_size_, inc_pos);
+      } else {
+        ASSERT_EQ(OB_SUCCESS, execution.assign(allocator_, restored));
+      }
+      ObTabletMergeDagParam param;
+      param.ls_id_ = plan.ls_id_;
+      param.tablet_id_ = plan.tablet_.get_obj()->get_tablet_id();
+      param.merge_type_ = type;
+      param.merge_version_ = execution.medium_snapshot_;
+      ObAsyncIndexMergeCtx ctx(param, allocator_);
+      ASSERT_EQ(OB_SUCCESS, ctx.tablet_handle_.assign(plan.tablet_));
+      ctx.static_param_.schema_ = &execution.storage_schema_;
+      DEFER(ctx.static_param_.schema_ = nullptr);
+      ASSERT_EQ(OB_SUCCESS, ctx.load_async_index_compaction_info(execution));
+      ASSERT_EQ(MEDIUM_MERGE == type, ctx.async_index_compaction_info_.has_deletion_info());
+      if (MEDIUM_MERGE == type) {
+        ObDeletionRowIter delete_iter;
+        const ObAsyncDeleteReadInfo &read_info = ctx.async_index_compaction_info_.deletion_info_;
+        ASSERT_EQ(OB_SUCCESS, delete_iter.build_table_param(read_info));
+        ASSERT_EQ(delete_id, delete_iter.table_param_.get_table_id());
+        ASSERT_EQ(read_info.schema_version_, delete_iter.scan_param_.schema_version_);
+        ASSERT_EQ(2, delete_iter.scan_param_.column_ids_.count());
+        ASSERT_EQ(plan.delete_tablet_id_, read_info.tablet_id_);
+        ASSERT_EQ(OB_HIDDEN_PK_INCREMENT_COLUMN_ID, delete_iter.scan_param_.column_ids_.at(0));
+        ASSERT_EQ(OB_HIDDEN_TRANS_VERSION_COLUMN_ID, delete_iter.scan_param_.column_ids_.at(1));
+        ASSERT_GE(delete_iter.trans_col_idx_, 0);
+      } else {
+        ASSERT_FALSE(ctx.async_index_compaction_info_.deletion_info_.is_valid());
+      }
+      if (INDEX_TYPE_ASYNC_IVF_INDEX_LOCAL == plan.type_) {
+        ASSERT_EQ(OB_SUCCESS, ctx.static_param_.tables_handle_.assign(plan.inputs_));
+        ObIVFMergeInputAdapter adapter(allocator_);
+        ASSERT_EQ(OB_SUCCESS, adapter.prepare_schema_and_meta_(ctx));
+        EXPECT_EQ(4, adapter.get_dimension());
+        EXPECT_EQ(VIDA_COS, adapter.dist_type_);
+        EXPECT_EQ(64, adapter.cluster_size_);
+        EXPECT_EQ(plan.index_table_id_, adapter.index_table_id_);
+        const ObHcaTrainParam train;
+        EXPECT_EQ(train.max_local_k_ * train.samples_per_cluster_, adapter.max_sample_count_);
+        ASSERT_NO_FATAL_FAILURE(check_ivf_input_metadata(ctx));
+      } else {
+        ASSERT_EQ(OB_SUCCESS, ctx.prepare_inv_row_desc());
+        ASSERT_TRUE(ctx.inv_idx_row_desc_.is_valid());
+        ASSERT_NO_FATAL_FAILURE(expect_same_desc(plan.expected_desc_, ctx.inv_idx_row_desc_));
+      }
+    }
+  }
+
+  void run_schema_drop_case(const char *name, const bool ivf, const bool partitioned)
+  {
+    ASSERT_NO_FATAL_FAILURE(exe_prepare_sql());
+    ObSqlString sql;
+    const char *columns = ivf
+        ? "id bigint, vec vector(4), async vector index idx_vec(vec) "
+          "with(type=DISK_BBQ, distance=COSINE, lib=OB, cluster_size=64)"
+        : "id bigint, doc json, body varchar(128), body_phrase varchar(128), "
+          "async search index idx_doc(doc with(nested_paths=('$.comments')), "
+          "body with(fulltext(fts_index_type=MATCH)), body_phrase with(fulltext))";
+    ASSERT_EQ(OB_SUCCESS, sql.assign_fmt("create table %s (%s) organization heap "
+        "async_index_params='ASYNC_REFRESH_INTERVAL=-1'%s", name, columns,
+        partitioned ? " partition by range(id)(partition p0 values less than(10), "
+                      "partition p1 values less than maxvalue)" : ""));
+    ASSERT_EQ(OB_SUCCESS, exe_sql(sql.ptr()));
+    common::ObMySQLProxy &proxy = get_curr_simple_server().get_sql_proxy2();
+    sqlclient::ObISQLConnection *conn = nullptr;
+    ASSERT_EQ(OB_SUCCESS, proxy.acquire(conn));
+    ASSERT_NE(nullptr, conn);
+    DEFER(EXPECT_EQ(OB_SUCCESS, proxy.close(conn, OB_SUCCESS)));
+    int64_t data_id = 0, delete_id = 0, parent_id = 0;
+    ASSERT_EQ(OB_SUCCESS, get_data_table_id(*conn, name, data_id));
+    ASSERT_EQ(OB_SUCCESS, get_aux_table_id(*conn, data_id, INDEX_TYPE_ASYNC_DELETE_INDEX_LOCAL, delete_id));
+    parent_id = data_id;
+    if (!ivf) {
+      ASSERT_EQ(OB_SUCCESS, get_aux_table_id(*conn, data_id, INDEX_TYPE_ASYNC_SEARCH_DEF_INDEX_LOCAL, parent_id));
+    }
+    std::vector<std::unique_ptr<Plan>> plans;
+    const ObIndexType types[] = {INDEX_TYPE_ASYNC_SEARCH_DATA_INDEX_LOCAL,
+        INDEX_TYPE_ASYNC_SEARCH_TEXT_MATCH_INDEX_LOCAL, INDEX_TYPE_ASYNC_SEARCH_TEXT_MATCH_PHRASE_INDEX_LOCAL,
+        INDEX_TYPE_ASYNC_IVF_INDEX_LOCAL};
+    for (int kind = ivf ? 3 : 0; kind < (ivf ? 4 : 3); ++kind) {
+      SCOPED_TRACE(types[kind]);
+      int64_t index_id = 0;
+      ASSERT_EQ(OB_SUCCESS, get_aux_table_id(*conn, parent_id, types[kind], index_id));
+      for (int part = 0; part < (partitioned ? 2 : 1); ++part) {
+        SCOPED_TRACE(part);
+        plans.emplace_back(new Plan());
+        ASSERT_NO_FATAL_FAILURE(generate_plan(index_id, types[kind], data_id, delete_id,
+            partitioned ? (part == 0 ? "p0" : "p1") : nullptr, *plans.back()));
+      }
+    }
+    std::vector<ObLSHandle> ls_handles(plans.size());
+    std::vector<bool> enable_gc(plans.size(), false);
+    DEFER(for (size_t i = 0; i < ls_handles.size(); ++i) {
+      if (enable_gc[i]) { ls_handles[i].get_ls()->get_tablet_gc_handler()->enable_gc(); }
+    });
+    for (size_t i = 0; i < plans.size(); ++i) {
+      ASSERT_EQ(OB_SUCCESS, get_ls_handle(plans[i]->ls_id_, ls_handles[i]));
+      auto *gc = ls_handles[i].get_ls()->get_tablet_gc_handler();
+      ASSERT_NE(nullptr, gc);
+      enable_gc[i] = !gc->check_stop();
+      ASSERT_EQ(OB_SUCCESS, gc->disable_gc());
+    }
+    ASSERT_NO_FATAL_FAILURE(drop_table_with_recyclebin_mode(name, false));
+    for (const auto &plan : plans) {
+      SCOPED_TRACE(plan->type_);
+      SCOPED_TRACE(plan->data_tablet_id_.id());
+      ASSERT_NO_FATAL_FAILURE(restore_execution_after_drop(*plan, data_id, delete_id));
+    }
+  }
+};
+
+TEST_F(ObAsyncIndexPersistedDescTest, search_physical_plans_restore_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(run_schema_drop_case("t_search_plan_desc", false, false));
+}
+
+TEST_F(ObAsyncIndexPersistedDescTest, partitioned_search_plans_restore_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(run_schema_drop_case("t_search_part_plan_desc", false, true));
+}
+
+TEST_F(ObAsyncIndexPersistedDescTest, ivf_plan_restores_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(run_schema_drop_case("t_ivf_plan_desc", true, false));
+}
+
+TEST_F(ObAsyncIndexPersistedDescTest, partitioned_ivf_plans_restore_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(run_schema_drop_case("t_ivf_part_plan_desc", true, true));
+}
+
+// Complement the descriptor-only DROP cases with real refresh inputs and the
+// production OUTPUT DAG. No logical schema is retained by this fixture.
+class ObAsyncIndexPersistedExecutionTest : public ObAsyncIndexPersistedDescTest
+{
+public:
+  struct Row
+  {
+    uint64_t doc_id_;
+    std::vector<std::string> cells_;
+    bool operator<(const Row &other) const
+    { return doc_id_ != other.doc_id_ ? doc_id_ < other.doc_id_ : cells_ < other.cells_; }
+    bool operator==(const Row &other) const
+    { return doc_id_ == other.doc_id_ && cells_ == other.cells_; }
+  };
+
+  struct ExecutionPlan : public Plan
+  {
+    explicit ExecutionPlan(ObIAllocator &allocator) : medium_(allocator) {}
+    ~ExecutionPlan() { inputs_.reset(); }
+    ObMediumCompactionInfo medium_;
+    // Loaded input SSTables can be owned by the selected Tablet. Keep that
+    // Tablet alive when tablet_ is refreshed after MDS registration or LINK.
+    ObTabletHandle input_tablet_;
+    int64_t base_ = 0;
+    bool incremental_ = false;
+    std::vector<Row> input_rows_;
+  };
+
+  void read_rows(ExecutionPlan &plan, ObLSHandle &ls, ObSSTable &input,
+      std::vector<Row> &rows)
+  {
+    ObStorageMetaHandle loaded_handle;
+    ObSSTable *table = &input;
+    if (!table->is_loaded()) {
+      ASSERT_EQ(OB_SUCCESS, ObCacheSSTableHelper::load_sstable(
+          table->get_addr(), table->get_meta_type(), loaded_handle));
+      ASSERT_EQ(OB_SUCCESS, loaded_handle.get_sstable(table));
+      ASSERT_NE(nullptr, table);
+    }
+    if (table->is_empty()) { return; }
+    if (table->is_inv_sstable()) {
+      const ObInvIdxRowDesc &desc = plan.medium_.async_index_compaction_info_.inverted_row_desc_;
+      const ObITableReadInfo &read_info = plan.tablet_.get_obj()->get_rowkey_read_info();
+      ObDatumRange whole;
+      whole.set_whole_range();
+      ObInvSSTableMergeIter iter;
+      ASSERT_EQ(OB_SUCCESS, iter.init(*static_cast<ObInvSSTable *>(table),
+          read_info, desc, whole, allocator_));
+      int ret = OB_SUCCESS;
+      while (OB_SUCCESS == (ret = iter.next())) {
+        const ObDatumRow *row = iter.get_curr_row();
+        ASSERT_NE(nullptr, row);
+        ASSERT_EQ(read_info.get_request_count(), row->count_);
+        Row snapshot;
+        snapshot.doc_id_ = row->storage_datums_[desc.doc_id_col_idx_].get_uint();
+        // Keep every Search term component, nested key, text frequency/length
+        // and phrase position list. Only MVCC columns change during compaction.
+        for (int64_t col = 0; col < row->count_; ++col) {
+          const int64_t mv_col = read_info.get_schema_rowkey_count();
+          if (mv_col == col || mv_col + 1 == col) {
+            continue;
+          }
+          const ObStorageDatum &datum = row->storage_datums_[col];
+          std::string cell(1, datum.is_null() ? 'N' : datum.is_nop() ? 'P' : 'V');
+          if (!datum.is_null() && !datum.is_nop()) { cell.append(datum.ptr_, datum.len_); }
+          snapshot.cells_.push_back(cell);
+        }
+        rows.push_back(snapshot);
+      }
+      ASSERT_EQ(OB_ITER_END, ret);
+    } else {
+      ASSERT_TRUE(table->is_ivf_sstable());
+      ObIvfSSTable &ivf = *static_cast<ObIvfSSTable *>(table);
+      const ObIvfSSTableMeta &meta = ivf.get_ivf_meta();
+      ASSERT_FALSE(meta.is_empty());
+      ASSERT_EQ(4, meta.dim_);
+      ASSERT_EQ(VIDA_L2, meta.dist_type_);
+      ASSERT_EQ(IVF_SSTABLE_FORMAT_VERSION, meta.format_version_);
+      ASSERT_GT(meta.vector_count_, 0);
+      ASSERT_GT(meta.centroid_count_, 0);
+      ObSEArray<ObColDesc, 6> stored_columns;
+      ObSEArray<ObColDesc, 4> columns;
+      ASSERT_EQ(OB_SUCCESS, plan.medium_.storage_schema_.get_multi_version_column_descs(stored_columns));
+      for (const ObColDesc &col : stored_columns) {
+        if (OB_HIDDEN_TRANS_VERSION_COLUMN_ID != col.col_id_
+            && OB_HIDDEN_SQL_SEQUENCE_COLUMN_ID != col.col_id_) {
+          ASSERT_EQ(OB_SUCCESS, columns.push_back(col));
+        }
+      }
+      ASSERT_EQ(4, columns.count());
+      ObTableReadInfo read_info;
+      ASSERT_EQ(OB_SUCCESS, read_info.init(allocator_, 4, 3, false, columns, nullptr));
+      ObTableIterParam iter_param;
+      iter_param.table_id_ = plan.index_table_id_;
+      iter_param.tablet_id_ = table->get_key().tablet_id_;
+      iter_param.read_info_ = &read_info;
+      ObStoreCtx store_ctx;
+      ASSERT_EQ(OB_SUCCESS, store_ctx.init_for_read(ls,
+          ObTimeUtility::current_time() + 60_s, 60_s, SCN::max_scn()));
+      store_ctx.tablet_id_ = iter_param.tablet_id_;
+      ObQueryFlag flag(ObQueryFlag::Forward, false, false, false, false, false, false);
+      flag.disable_cache();
+      ObVersionRange version;
+      version.base_version_ = 0;
+      version.multi_version_start_ = 0;
+      version.snapshot_version_ = MERGE_READ_SNAPSHOT_VERSION;
+      ObTableAccessContext access;
+      ASSERT_EQ(OB_SUCCESS, access.init(flag, store_ctx, allocator_, version));
+      ObDatumRange whole;
+      whole.set_whole_range();
+      ObStoreRowIterator *iter = nullptr;
+      ASSERT_EQ(OB_SUCCESS, ivf.scan(iter_param, access, whole, iter));
+      ASSERT_NE(nullptr, iter);
+      DEFER(iter->~ObStoreRowIterator());
+      std::set<uint64_t> postings, raw_vids;
+      std::set<std::pair<int64_t, uint64_t>> posting_keys;
+      int64_t centers = 0;
+      int ret = OB_SUCCESS;
+      const ObDatumRow *row = nullptr;
+      while (OB_SUCCESS == (ret = iter->get_next_row(row))) {
+        ASSERT_NE(nullptr, row);
+        ASSERT_EQ(4, row->count_);
+        const int64_t type = row->storage_datums_[0].get_int();
+        const uint64_t vid = row->storage_datums_[2].get_uint();
+        const ObString payload = row->storage_datums_[3].get_string();
+        if (IVF_ROW_TYPE_CENTROID == type) {
+          ++centers;
+        } else if (IVF_ROW_TYPE_LOW_PRECISION_VECTOR == type) {
+          ASSERT_TRUE(posting_keys.insert(std::make_pair(
+              row->storage_datums_[1].get_int(), vid)).second);
+          postings.insert(vid); // SOAR may assign a VID to more than one centroid.
+          ASSERT_GT(payload.length(), 0);
+        } else {
+          ASSERT_EQ(IVF_ROW_TYPE_RAW_VECTOR, type);
+          ASSERT_EQ(IVF_RAW_VECTOR_CID, row->storage_datums_[1].get_int());
+          ASSERT_EQ(4 * sizeof(float), payload.length());
+          ASSERT_TRUE(raw_vids.insert(vid).second);
+          Row snapshot;
+          snapshot.doc_id_ = vid;
+          snapshot.cells_.push_back(std::string(payload.ptr(), payload.length()));
+          rows.push_back(snapshot);
+        }
+      }
+      ASSERT_EQ(OB_ITER_END, ret);
+      ASSERT_EQ(meta.centroid_count_, centers);
+      ASSERT_EQ(meta.vector_count_, raw_vids.size());
+      ASSERT_EQ(raw_vids, postings);
+    }
+  }
+
+  void refresh_and_wait(const char *name, std::vector<std::unique_ptr<ExecutionPlan>> &plans,
+      ObLSHandle &ls, int64_t &snapshot)
+  {
+    const int64_t previous = snapshot;
+    // Manual refresh uses GTS; a wall-clock timestamp is not a published SCN.
+    SCN inserted_snapshot;
+    ASSERT_EQ(OB_SUCCESS, MTL(transaction::ObTransService *)->get_read_snapshot_version(
+        ObTimeUtility::current_time() + 10_s, inserted_snapshot));
+    const int64_t target = inserted_snapshot.get_val_for_tx();
+    ObSqlString sql;
+    ASSERT_EQ(OB_SUCCESS, sql.assign_fmt("call dbms_async_index.refresh('%s')", name));
+    ASSERT_EQ(OB_SUCCESS, exe_sql(sql.ptr()));
+    ObSEArray<ObTabletID, 4> indexes;
+    for (const auto &plan : plans) {
+      ASSERT_EQ(OB_SUCCESS, indexes.push_back(plan->tablet_.get_obj()->get_tablet_id()));
+    }
+    const int64_t deadline = ObTimeUtility::current_time() + 60_s;
+    do {
+      ASSERT_EQ(OB_SUCCESS, calc_common_published_snapshot(*ls.get_ls(), indexes,
+          plans.front()->delete_tablet_id_, snapshot));
+      if (snapshot >= target && snapshot > previous) { break; }
+      usleep(10 * 1000);
+    } while (ObTimeUtility::current_time() < deadline);
+    ASSERT_GE(snapshot, target);
+    ASSERT_GT(snapshot, previous);
+    ASSERT_EQ(OB_SUCCESS, wait_ls_weak_read_ts(*ls.get_ls(), snapshot));
+  }
+
+  void register_execution_plan(ExecutionPlan &plan, ObLSHandle &ls,
+      const int64_t snapshot, const bool incremental)
+  {
+    // Release the previous round's inputs before replacing their owner.
+    plan.inputs_.reset();
+    plan.input_tablet_.reset();
+    const ObTabletID id = plan.tablet_.get_obj()->get_tablet_id();
+    // Async refresh publishes its logical boundary independently of the freezer.
+    // Complete the physical snapshot precondition before the production DAG reads it.
+    ASSERT_EQ(OB_SUCCESS, ls.get_ls()->get_tablet_svr()->
+        update_tablet_snapshot_version(id, snapshot));
+    ASSERT_EQ(OB_SUCCESS, get_tablet_handle(plan.ls_id_, id, plan.tablet_));
+    ASSERT_GE(plan.tablet_.get_obj()->get_snapshot_version(), snapshot);
+    const ObMediumCompactionInfoList *list = nullptr;
+    bool can_schedule = false;
+    const int64_t deadline = ObTimeUtility::current_time() + 60_s;
+    // The baseline Major must pass the ordinary completion check before a new plan.
+    do {
+      ASSERT_EQ(OB_SUCCESS, get_tablet_handle(plan.ls_id_, id, plan.tablet_));
+      ASSERT_EQ(OB_SUCCESS, plan.tablet_.get_obj()->read_medium_info_list(allocator_, list));
+      ASSERT_NE(nullptr, list);
+      can_schedule = list->could_schedule_next_round(
+          plan.tablet_.get_obj()->get_last_major_snapshot_version(),
+          plan.tablet_.get_obj()->get_last_inc_major_snapshot_version());
+      if (can_schedule) { break; }
+      ob_usleep(100 * 1000);
+    } while (ObTimeUtility::current_time() < deadline);
+    ASSERT_TRUE(can_schedule);
+    plan.base_ = plan.tablet_.get_obj()->get_last_major_snapshot_version();
+    plan.incremental_ = incremental;
+    ASSERT_GT(snapshot, plan.base_);
+    SCN weak_read;
+    ASSERT_EQ(OB_SUCCESS, weak_read.convert_for_tx(snapshot));
+    ObMediumCompactionScheduleFunc schedule(*ls.get_ls(), weak_read, *list,
+        nullptr, ObAdaptiveMergePolicy::USER_REQUEST, 0, nullptr);
+    ASSERT_EQ(OB_SUCCESS, schedule.init_tablet_handle(plan.tablet_));
+    ObNewVersionRange range;
+    range.base_version_ = incremental ? plan.base_ : 0;
+    range.snapshot_version_ = snapshot;
+    ObMediumCompactionInfo generated(allocator_);
+    ASSERT_EQ(OB_SUCCESS, schedule.build_async_index_medium_info(range, generated));
+    ASSERT_TRUE(generated.contain_async_index_compaction_info_);
+    ASSERT_EQ(!incremental, generated.async_index_compaction_info_.has_deletion_info());
+    std::vector<char> bytes(generated.get_serialize_size());
+    int64_t pos = 0;
+    ASSERT_EQ(OB_SUCCESS, generated.serialize(bytes.data(), bytes.size(), pos));
+    ASSERT_EQ(bytes.size(), pos);
+    generated.reset();
+    plan.medium_.reset();
+    pos = 0;
+    ASSERT_EQ(OB_SUCCESS, plan.medium_.deserialize(allocator_, bytes.data(), bytes.size(), pos));
+    ASSERT_EQ(bytes.size(), pos);
+    ASSERT_TRUE(plan.medium_.is_valid());
+    ASSERT_EQ(incremental, plan.medium_.is_inc_major_compaction());
+    ASSERT_EQ(incremental ? plan.base_ : 0, plan.medium_.merge_base_version_);
+    ASSERT_EQ(!incremental, plan.medium_.async_index_compaction_info_.has_deletion_info());
+    if (incremental) {
+      ASSERT_FALSE(plan.medium_.async_index_compaction_info_.deletion_info_.is_valid());
+    }
+    if (!plan.medium_.async_index_compaction_info_.has_ivf_info()) {
+      uint64_t index_id = OB_INVALID_ID;
+      ASSERT_NO_FATAL_FAILURE(get_expected_desc(*plan.tablet_.get_obj(),
+          plan.medium_.storage_schema_, index_id, plan.expected_desc_));
+      ASSERT_EQ(plan.index_table_id_, index_id);
+      ASSERT_NO_FATAL_FAILURE(expect_same_desc(plan.expected_desc_,
+          plan.medium_.async_index_compaction_info_.inverted_row_desc_));
+      ASSERT_EQ(INDEX_TYPE_ASYNC_SEARCH_DATA_INDEX_LOCAL == plan.type_,
+          plan.expected_desc_.nested_key_col_idx_ >= 0);
+      ASSERT_EQ(INDEX_TYPE_ASYNC_SEARCH_TEXT_MATCH_PHRASE_INDEX_LOCAL == plan.type_,
+          plan.expected_desc_.pos_list_col_idx_ >= 0);
+    }
+    ObGetMergeTablesResult inputs;
+    if (incremental) {
+      ObGetMergeTablesParam get;
+      get.merge_type_ = INC_MAJOR_MERGE;
+      get.merge_base_version_ = plan.base_;
+      get.merge_version_ = snapshot;
+      ASSERT_EQ(OB_SUCCESS, ObPartitionMergePolicy::get_inc_major_merge_tables(
+          get, *ls.get_ls(), *plan.tablet_.get_obj(), inputs));
+      ASSERT_EQ(2, inputs.handle_.get_count());
+    } else {
+      ASSERT_EQ(OB_SUCCESS, ObPartitionMergePolicy::get_result_by_snapshot(
+          *ls.get_ls(), *plan.tablet_.get_obj(), snapshot, inputs, false));
+    }
+    ASSERT_EQ(OB_SUCCESS, plan.input_tablet_.assign(plan.tablet_));
+    ASSERT_EQ(OB_SUCCESS, plan.inputs_.assign(inputs.handle_));
+    plan.input_rows_.clear();
+    for (int64_t i = 0; i < plan.inputs_.get_count(); ++i) {
+      ObITable *input = plan.inputs_.get_table(i);
+      ASSERT_NE(nullptr, input);
+      ASSERT_NO_FATAL_FAILURE(read_rows(plan, ls, *static_cast<ObSSTable *>(input), plan.input_rows_));
+    }
+    ASSERT_FALSE(plan.input_rows_.empty());
+    ObTabletMediumCompactionInfoMdsArg arg;
+    arg.ls_id_ = plan.ls_id_;
+    ASSERT_EQ(OB_SUCCESS, arg.add_item(id, plan.medium_));
+    ASSERT_EQ(OB_SUCCESS, register_mds_in_transaction(arg, 7800));
+    ASSERT_EQ(OB_SUCCESS, get_tablet_handle(plan.ls_id_, id, plan.tablet_));
+  }
+
+  void execute_output_and_link(ExecutionPlan &plan, ObLSHandle &ls)
+  {
+    const ObMergeType type = plan.incremental_ ? INC_MAJOR_MERGE : MEDIUM_MERGE;
+    const int64_t snapshot = plan.medium_.medium_snapshot_;
+    const ObTabletID id = plan.tablet_.get_obj()->get_tablet_id();
+    ObTabletMergeDagParam param;
+    ASSERT_EQ(OB_SUCCESS, ObDagParamFunc::fill_param(plan.ls_id_, *plan.tablet_.get_obj(),
+        type, snapshot, EXEC_MODE_OUTPUT, param, plan.incremental_ ? plan.base_ : 0));
+    const auto completion = std::make_shared<AsyncIndexMergeCompletion>();
+    ObDagId dag_id;
+    bool submitted = false;
+    auto submit = [&]() {
+      return plan.incremental_
+          ? submit_observed_async_index_merge<ObAsyncIndexIncMergeDag>(param, completion, dag_id)
+          : submit_observed_async_index_merge<ObAsyncIndexMajorMergeDag>(param, completion, dag_id);
+    };
+    auto check = [&](bool &ready) {
+      ObArenaAllocator allocator("DropShared", OB_MALLOC_NORMAL_BLOCK_SIZE, MTL_ID());
+      ObTabletHandle shared;
+      ready = false;
+      int ret = MTL(ObSSMetaService *)->get_tablet(plan.ls_id_, id,
+          plan.tablet_.get_obj()->get_reorganization_scn(), allocator, shared);
+      if (OB_SUCCESS == ret) {
+        ready = snapshot == (plan.incremental_ ? shared.get_obj()->get_last_inc_major_snapshot_version()
+            : shared.get_obj()->get_last_major_snapshot_version());
+      }
+      return ret;
+    };
+    const int ret = submit_and_wait_async_index_merge(submit, check, completion, 120, submitted);
+    if (OB_SUCCESS != ret) { dump_async_index_merge_dags(param, dag_id); }
+    ASSERT_EQ(OB_SUCCESS, ret);
+    ASSERT_TRUE(submitted);
+    ASSERT_EQ(OB_SUCCESS, SSCompactHelper::link_major(plan.ls_id_, id, type,
+        snapshot, plan.incremental_ ? plan.base_ : 0, false /*prewarm*/, true /*report*/));
+  }
+
+  void verify_published_rows(ExecutionPlan &plan, ObLSHandle &ls,
+      const std::vector<Row> &expected)
+  {
+    const ObTabletID id = plan.tablet_.get_obj()->get_tablet_id();
+    const int64_t snapshot = plan.medium_.medium_snapshot_;
+    ObTabletHandle local, shared;
+    ASSERT_EQ(OB_SUCCESS, ls.get_ls()->get_tablet(id, local, 0, ObMDSGetTabletMode::READ_WITHOUT_CHECK));
+    ASSERT_EQ(OB_SUCCESS, MTL(ObSSMetaService *)->get_tablet(plan.ls_id_, id,
+        local.get_obj()->get_reorganization_scn(), allocator_, shared));
+    ObITable::TableKey shared_key;
+    for (ObTabletHandle *copy : {&shared, &local}) {
+      SCOPED_TRACE(copy == &shared ? "Shared" : "local");
+      ASSERT_EQ(snapshot, plan.incremental_ ? copy->get_obj()->get_last_inc_major_snapshot_version()
+          : copy->get_obj()->get_last_major_snapshot_version());
+      if (plan.incremental_) { ASSERT_EQ(plan.base_, copy->get_obj()->get_last_major_snapshot_version()); }
+      ObTabletMemberWrapper<ObTabletTableStore> store;
+      ASSERT_EQ(OB_SUCCESS, copy->get_obj()->fetch_table_store(store));
+      const ObSSTableArray &tables = plan.incremental_
+          ? store.get_member()->get_inc_major_sstables() : store.get_member()->get_major_sstables();
+      ObSSTable *output = nullptr;
+      for (int64_t i = 0; i < tables.count(); ++i) {
+        if (snapshot == tables.at(i)->get_async_index_snapshot_version()) {
+          ASSERT_EQ(nullptr, output);
+          output = tables.at(i);
+        }
+      }
+      ASSERT_NE(nullptr, output);
+      ASSERT_FALSE(output->is_empty());
+      ASSERT_EQ(plan.incremental_, output->is_inc_major_type_sstable());
+      if (plan.incremental_) { ASSERT_EQ(plan.base_, output->get_async_index_base_version()); }
+      if (copy == &shared) { shared_key = output->get_key(); }
+      else { ASSERT_EQ(shared_key, output->get_key()); }
+      std::vector<Row> actual;
+      ASSERT_NO_FATAL_FAILURE(read_rows(plan, ls, *output, actual));
+      std::sort(actual.begin(), actual.end());
+      ASSERT_EQ(expected, actual);
+    }
+  }
+
+  void run_nonempty_drop(const char *name, const bool ivf, const bool incremental)
+  {
+    ASSERT_NO_FATAL_FAILURE(exe_prepare_sql());
+    DEFER(enable_async_index_flags());
+    const char *definition = ivf
+        ? "id bigint, vec vector(4), async vector index idx_vec(vec) "
+          "with(type=DISK_BBQ, distance=L2, lib=OB, cluster_size=64)"
+        : "id bigint, doc json, body varchar(128), body_phrase varchar(128), "
+          "async search index idx_doc(doc with(nested_paths=('$.comments')), "
+          "body with(fulltext(fts_index_type=MATCH)), body_phrase with(fulltext))";
+    ObSqlString sql;
+    ASSERT_EQ(OB_SUCCESS, sql.assign_fmt("create table %s (%s) organization heap "
+        "async_index_params='ASYNC_REFRESH_INTERVAL=-1'", name, definition));
+    ASSERT_EQ(OB_SUCCESS, exe_sql(sql.ptr()));
+    common::ObMySQLProxy &proxy = get_curr_simple_server().get_sql_proxy2();
+    sqlclient::ObISQLConnection *conn = nullptr;
+    ASSERT_EQ(OB_SUCCESS, proxy.acquire(conn));
+    ASSERT_NE(nullptr, conn);
+    DEFER(EXPECT_EQ(OB_SUCCESS, proxy.close(conn, OB_SUCCESS)));
+    int64_t data_id = 0, delete_id = 0, parent_id = 0;
+    ASSERT_EQ(OB_SUCCESS, get_data_table_id(*conn, name, data_id));
+    ASSERT_EQ(OB_SUCCESS, get_aux_table_id(*conn, data_id, INDEX_TYPE_ASYNC_DELETE_INDEX_LOCAL, delete_id));
+    parent_id = data_id;
+    if (!ivf) {
+      ASSERT_EQ(OB_SUCCESS, get_aux_table_id(*conn, data_id, INDEX_TYPE_ASYNC_SEARCH_DEF_INDEX_LOCAL, parent_id));
+    }
+    const ObIndexType types[] = {INDEX_TYPE_ASYNC_SEARCH_DATA_INDEX_LOCAL,
+        INDEX_TYPE_ASYNC_SEARCH_TEXT_MATCH_INDEX_LOCAL, INDEX_TYPE_ASYNC_SEARCH_TEXT_MATCH_PHRASE_INDEX_LOCAL,
+        INDEX_TYPE_ASYNC_IVF_INDEX_LOCAL};
+    std::vector<std::unique_ptr<ExecutionPlan>> plans;
+    for (int kind = ivf ? 3 : 0; kind < (ivf ? 4 : 3); ++kind) {
+      plans.emplace_back(new ExecutionPlan(allocator_));
+      ExecutionPlan &plan = *plans.back();
+      plan.type_ = types[kind];
+      int64_t index_id = 0;
+      ASSERT_EQ(OB_SUCCESS, get_aux_table_id(*conn, parent_id, types[kind], index_id));
+      plan.index_table_id_ = index_id;
+      ObTabletID id;
+      ObLSID data_ls, delete_ls;
+      ASSERT_NO_FATAL_FAILURE(resolve_partition(index_id, nullptr, id, plan.ls_id_));
+      ASSERT_NO_FATAL_FAILURE(resolve_partition(data_id, nullptr, plan.data_tablet_id_, data_ls));
+      ASSERT_NO_FATAL_FAILURE(resolve_partition(delete_id, nullptr, plan.delete_tablet_id_, delete_ls));
+      ASSERT_EQ(plan.ls_id_, data_ls);
+      ASSERT_EQ(plan.ls_id_, delete_ls);
+      ASSERT_EQ(OB_SUCCESS, get_tablet_handle(plan.ls_id_, id, plan.tablet_));
+    }
+    ObLSHandle ls;
+    ASSERT_EQ(OB_SUCCESS, get_ls_handle(plans.front()->ls_id_, ls));
+    ASSERT_NO_FATAL_FAILURE(ensure_ls_reserved_snapshot_ready(plans.front()->ls_id_));
+    int64_t snapshot = 0;
+    std::set<uint64_t> expected_deleted;
+    for (int phase = 0; phase < 3; ++phase) {
+      // Three rows are sufficient for the existing DISK_BBQ read fixture; two
+      // later nonempty refreshes prevent the single-input IVF reuse shortcut.
+      // IVF exercises small-input FULL_REBUILD, not the other strategy branches.
+      for (int id = phase == 0 ? 1 : phase + 3; id <= (phase == 0 ? 3 : phase + 3); ++id) {
+        sql.reuse();
+        if (ivf) {
+          ASSERT_EQ(OB_SUCCESS, sql.assign_fmt("insert into %s values (%d, '[%d,%d,%d,%d]')",
+              name, id, id, id + 1, id + 2, id + 3));
+        } else {
+          ASSERT_EQ(OB_SUCCESS, sql.assign_fmt("insert into %s values (%d, "
+              "'{\"value\":%d,\"comments\":[{\"tag\":\"same\"},{\"tag\":\"other\"}]}', "
+              "'alpha beta alpha', 'alpha beta alpha')", name, id, id));
+        }
+        ASSERT_EQ(OB_SUCCESS, exe_sql(sql.ptr()));
+      }
+      if (2 == phase) {
+        // Capture the SQL heap identities before deletion. The deletion scanner
+        // under test must not supply its own expected filtering result.
+        for (const int id : {1, 4}) {
+          int64_t doc_id = 0;
+          sql.reuse();
+          ASSERT_EQ(OB_SUCCESS, sql.assign_fmt(
+              "select /*+ opt_param('hidden_column_visible', 'true') */ "
+              "__pk_increment as val from %s where id=%d", name, id));
+          ASSERT_EQ(OB_SUCCESS, SimpleServerHelper::select_int64(proxy, sql.ptr(), doc_id));
+          ASSERT_GT(doc_id, 0);
+          ASSERT_TRUE(expected_deleted.insert(static_cast<uint64_t>(doc_id)).second);
+        }
+        sql.reuse();
+        ASSERT_EQ(OB_SUCCESS, sql.assign_fmt("delete from %s where id in (1,4)", name));
+        ASSERT_EQ(OB_SUCCESS, exe_sql(sql.ptr()));
+      }
+      ASSERT_NO_FATAL_FAILURE(refresh_and_wait(name, plans, ls, snapshot));
+      if (0 == phase) {
+        for (const auto &plan : plans) {
+          ASSERT_NO_FATAL_FAILURE(register_execution_plan(*plan, ls, snapshot, false));
+          ASSERT_NO_FATAL_FAILURE(execute_output_and_link(*plan, ls));
+          std::vector<Row> baseline = plan->input_rows_;
+          std::sort(baseline.begin(), baseline.end());
+          ASSERT_NO_FATAL_FAILURE(verify_published_rows(*plan, ls, baseline));
+          ASSERT_NO_FATAL_FAILURE(wait_for_test_medium_round_checked(
+              ls, plan->tablet_.get_obj()->get_tablet_id(), plan->medium_.medium_snapshot_));
+        }
+      }
+    }
+    ASSERT_NO_FATAL_FAILURE(disable_and_drain_async_index_refresh());
+    for (const auto &plan : plans) {
+      ASSERT_NO_FATAL_FAILURE(register_execution_plan(*plan, ls, snapshot, incremental));
+      // SQL refresh already installed these exact input identities in Shared.
+      ObTabletHandle shared;
+      ObTabletMemberWrapper<ObTabletTableStore> store;
+      ASSERT_EQ(OB_SUCCESS, MTL(ObSSMetaService *)->get_tablet(plan->ls_id_,
+          plan->tablet_.get_obj()->get_tablet_id(), plan->tablet_.get_obj()->get_reorganization_scn(),
+          allocator_, shared));
+      ASSERT_EQ(OB_SUCCESS, shared.get_obj()->fetch_table_store(store));
+      for (int64_t i = 0; i < plan->inputs_.get_count(); ++i) {
+        const ObSSTable *input = static_cast<ObSSTable *>(plan->inputs_.get_table(i));
+        ObSSTableWrapper matched;
+        ASSERT_EQ(OB_SUCCESS, store.get_member()->get_sstable(input->get_key(), matched));
+        ASSERT_NE(nullptr, matched.get_sstable());
+        ASSERT_EQ(input->get_key(), matched.get_sstable()->get_key());
+        ASSERT_EQ(input->get_async_index_base_version(), matched.get_sstable()->get_async_index_base_version());
+        ASSERT_EQ(input->get_async_index_snapshot_version(), matched.get_sstable()->get_async_index_snapshot_version());
+      }
+    }
+    auto *gc = ls.get_ls()->get_tablet_gc_handler();
+    ASSERT_NE(nullptr, gc);
+    const bool stopped = gc->check_stop();
+    ASSERT_EQ(OB_SUCCESS, gc->disable_gc());
+    DEFER(if (!stopped) { gc->enable_gc(); });
+    ObTabletHandle deletion_pin;
+    ASSERT_EQ(OB_SUCCESS, get_tablet_handle(plans.front()->ls_id_, plans.front()->delete_tablet_id_, deletion_pin));
+    // Independent scan oracle: an incremental plan deliberately has no Delete
+    // descriptor, so save this test-only description while the schema is live.
+    ObAsyncDeleteReadInfo deletion_scan_info;
+    ASSERT_EQ(OB_SUCCESS, prepare_test_delete_read_info(
+        delete_id, plans.front()->delete_tablet_id_, deletion_scan_info));
+    ASSERT_NO_FATAL_FAILURE(drop_table_with_recyclebin_mode(name, false));
+    {
+      ObSchemaGetterGuard latest;
+      ASSERT_EQ(OB_SUCCESS, MTL(ObTenantSchemaService *)->get_schema_service()->get_tenant_schema_guard(
+          MTL_ID(), latest));
+      for (const auto &plan : plans) {
+        for (const uint64_t id : {static_cast<uint64_t>(data_id), static_cast<uint64_t>(delete_id),
+                static_cast<uint64_t>(parent_id), plan->index_table_id_}) {
+          const ObTableSchema *schema = nullptr;
+          ASSERT_EQ(OB_SUCCESS, latest.get_table_schema(MTL_ID(), id, schema));
+          ASSERT_EQ(nullptr, schema);
+        }
+      }
+    }
+    for (const auto &plan : plans) {
+      SCOPED_TRACE(plan->type_);
+      const ObDeletionBitmapCacheKey key(MTL_ID(), plan->delete_tablet_id_, snapshot, plan->base_);
+      const int erased = OB_DELETION_BITMAP_CACHE.erase(key);
+      ASSERT_TRUE(OB_SUCCESS == erased || OB_ENTRY_NOT_EXIST == erased);
+      ObDeletionBitmapCacheHandle cache;
+      ASSERT_EQ(OB_ENTRY_NOT_EXIST, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
+      ObDeletionRowIter deletion;
+      ASSERT_EQ(OB_SUCCESS, deletion.init(plan->ls_id_, snapshot, allocator_, plan->base_,
+          deletion_scan_info));
+      ASSERT_NE(nullptr, deletion.row_iter_);
+      std::set<uint64_t> deleted;
+      while (!deletion.is_end()) {
+        ASSERT_TRUE(deleted.insert(deletion.get_current_doc_id()).second);
+        ASSERT_EQ(OB_SUCCESS, deletion.next());
+      }
+      ASSERT_EQ(2, expected_deleted.size());
+      ASSERT_EQ(expected_deleted, deleted);
+      std::set<uint64_t> input_ids, expected_ids;
+      std::vector<Row> expected;
+      for (const Row &row : plan->input_rows_) {
+        input_ids.insert(row.doc_id_);
+        if (incremental || 0 == expected_deleted.count(row.doc_id_)) {
+          expected.push_back(row);
+          expected_ids.insert(row.doc_id_);
+        }
+      }
+      ASSERT_EQ(incremental ? 2 : 5, input_ids.size());
+      ASSERT_EQ(incremental ? 2 : 3, expected_ids.size());
+      std::sort(expected.begin(), expected.end());
+      ASSERT_NO_FATAL_FAILURE(execute_output_and_link(*plan, ls));
+      if (incremental) {
+        ASSERT_EQ(OB_ENTRY_NOT_EXIST, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
+      } else {
+        ASSERT_EQ(OB_SUCCESS, OB_DELETION_BITMAP_CACHE.get_bitmap(key, cache));
+        ASSERT_NE(nullptr, cache.value_);
+        ASSERT_EQ(deleted.size(), cache.value_->get_deletion_count());
+        ObDeletionBitmapHandle bitmap;
+        ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(plan->ls_id_,
+            snapshot, allocator_, bitmap, plan->base_,
+            plan->medium_.async_index_compaction_info_.deletion_info_));
+        for (uint64_t id : deleted) { ASSERT_TRUE(bitmap.contains(id)); }
+      }
+      ASSERT_NO_FATAL_FAILURE(verify_published_rows(*plan, ls, expected));
+    }
+  }
+};
+
+TEST_F(ObAsyncIndexPersistedExecutionTest, search_nonempty_medium_publishes_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(run_nonempty_drop("t_search_rows_drop_major", false, false));
+}
+
+TEST_F(ObAsyncIndexPersistedExecutionTest, search_nonempty_inc_major_publishes_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(run_nonempty_drop("t_search_rows_drop_inc", false, true));
+}
+
+TEST_F(ObAsyncIndexPersistedExecutionTest, ivf_nonempty_medium_publishes_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(run_nonempty_drop("t_ivf_rows_drop_major", true, false));
+}
+
+TEST_F(ObAsyncIndexPersistedExecutionTest, ivf_nonempty_inc_major_publishes_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(run_nonempty_drop("t_ivf_rows_drop_inc", true, true));
+}
+
+TEST_F(ObAsyncIndexRowDescSchemaTest, missing_or_invalid_execution_info_fails_with_live_schema)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ObTabletHandle tablet;
+  ASSERT_NO_FATAL_FAILURE(prepare_index("t_desc_missing", 2, tablet));
+  for (const ObMergeType type : {MEDIUM_MERGE, INC_MAJOR_MERGE}) {
+    ObMediumCompactionInfo medium(allocator_);
+    ASSERT_NO_FATAL_FAILURE(prepare_test_execution_medium(
+        tablet, allocator_, medium, INC_MAJOR_MERGE == type));
+    ObTabletMergeDagParam param;
+    param.merge_type_ = type;
+    param.tablet_id_ = tablet.get_obj()->get_tablet_id();
+    ObAsyncIndexMergeCtx ctx(param, allocator_);
+    ASSERT_EQ(OB_SUCCESS, ctx.tablet_handle_.assign(tablet));
+    ctx.static_param_.schema_ = &medium.storage_schema_;
+    DEFER(ctx.static_param_.schema_ = nullptr);
+    medium.contain_async_index_compaction_info_ = false;
+    EXPECT_EQ(OB_INVALID_DATA, ctx.load_async_index_compaction_info(medium));
+    EXPECT_FALSE(ctx.async_index_compaction_info_.is_valid());
+    medium.contain_async_index_compaction_info_ = true;
+    if (is_major_merge_type(type)) {
+      medium.async_index_compaction_info_.contain_deletion_info_ = false;
+      ASSERT_EQ(OB_SUCCESS, ctx.load_async_index_compaction_info(medium));
+      EXPECT_EQ(OB_INVALID_DATA, ctx.prepare_deletion_bitmap());
+      ctx.async_index_compaction_info_.reset();
+      medium.async_index_compaction_info_.contain_deletion_info_ = true;
+    }
+    const ObIndexType original_type = medium.async_index_compaction_info_.physical_index_type_;
+    medium.async_index_compaction_info_.physical_index_type_ = INDEX_TYPE_ASYNC_SEARCH_TEXT_MATCH_INDEX_LOCAL;
+    EXPECT_EQ(OB_SCHEMA_ERROR, ctx.load_async_index_compaction_info(medium));
+    medium.async_index_compaction_info_.physical_index_type_ = original_type;
+    EXPECT_EQ(OB_ERR_UNEXPECTED, ctx.prepare_inv_row_desc());
+    ASSERT_EQ(OB_SUCCESS, ctx.load_async_index_compaction_info(medium));
+    ASSERT_EQ(OB_SUCCESS, ctx.prepare_inv_row_desc());
+  }
+}
+
+TEST_F(ObAsyncIndexRowDescSchemaTest, committed_description_survives_schema_version_advance)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ObTabletHandle tablet;
+  ASSERT_NO_FATAL_FAILURE(prepare_index("t_desc_alter", 3, tablet));
+  ObMediumCompactionInfo medium(allocator_);
+  ASSERT_NO_FATAL_FAILURE(prepare_test_execution_medium(tablet, allocator_, medium));
+  const int64_t version = medium.storage_schema_.get_schema_version();
+  const ObInvIdxRowDesc expected = medium.async_index_compaction_info_.inverted_row_desc_;
+  ASSERT_EQ(OB_SUCCESS, exe_sql("alter table t_desc_alter progressive_merge_num=4"));
+  ObSchemaGetterGuard latest;
+  const ObTableSchema *current_index = nullptr;
+  ASSERT_EQ(OB_SUCCESS, get_table_schema_for_tablet(
+      tablet.get_obj()->get_tablet_id(), version, latest, current_index));
+  ASSERT_NE(nullptr, current_index);
+  ASSERT_GT(current_index->get_schema_version(), version);
+  for (const ObMergeType type : {MEDIUM_MERGE, INC_MAJOR_MERGE}) {
+    ObInvIdxRowDesc actual;
+    ASSERT_NO_FATAL_FAILURE(prepare_merge_row_desc(tablet, medium, type, actual));
+    ASSERT_NO_FATAL_FAILURE(expect_same_desc(expected, actual));
+    EXPECT_EQ(version, medium.storage_schema_.get_schema_version());
   }
 }
 
@@ -7772,6 +9020,260 @@ public:
       const bool single_term = false);
 
 
+  void prepare_committed_plan_after_drop(const bool incremental)
+  {
+    const char *name = incremental ? "t_inc_plan_after_drop" : "t_medium_plan_after_drop";
+    ASSERT_NO_FATAL_FAILURE(prepare_inputs(name, false, false, true /*bitmap_retry*/));
+    {
+      // prepare_inputs installs deterministic local tables. A real writer must
+      // also find those exact inputs in Shared when publishing its result.
+      ObTabletHandle local_inputs;
+      ObTabletMemberWrapper<ObTabletTableStore> local_store;
+      ASSERT_EQ(OB_SUCCESS, ls_.get_ls()->get_tablet(tablet_id_, local_inputs));
+      ASSERT_EQ(OB_SUCCESS, local_inputs.get_obj()->fetch_table_store(local_store));
+      const ObSSTableArray &majors = local_store.get_member()->get_major_sstables();
+      const ObSSTableArray &increments = local_store.get_member()->get_inc_major_sstables();
+      const ObSSTable *base_major = nullptr;
+      for (int64_t i = 0; i < majors.count(); ++i) {
+        ASSERT_NE(nullptr, majors.at(i));
+        if (base_ == majors.at(i)->get_async_index_snapshot_version()) {
+          ASSERT_EQ(nullptr, base_major);
+          base_major = majors.at(i);
+        }
+      }
+      // The initial empty Major can remain alongside the prepared base.
+      ASSERT_NE(nullptr, base_major);
+      ASSERT_EQ(base_, local_inputs.get_obj()->get_last_major_snapshot_version());
+      ASSERT_EQ(2, increments.count());
+      ObStorageSchema *input_schema = nullptr;
+      ASSERT_EQ(OB_SUCCESS, local_inputs.get_obj()->load_storage_schema(allocator_, input_schema));
+      DEFER(ObTabletObjLoadHelper::free(allocator_, input_schema));
+      ObSSMetaService *meta_service = MTL(ObSSMetaService *);
+      ASSERT_NE(nullptr, meta_service);
+      const ObSSTable *inputs[] = {base_major, increments.at(0), increments.at(1)};
+      for (const ObSSTable *input : inputs) {
+        ASSERT_NE(nullptr, input);
+        ObUpdateTableStoreParam update(input->get_async_index_snapshot_version(),
+            local_inputs.get_obj()->get_multi_version_start(), input_schema,
+            ls_.get_ls()->get_rebuild_seq(), input, true /*allow_duplicate*/);
+        // These are prepared refresh inputs, not completed INC compactions.
+        // Keep inc_major_snapshot below M while retaining each input identity.
+        ASSERT_EQ(OB_SUCCESS, update.init_with_compaction_info(ObCompactionTableStoreParam(
+            MAJOR_MERGE, SCN::min_scn(), false /*need_report*/,
+            local_inputs.get_obj()->has_merged_with_mds_info())));
+        if (input->is_inc_major_type_sstable()) {
+          update.inc_major_sstable_action_ = ObIncMajorSSTableAction::LINK;
+        }
+        ObArray<ObSSMetaCtrlKeyInfo> ctrl_keys;
+        ASSERT_EQ(OB_SUCCESS, meta_service->update_tablet_table_store(
+            tablets_.ls_id_, tablet_id_, local_inputs.get_obj()->get_reorganization_scn(),
+            ObMetaUpdateReason::TABLET_COMPACT_ADD_DATA_MAJOR_SSTABLE,
+            update, ctrl_keys, false /*check_lease*/));
+      }
+      ObTabletHandle shared_inputs;
+      ObTabletMemberWrapper<ObTabletTableStore> shared_store;
+      ASSERT_EQ(OB_SUCCESS, meta_service->get_tablet(tablets_.ls_id_, tablet_id_,
+          local_inputs.get_obj()->get_reorganization_scn(), allocator_, shared_inputs));
+      ASSERT_EQ(base_, shared_inputs.get_obj()->get_last_major_snapshot_version());
+      ASSERT_LT(shared_inputs.get_obj()->get_last_inc_major_snapshot_version(), snapshot_);
+      ASSERT_EQ(OB_SUCCESS, shared_inputs.get_obj()->fetch_table_store(shared_store));
+      ASSERT_EQ(2, shared_store.get_member()->get_inc_major_sstables().count());
+      for (const ObSSTable *input : inputs) {
+        ObSSTableWrapper installed;
+        ASSERT_EQ(OB_SUCCESS, shared_store.get_member()->get_sstable(input->get_key(), installed));
+        const ObSSTable *shared_input = installed.get_sstable();
+        ASSERT_NE(nullptr, shared_input);
+        ASSERT_EQ(input->get_key(), shared_input->get_key());
+        ASSERT_EQ(input->get_async_index_base_version(), shared_input->get_async_index_base_version());
+        ASSERT_EQ(input->get_async_index_snapshot_version(), shared_input->get_async_index_snapshot_version());
+        if (input->is_inc_major_type_sstable()) {
+          ObTransID input_tx_id, shared_tx_id;
+          ObTxSEQ input_seq, shared_seq;
+          ASSERT_EQ(OB_SUCCESS, ObIncMajorTxHelper::get_trans_id_and_seq_no(*input, input_tx_id, input_seq));
+          ASSERT_EQ(OB_SUCCESS, ObIncMajorTxHelper::get_trans_id_and_seq_no(*shared_input, shared_tx_id, shared_seq));
+          ASSERT_EQ(input_tx_id, shared_tx_id);
+          ASSERT_EQ(input_seq, shared_seq);
+          ASSERT_EQ(input->get_upper_trans_version(), shared_input->get_upper_trans_version());
+          ASSERT_EQ(input->get_filled_tx_scn(), shared_input->get_filled_tx_scn());
+        }
+      }
+    }
+    const uint64_t deleted_doc_ids[] = {100};
+    const int64_t deletion_snapshots[] = {base_ + 1};
+    const int64_t deletion_snapshot = snapshot_ + DEFAULT_INC_MAJOR_STEP;
+    ASSERT_EQ(OB_SUCCESS, wait_ls_weak_read_ts(*ls_.get_ls(), deletion_snapshot));
+    int64_t actual_mvs = 0;
+    ASSERT_EQ(OB_SUCCESS, add_non_empty_delete_index_major_via_merge_ctx(
+        ls_, tablets_.delete_index_tablet_id_, deletion_snapshot, base_,
+        deleted_doc_ids, ARRAYSIZEOF(deleted_doc_ids), allocator_, actual_mvs,
+        0 /*use deletion_snapshots*/, deletion_snapshots, nullptr /*no GC plan*/));
+    ASSERT_EQ(OB_SUCCESS, publish_async_index_version(
+        ls_, tablets_.delete_index_tablet_id_, deletion_snapshot));
+
+    ObMediumCompactionInfo generated(allocator_);
+    ObMediumCompactionInfo restored(allocator_);
+    ASSERT_NO_FATAL_FAILURE(build_medium(generated, incremental));
+    ASSERT_TRUE(generated.contain_async_index_compaction_info_);
+    generated.encoding_granularity_ = 2048;
+    ASSERT_NO_FATAL_FAILURE(roundtrip_medium(generated, restored));
+    ASSERT_TRUE(restored.contain_async_index_compaction_info_);
+    ASSERT_NO_FATAL_FAILURE(register_medium(restored));
+    ObTabletMergeDagParam param;
+    ASSERT_NO_FATAL_FAILURE(fill_param(incremental ? INC_MAJOR_MERGE : MEDIUM_MERGE,
+        param, EXEC_MODE_OUTPUT));
+
+    // Keep real input tablets available while removing their logical schemas.
+    // Do not bypass the empty-shell/data-completeness checks in build_ctx().
+    auto *gc_handler = ls_.get_ls()->get_tablet_gc_handler();
+    ASSERT_NE(nullptr, gc_handler);
+    const bool gc_was_stopped = gc_handler->check_stop();
+    ASSERT_EQ(OB_SUCCESS, gc_handler->disable_gc());
+    DEFER(if (!gc_was_stopped) { gc_handler->enable_gc(); });
+    ObTabletHandle index_pin;
+    ObTabletHandle deletion_pin;
+    ASSERT_EQ(OB_SUCCESS, ls_.get_ls()->get_tablet(tablet_id_, index_pin));
+    ASSERT_EQ(OB_SUCCESS, ls_.get_ls()->get_tablet(tablets_.delete_index_tablet_id_, deletion_pin));
+    ASSERT_LT(index_pin.get_obj()->get_last_inc_major_snapshot_version(), snapshot_);
+    ObSEArray<InvIdxRowSnapshot, 96> input_rows;
+    ObSEArray<InvIdxRowSnapshot, 96> expected_rows;
+    ASSERT_EQ(OB_SUCCESS, collect_inv_rows_from_async_index_merge_inputs(
+        *ls_.get_ls(), *index_pin.get_obj(), snapshot_, allocator_, input_rows,
+        !incremental /*include_base_major*/));
+    ASSERT_EQ(incremental ? 64 : 96, input_rows.count());
+    for (const InvIdxRowSnapshot &row : input_rows) {
+      if (incremental || row.doc_id_ != deleted_doc_ids[0]) {
+        ASSERT_EQ(OB_SUCCESS, expected_rows.push_back(row));
+      }
+    }
+    const int64_t expected_row_count = incremental ? 64 : 95;
+    ASSERT_EQ(expected_row_count, expected_rows.count());
+    ASSERT_NO_FATAL_FAILURE(drop_table_with_recyclebin_mode(name, false));
+    {
+      ObSchemaGetterGuard schema_guard;
+      ASSERT_EQ(OB_SUCCESS, MTL(ObTenantSchemaService *)->get_schema_service()->
+          get_tenant_schema_guard(MTL_ID(), schema_guard));
+      for (const uint64_t table_id : {static_cast<uint64_t>(tablets_.data_table_id_),
+              static_cast<uint64_t>(tablets_.fts_index_table_ids_.at(0)),
+              static_cast<uint64_t>(tablets_.delete_index_table_id_)}) {
+        const ObTableSchema *schema = nullptr;
+        ASSERT_EQ(OB_SUCCESS, schema_guard.get_table_schema(MTL_ID(), table_id, schema));
+        ASSERT_EQ(nullptr, schema);
+      }
+    }
+    const ObDeletionBitmapCacheKey key(MTL_ID(), tablets_.delete_index_tablet_id_, snapshot_, base_);
+    const int erase_ret = OB_DELETION_BITMAP_CACHE.erase(key);
+    ASSERT_TRUE(OB_SUCCESS == erase_ret || OB_ENTRY_NOT_EXIST == erase_ret);
+
+    ObArenaAllocator allocator("DropPlanCtx", OB_MALLOC_NORMAL_BLOCK_SIZE, MTL_ID());
+    ObSSAsyncIndexMergeCtx ctx(param, allocator);
+    bool finish = false;
+    ASSERT_EQ(OB_SUCCESS, ctx.build_ctx(finish));
+    ASSERT_FALSE(finish);
+    ASSERT_TRUE(ctx.async_index_compaction_info_.is_valid());
+    ASSERT_EQ(OB_SUCCESS, ctx.check_merge_ctx_valid());
+    ASSERT_EQ(restored.storage_schema_.get_schema_version(), ctx.get_schema()->get_schema_version());
+    ASSERT_EQ(restored.encoding_granularity_, ctx.static_param_.encoding_granularity_);
+    ASSERT_EQ(restored.encoding_granularity_, ctx.static_desc_.encoding_granularity_);
+    ASSERT_TRUE(ctx.inv_idx_row_desc_.is_valid());
+    ASSERT_GE(ctx.inv_idx_row_desc_.pos_list_col_idx_, 0);
+    if (incremental) {
+      ASSERT_TRUE(ctx.deletion_bitmap_handle_.is_empty());
+      ASSERT_FALSE(ctx.async_index_compaction_info_.has_deletion_info());
+      ASSERT_FALSE(ctx.async_index_compaction_info_.deletion_info_.is_valid());
+    } else {
+      ASSERT_EQ(tablets_.delete_index_tablet_id_, ctx.async_index_compaction_info_.deletion_info_.tablet_id_);
+      ASSERT_EQ(1, ctx.deletion_bitmap_handle_.get_deletion_count());
+      ASSERT_TRUE(ctx.deletion_bitmap_handle_.contains(deleted_doc_ids[0]));
+    }
+    // Complete the writer path after the logical schemas have disappeared.
+    // Context preparation alone would not exercise SSTable construction and
+    // Shared publication, where a hidden schema lookup could still strand M.
+    ASSERT_EQ(1, ctx.get_concurrent_cnt());
+    ASSERT_EQ(OB_SUCCESS, ctx.init_inc_major_uncommit_tx_info());
+    ObLocalArena arena("DropPlanMerge");
+    arena.bind_mem_ctx(ctx.mem_ctx_);
+    ObPartitionInvSSTableMerger merger(arena, ctx.static_param_);
+    ASSERT_EQ(OB_SUCCESS, merger.merge_partition(ctx, 0));
+    ASSERT_EQ(expected_row_count, ctx.get_merge_info().get_merge_history().block_info_.total_row_count_);
+    ASSERT_EQ(OB_SUCCESS, ctx.update_tablet_after_merge());
+    const ObSSTable *output = nullptr;
+    ASSERT_EQ(OB_SUCCESS, ctx.merged_table_handle_.get_sstable(output));
+    ASSERT_NE(nullptr, output);
+    ASSERT_EQ(expected_row_count, output->get_row_count());
+    ASSERT_EQ(OB_SUCCESS, SSCompactHelper::link_major(tablets_.ls_id_, tablet_id_,
+        incremental ? INC_MAJOR_MERGE : MEDIUM_MERGE, snapshot_,
+        incremental ? base_ : 0, false /*prewarm*/, true /*report*/));
+    ObTabletHandle installed;
+    ASSERT_EQ(OB_SUCCESS, ls_.get_ls()->get_tablet(tablet_id_, installed,
+        0 /*timeout*/, ObMDSGetTabletMode::READ_WITHOUT_CHECK));
+    if (incremental) {
+      ASSERT_EQ(base_, installed.get_obj()->get_last_major_snapshot_version());
+      ASSERT_EQ(snapshot_, installed.get_obj()->get_last_inc_major_snapshot_version());
+      int64_t inc_count = 0;
+      ASSERT_EQ(OB_SUCCESS, get_tablet_inc_major_cnt(*installed.get_obj(), inc_count));
+      ASSERT_EQ(1, inc_count);
+    } else {
+      ASSERT_EQ(snapshot_, installed.get_obj()->get_last_major_snapshot_version());
+    }
+
+    // Read both installed copies through the persisted layout. The ordinary
+    // test helper resolves the latest logical schemas, which are absent here.
+    ObTabletHandle shared;
+    ASSERT_EQ(OB_SUCCESS, MTL(ObSSMetaService *)->get_tablet(
+        tablets_.ls_id_, tablet_id_, installed.get_obj()->get_reorganization_scn(), allocator_, shared));
+    const ObInvIdxRowDesc read_row_desc = restored.async_index_compaction_info_.inverted_row_desc_;
+    const bool has_pos_list = read_row_desc.pos_list_col_idx_ >= 0;
+    ASSERT_TRUE(has_pos_list);
+    InvMergeIterReadInfo read_info;
+    ASSERT_EQ(OB_SUCCESS, read_info.init(allocator_, read_row_desc, has_pos_list));
+    ObTabletHandle *installed_copies[] = {&shared, &installed};
+    for (int64_t copy = 0; copy < ARRAYSIZEOF(installed_copies); ++copy) {
+      SCOPED_TRACE(0 == copy ? "Shared output after DROP" : "local output after DROP");
+      ObTablet *tablet = installed_copies[copy]->get_obj();
+      ASSERT_NE(nullptr, tablet);
+      ASSERT_EQ(snapshot_, incremental ? tablet->get_last_inc_major_snapshot_version()
+          : tablet->get_last_major_snapshot_version());
+      ObTabletMemberWrapper<ObTabletTableStore> store;
+      ASSERT_EQ(OB_SUCCESS, tablet->fetch_table_store(store));
+      const ObSSTableArray &tables = incremental
+          ? store.get_member()->get_inc_major_sstables() : store.get_member()->get_major_sstables();
+      ObInvSSTable *published = nullptr;
+      for (int64_t i = 0; i < tables.count(); ++i) {
+        ObSSTable *candidate = tables.at(i);
+        ASSERT_NE(nullptr, candidate);
+        if (candidate->is_inv_sstable()
+            && candidate->is_inc_major_type_sstable() == incremental
+            && candidate->get_async_index_snapshot_version() == snapshot_) {
+          ASSERT_EQ(nullptr, published);
+          if (incremental) {
+            ASSERT_EQ(base_, candidate->get_async_index_base_version());
+          }
+          published = static_cast<ObInvSSTable *>(candidate);
+        }
+      }
+      ASSERT_NE(nullptr, published);
+      ASSERT_EQ(expected_row_count, published->get_row_count());
+      // The reloaded Shared table store may only contain a lightweight SSTable.
+      // Pin its full metadata before opening the physical row iterator.
+      ObStorageMetaHandle loaded_handle;
+      if (!published->is_loaded()) {
+        ObSSTable *loaded = nullptr;
+        ASSERT_EQ(OB_SUCCESS, ObCacheSSTableHelper::load_sstable(
+            published->get_addr(), published->get_meta_type(), loaded_handle));
+        ASSERT_EQ(OB_SUCCESS, loaded_handle.get_sstable(loaded));
+        ASSERT_NE(nullptr, loaded);
+        ASSERT_TRUE(loaded->is_inv_sstable());
+        published = static_cast<ObInvSSTable *>(loaded);
+      }
+      ObSEArray<InvIdxRowSnapshot, 96> actual_rows;
+      ASSERT_EQ(OB_SUCCESS, collect_inv_rows_from_sstable(
+          *published, read_info, read_row_desc, has_pos_list, allocator_, actual_rows));
+      sort_inv_row_snapshots(actual_rows);
+      ASSERT_NO_FATAL_FAILURE(verify_inv_row_snapshots_equal(expected_rows, actual_rows));
+    }
+  }
+
+
   void run_retry(const bool logical_reuse)
   {
     ASSERT_NO_FATAL_FAILURE(prepare_inputs(logical_reuse ? "t_snapshot_reuse" : "t_snapshot_rows",
@@ -7939,6 +9441,20 @@ public:
   int64_t snapshot_ = 0;
 };
 
+TEST_F(ObAsyncIndexSnapshotTest, committed_medium_executes_and_publishes_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(prepare_committed_plan_after_drop(false /*incremental*/));
+}
+
+TEST_F(ObAsyncIndexSnapshotTest, committed_inc_major_executes_and_publishes_after_drop)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(prepare_committed_plan_after_drop(true /*incremental*/));
+}
+
 TEST_F(ObAsyncIndexSnapshotTest, major_medium_fixed_parameters)
 {
   ObTenantSwitchGuard guard;
@@ -7984,6 +9500,60 @@ TEST_F(ObAsyncIndexSnapshotTest, major_medium_fixed_parameters)
       ASSERT_EQ(medium.encoding_granularity_, desc.static_desc_->encoding_granularity_);
     }
   }
+}
+
+TEST_F(ObAsyncIndexSnapshotTest, inc_major_restores_committed_schema_and_encoding)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(prepare_inputs("t_inc_snapshot_parameters"));
+  ObMediumCompactionInfo generated(allocator_), medium(allocator_);
+  ASSERT_NO_FATAL_FAILURE(build_medium(generated, true));
+  generated.encoding_granularity_ = 2048;
+  ASSERT_NO_FATAL_FAILURE(roundtrip_medium(generated, medium));
+  ASSERT_NO_FATAL_FAILURE(register_medium(medium));
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    int64_t current_version = 0;
+    ASSERT_NO_FATAL_FAILURE(advance_storage_schema(current_version));
+    ObTabletMergeDagParam param;
+    ASSERT_NO_FATAL_FAILURE(fill_param(INC_MAJOR_MERGE, param));
+    ObArenaAllocator allocator("IncPlanTest", OB_MALLOC_NORMAL_BLOCK_SIZE, MTL_ID());
+    AsyncIndexSnapshotMergeCtx ctx(param, allocator);
+    bool finish = false;
+    ASSERT_EQ(OB_SUCCESS, ctx.build_ctx(finish));
+    ASSERT_FALSE(finish);
+    EXPECT_LT(ctx.get_schema()->get_schema_version(), current_version);
+    EXPECT_EQ(medium.storage_schema_.get_schema_version(), ctx.get_schema()->get_schema_version());
+    EXPECT_EQ(medium.data_version_, ctx.static_param_.data_version_);
+    EXPECT_EQ(2048, ctx.static_param_.encoding_granularity_);
+    EXPECT_EQ(2048, ctx.static_desc_.encoding_granularity_);
+    EXPECT_EQ(base_, ctx.get_merge_base_version());
+    EXPECT_TRUE(ctx.async_index_compaction_info_.is_valid());
+    EXPECT_TRUE(ctx.deletion_bitmap_handle_.is_empty());
+    EXPECT_TRUE(ctx.inv_idx_row_desc_.is_valid());
+  }
+}
+
+TEST_F(ObAsyncIndexSnapshotTest, inc_major_rejects_mismatched_committed_base)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(prepare_inputs("t_inc_plan_wrong_base"));
+  ObMediumCompactionInfo medium(allocator_);
+  ASSERT_NO_FATAL_FAILURE(build_medium(medium, true));
+  ++medium.merge_base_version_;
+  ASSERT_NO_FATAL_FAILURE(register_medium(medium));
+  ObTabletMergeDagParam param;
+  ASSERT_NO_FATAL_FAILURE(fill_param(INC_MAJOR_MERGE, param));
+  ObArenaAllocator allocator("BadIncPlan", OB_MALLOC_NORMAL_BLOCK_SIZE, MTL_ID());
+  AsyncIndexSnapshotMergeCtx ctx(param, allocator);
+  // Isolate the persisted-plan contract from input-range selection.
+  ASSERT_EQ(OB_SUCCESS, ls_.get_ls()->get_tablet(tablet_id_, ctx.tablet_handle_));
+  EXPECT_EQ(OB_STATE_NOT_MATCH, ctx.prepare_schema());
+  EXPECT_EQ(nullptr, ctx.get_schema());
+  EXPECT_FALSE(ctx.async_index_compaction_info_.is_valid());
+  EXPECT_FALSE(ctx.merged_table_handle_.is_valid());
+  ASSERT_NO_FATAL_FAILURE(assert_unpublished());
 }
 
 TEST_F(ObAsyncIndexSnapshotTest, missing_and_invalid_medium_fail_before_write)
@@ -8092,7 +9662,7 @@ TEST_F(ObAsyncIndexSnapshotTest, unpublished_major_retry_after_old_deletion_remo
           MTL_ID(), tablets_.delete_index_tablet_id_, snapshot_, base_)));
     }
     ObDeletionBitmapHandle query;
-    ASSERT_EQ(OB_SUCCESS, ObDeletionBitmapProvider::get_or_build_bitmap(
+    ASSERT_EQ(OB_SUCCESS, get_test_deletion_bitmap(
         tablets_.ls_id_, tablets_.delete_index_tablet_id_, tablets_.delete_index_table_id_,
         snapshot_, allocator_, query, 0 /*base_snapshot*/));
     ASSERT_EQ(2 - attempt, query.get_deletion_count());
@@ -8837,6 +10407,89 @@ private:
   ObStorageSchema &schema_;
 };
 
+TEST_F(ObAsyncIndexSnapshotTest, shared_major_link_after_drop_skips_output_and_row_desc)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(prepare_inputs("t_shared_plan_after_drop"));
+  ObMediumCompactionInfo medium(allocator_);
+  ASSERT_NO_FATAL_FAILURE(build_medium(medium));
+  ASSERT_TRUE(medium.contain_async_index_compaction_info_);
+  ASSERT_NO_FATAL_FAILURE(register_medium(medium));
+  ObTabletMergeDagParam param;
+  ASSERT_NO_FATAL_FAILURE(fill_param(MEDIUM_MERGE, param, EXEC_MODE_OUTPUT));
+
+  ObTabletHandle local;
+  ASSERT_EQ(OB_SUCCESS, ls_.get_ls()->get_tablet(tablet_id_, local));
+  ASSERT_TRUE(ls_.get_ls()->is_async_index_leader());
+  // Prime the ordinary readiness check before the Shared result arrives, so
+  // build_ctx itself must notice the later result and finish through its LINK.
+  ASSERT_EQ(OB_SUCCESS, SSCompactHelper::ensure_async_index_tablet_ready(*ls_.get_ls(), tablet_id_));
+  ASSERT_EQ(ls_.get_ls()->get_async_index_leader_epoch(),
+      local.get_obj()->get_pointer_handle().get_tablet_pointer()->get_async_index_checked_leader_epoch());
+  ObStorageSchema *schema = nullptr;
+  ASSERT_EQ(OB_SUCCESS, local.get_obj()->load_storage_schema(allocator_, schema));
+  DEFER(ObTabletObjLoadHelper::free(allocator_, schema));
+  ObTabletMergeDagParam result_param;
+  ObTabletMergeCtx result_ctx(result_param, allocator_);
+  ObTabletCreateSSTableParam create_result;
+  ASSERT_EQ(OB_SUCCESS, build_non_empty_inv_sstable_param_for_merge(
+      ls_, tablet_id_, *schema, MEDIUM_MERGE, snapshot_, 0 /*base_version*/,
+      NON_EMPTY_INV_ROWS_PER_SEGMENT, 1, false, result_ctx, create_result));
+  ObTableHandleV2 result_handle;
+  ObInvSSTable *result = nullptr;
+  ASSERT_EQ(OB_SUCCESS, create_inv_sstable_from_param(create_result, result_handle, result));
+  AsyncIndexLinkTestHelper link_helper(*this, ls_, local, *schema);
+  ASSERT_NO_FATAL_FAILURE(link_helper.publish_shared(result, MEDIUM_MERGE));
+  ASSERT_NO_FATAL_FAILURE(assert_unpublished());
+
+  auto *gc_handler = ls_.get_ls()->get_tablet_gc_handler();
+  ASSERT_NE(nullptr, gc_handler);
+  const bool gc_was_stopped = gc_handler->check_stop();
+  ASSERT_EQ(OB_SUCCESS, gc_handler->disable_gc());
+  DEFER(if (!gc_was_stopped) { gc_handler->enable_gc(); });
+  ASSERT_NO_FATAL_FAILURE(drop_table_with_recyclebin_mode("t_shared_plan_after_drop", false));
+  // DROP must not turn this into the older readiness-LINK path before the
+  // context loads its Medium. Assert the role epoch and input version again.
+  ASSERT_TRUE(ls_.get_ls()->is_async_index_leader());
+  ASSERT_EQ(OB_SUCCESS, ls_.get_ls()->get_tablet(tablet_id_, local,
+      0 /*timeout*/, ObMDSGetTabletMode::READ_WITHOUT_CHECK));
+  ASSERT_EQ(ls_.get_ls()->get_async_index_leader_epoch(),
+      local.get_obj()->get_pointer_handle().get_tablet_pointer()->get_async_index_checked_leader_epoch());
+  ASSERT_EQ(base_, local.get_obj()->get_last_major_snapshot_version());
+
+  class LinkOnlyMergeCtx : public ObSSAsyncIndexMergeCtx
+  {
+  public:
+    LinkOnlyMergeCtx(ObTabletMergeDagParam &param, ObArenaAllocator &allocator)
+      : ObSSAsyncIndexMergeCtx(param, allocator) {}
+    int init_tablet_merge_info() override
+    {
+      link_hook_called_ = true;
+      return ObSSAsyncIndexMergeCtx::init_tablet_merge_info();
+    }
+    int prepare_index_tree() override
+    {
+      output_requested_ = true;
+      return OB_ERR_UNEXPECTED;
+    }
+    bool link_hook_called_ = false;
+    bool output_requested_ = false;
+  };
+  ObArenaAllocator allocator("LinkDropCtx", OB_MALLOC_NORMAL_BLOCK_SIZE, MTL_ID());
+  LinkOnlyMergeCtx ctx(param, allocator);
+  bool finish = false;
+  ASSERT_EQ(OB_SUCCESS, ctx.build_ctx(finish));
+  ASSERT_TRUE(finish);
+  ASSERT_TRUE(ctx.link_hook_called_);
+  ASSERT_FALSE(ctx.output_requested_);
+  ASSERT_FALSE(ctx.inv_idx_row_desc_.is_valid());
+  ASSERT_FALSE(ctx.sstable_protocol_.is_inited());
+  ASSERT_EQ(OB_SUCCESS, ls_.get_ls()->get_tablet(tablet_id_, local,
+      0 /*timeout*/, ObMDSGetTabletMode::READ_WITHOUT_CHECK));
+  ASSERT_EQ(snapshot_, local.get_obj()->get_last_major_snapshot_version());
+}
+
 TEST_F(ObAsyncIndexCompactionTest, async_index_major_link_rechecks_completed_snapshot)
 {
   share::ObTenantSwitchGuard tguard;
@@ -8892,6 +10545,278 @@ TEST_F(ObAsyncIndexCompactionTest, async_index_major_link_rechecks_completed_sna
     ASSERT_EQ(completed.get_obj(), after_retry.get_obj());
     ASSERT_EQ(newer_snapshot, after_retry.get_obj()->get_last_major_snapshot_version());
   }
+}
+
+// Single-server recovery ordering: replay a committed Medium, fill the local
+// IncMajor array, and retry the same current END after consuming that Medium.
+// The first 64 segments and their covering result are metadata fixtures; the
+// 65th import has real blocks and rows. This is not a migration/restore task.
+TEST_F(ObAsyncIndexCompactionTest, current_end_replay_retries_after_pending_medium_reduces_64_segments)
+{
+  ObTenantSwitchGuard guard;
+  ASSERT_EQ(OB_SUCCESS, guard.switch_to(run_ctx_.tenant_id_));
+  ASSERT_NO_FATAL_FAILURE(exe_prepare_sql());
+  const char *table_name = "t_async_fts_replay_64_boundary";
+  ASSERT_NO_FATAL_FAILURE(create_async_fts_table(table_name));
+  MultiAsyncIndexTabletCtx tablets;
+  ASSERT_NO_FATAL_FAILURE(resolve_multi_async_index_tablet_ctx(table_name, tablets));
+  ASSERT_EQ(1, tablets.fts_index_tablet_ids_.count());
+  const ObTabletID tablet_id = tablets.fts_index_tablet_ids_.at(0);
+  const int64_t base = get_mock_major_snapshot(tablets);
+  const int64_t input_count = MAX_INC_MAJOR_SSTABLE_CNT;
+  ASSERT_EQ(64, input_count);
+  const int64_t medium_snapshot = base + input_count * DEFAULT_INC_MAJOR_STEP;
+  const int64_t import_snapshot = medium_snapshot + DEFAULT_INC_MAJOR_STEP;
+  ObLSHandle ls_handle;
+  ObTabletHandle local;
+  ASSERT_EQ(OB_SUCCESS, get_ls_handle(tablets.ls_id_, ls_handle));
+  ASSERT_FALSE(ls_handle.get_ls()->is_logonly_replica());
+  ASSERT_FALSE(ls_handle.get_ls()->is_cs_replica());
+  ASSERT_EQ(OB_SUCCESS, get_tablet_handle(tablets.ls_id_, tablet_id, local));
+  ObSSMetaService *meta_service = MTL(ObSSMetaService *);
+  ASSERT_NE(nullptr, meta_service);
+  const SCN reorgan_scn = local.get_obj()->get_reorganization_scn();
+  ASSERT_EQ(OB_SUCCESS, meta_service->create_tablet(
+      tablets.ls_id_, tablet_id, reorgan_scn, false /*check_lease*/));
+  ASSERT_EQ(OB_SUCCESS, add_major_to_tablet(ls_handle, tablet_id, base));
+  for (int64_t i = 0; i < input_count; ++i) {
+    ASSERT_EQ(OB_SUCCESS, add_inc_major_to_tablet(ls_handle, tablet_id,
+        base + i * DEFAULT_INC_MAJOR_STEP, base + (i + 1) * DEFAULT_INC_MAJOR_STEP,
+        DEFAULT_SEG_SIZE, true /*committed*/, false /*compaction result*/, 1000 + i));
+  }
+  ASSERT_EQ(OB_SUCCESS, get_tablet_handle(tablets.ls_id_, tablet_id, local));
+  ASSERT_EQ(OB_SUCCESS, publish_async_index_version(ls_handle, tablet_id, medium_snapshot));
+  ASSERT_NO_FATAL_FAILURE(ensure_ls_reserved_snapshot_ready(tablets.ls_id_));
+  ASSERT_EQ(OB_SUCCESS, wait_ls_weak_read_ts(*ls_handle.get_ls(), import_snapshot));
+  ObStorageSchema *schema = nullptr;
+  ASSERT_EQ(OB_SUCCESS, local.get_obj()->load_storage_schema(allocator_, schema));
+  DEFER(ObTabletObjLoadHelper::free(allocator_, schema));
+  ObTabletMemberWrapper<ObTabletTableStore> original_store;
+  ASSERT_EQ(OB_SUCCESS, local.get_obj()->fetch_table_store(original_store));
+  ASSERT_EQ(input_count, original_store.get_member()->get_inc_major_sstables().count());
+  const ObSSTable *original_tables[MAX_INC_MAJOR_SSTABLE_CNT];
+  for (int64_t i = 0; i < input_count; ++i) {
+    original_tables[i] = original_store.get_member()->get_inc_major_sstables().at(i);
+  }
+  const int64_t initial_progress = local.get_obj()->get_last_inc_major_snapshot_version();
+  ASSERT_LT(initial_progress, medium_snapshot);
+  AsyncIndexLinkTestHelper link_helper(*this, ls_handle, local, *schema);
+  ASSERT_NO_FATAL_FAILURE(link_helper.check_state(
+      input_count, medium_snapshot, initial_progress, base, original_tables));
+
+  ObNewVersionRange merge_range;
+  merge_range.base_version_ = base;
+  merge_range.snapshot_version_ = medium_snapshot;
+  ObMediumCompactionInfo medium(allocator_);
+  {
+    const ObMediumCompactionInfoList *list = nullptr;
+    ASSERT_EQ(OB_SUCCESS, local.get_obj()->read_medium_info_list(allocator_, list));
+    ASSERT_NE(nullptr, list);
+    SCN weak_read;
+    ASSERT_EQ(OB_SUCCESS, weak_read.convert_for_tx(import_snapshot));
+    ObMediumCompactionScheduleFunc plan(*ls_handle.get_ls(), weak_read, *list,
+        nullptr, ObAdaptiveMergePolicy::USER_REQUEST, 0, nullptr);
+    ASSERT_EQ(OB_SUCCESS, plan.init_tablet_handle(local));
+    ObMediumCompactionInfo generated(allocator_);
+    ASSERT_EQ(OB_SUCCESS, plan.build_async_index_medium_info(merge_range, generated));
+    ASSERT_EQ(OB_SUCCESS, medium.assign(allocator_, generated));
+  }
+  ASSERT_TRUE(medium.is_inc_major_compaction());
+  ASSERT_TRUE(medium.contain_async_index_compaction_info_);
+  ASSERT_EQ(base, medium.merge_base_version_);
+  ASSERT_EQ(medium_snapshot, medium.medium_snapshot_);
+
+  // Use the follower's real log decoder and MDS single-log commit, instead of
+  // registering a leader-side transaction or only round-tripping a C++ object.
+  const int64_t wire_size = serialization::encoded_length_i64(medium_snapshot)
+      + medium.get_serialize_size();
+  char *wire = static_cast<char *>(allocator_.alloc(wire_size));
+  ASSERT_NE(nullptr, wire);
+  int64_t pos = 0;
+  ASSERT_EQ(OB_SUCCESS, serialization::encode_i64(wire, wire_size, pos, medium_snapshot));
+  ASSERT_EQ(OB_SUCCESS, medium.serialize(wire, wire_size, pos));
+  ASSERT_EQ(wire_size, pos);
+  SCN medium_replay_scn;
+  ASSERT_EQ(OB_SUCCESS, medium_replay_scn.convert_for_tx(MAX(import_snapshot,
+      ls_handle.get_ls()->get_tablet_change_checkpoint_scn().get_val_for_tx())
+      + DEFAULT_INC_MAJOR_STEP));
+  pos = 0;
+  ASSERT_EQ(OB_SUCCESS, local.get_obj()->replay_medium_compaction_clog(
+      medium_replay_scn, wire, wire_size, pos));
+  ASSERT_EQ(wire_size, pos);
+  const ObMediumCompactionInfoList *replayed_list = nullptr;
+  ASSERT_EQ(OB_SUCCESS, local.get_obj()->read_medium_info_list(allocator_, replayed_list));
+  const ObMediumCompactionInfo *replayed = find_medium_info_by_snapshot(replayed_list, medium_snapshot);
+  ASSERT_NE(nullptr, replayed);
+  ASSERT_TRUE(replayed->contain_async_index_compaction_info_);
+  ASSERT_NO_FATAL_FAILURE(verify_submitted_medium_info_matches_expected(medium, *replayed, merge_range));
+  int64_t max_synced = 0;
+  // Use the scheduler's boundary, which includes the committed MDS Medium list
+  // as well as the Tablet's recorder and persisted table-store watermark.
+  ASSERT_EQ(OB_SUCCESS, ObMediumCompactionScheduleFunc::get_max_sync_medium_scn(
+      *local.get_obj(), *replayed_list, max_synced));
+  ASSERT_EQ(medium_snapshot, max_synced);
+
+  // Establish readiness before M exists in Shared. No read-side readiness LINK
+  // may shrink the local array before the failing END has reached installation.
+  ASSERT_TRUE(ls_handle.get_ls()->is_async_index_leader());
+  ASSERT_EQ(OB_SUCCESS, SSCompactHelper::ensure_async_index_tablet_ready(*ls_handle.get_ls(), tablet_id));
+  const int64_t checked_epoch = ls_handle.get_ls()->get_async_index_leader_epoch();
+  ASSERT_EQ(checked_epoch,
+      local.get_obj()->get_pointer_handle().get_tablet_pointer()->get_async_index_checked_leader_epoch());
+  const ObSSTableArray &majors = original_store.get_member()->get_major_sstables();
+  ASSERT_GT(majors.count(), 0);
+  ASSERT_NO_FATAL_FAILURE(link_helper.publish_shared(majors.at(majors.count() - 1), MAJOR_MERGE));
+  ObSSTable *covering = nullptr;
+  ObTableHandleV2 covering_handle;
+  ASSERT_EQ(OB_SUCCESS, mock_inc_major_sstable(tablet_id, base, medium_snapshot,
+      DEFAULT_SEG_SIZE, covering, true /*committed*/, false /*delete*/, nullptr, 6400));
+  ASSERT_EQ(OB_SUCCESS, covering_handle.set_sstable(covering, &allocator_));
+  ASSERT_NO_FATAL_FAILURE(link_helper.publish_shared(covering, INC_MAJOR_MERGE));
+
+  ObTabletMergeDagParam import_param;
+  ObTabletMergeCtx import_ctx(import_param, allocator_);
+  ObTabletCreateSSTableParam create_import;
+  ASSERT_EQ(OB_SUCCESS, build_non_empty_inv_sstable_param_for_merge(
+      ls_handle, tablet_id, *schema, INC_MAJOR_MERGE, import_snapshot, medium_snapshot,
+      NON_EMPTY_INV_ROWS_PER_SEGMENT, 100001, false, import_ctx, create_import));
+  ObTableHandleV2 import_handle;
+  ObInvSSTable *import = nullptr;
+  ASSERT_EQ(OB_SUCCESS, create_inv_sstable_from_param(create_import, import_handle, import));
+  ASSERT_FALSE(import->is_empty()); // Current END deliberately skips empty results.
+  ASSERT_EQ(NON_EMPTY_INV_ROWS_PER_SEGMENT, import->get_row_count());
+  const ObTransID import_tx(6500);
+  const ObTxSEQ import_seq(6500, 0);
+  import->meta_->uncommit_tx_info_.tx_infos_[0].tx_id_ = import_tx.get_id();
+  import->meta_->uncommit_tx_info_.tx_infos_[0].sql_seq_ = import_seq.cast_to_int();
+  ASSERT_NO_FATAL_FAILURE(link_helper.publish_shared(import, MEDIUM_MERGE));
+  {
+    ObTabletHandle shared;
+    ObTabletMemberWrapper<ObTabletTableStore> shared_store;
+    ASSERT_EQ(OB_SUCCESS, meta_service->get_tablet(
+        tablets.ls_id_, tablet_id, reorgan_scn, allocator_, shared));
+    ASSERT_EQ(OB_SUCCESS, shared.get_obj()->fetch_table_store(shared_store));
+    ASSERT_EQ(2, shared_store.get_member()->get_inc_major_sstables().count());
+    ASSERT_EQ(covering->get_key(), shared_store.get_member()->get_inc_major_sstables().at(0)->get_key());
+    ASSERT_EQ(import->get_key(), shared_store.get_member()->get_inc_major_sstables().at(1)->get_key());
+    ASSERT_EQ(medium_snapshot, shared.get_obj()->get_last_inc_major_snapshot_version());
+  }
+  ASSERT_NO_FATAL_FAILURE(link_helper.check_state(
+      input_count, medium_snapshot, initial_progress, base, original_tables));
+  ObTabletCreateDeleteMdsUserData status;
+  mds::MdsWriter status_writer;
+  mds::TwoPhaseCommitState status_state;
+  SCN status_version;
+  ASSERT_EQ(OB_SUCCESS, local.get_obj()->get_latest_tablet_status(
+      status, status_writer, status_state, status_version));
+  ASSERT_EQ(mds::TwoPhaseCommitState::ON_COMMIT, status_state);
+  ASSERT_EQ(ObTabletStatus::NORMAL, status.tablet_status_.get_status());
+  const SCN old_checkpoint = local.get_obj()->get_ddl_checkpoint_scn();
+  ObTabletHandle before_replay;
+  ASSERT_EQ(OB_SUCCESS, before_replay.assign(local));
+  SCN commit_scn;
+  ASSERT_EQ(OB_SUCCESS, commit_scn.convert_for_tx(MAX(medium_replay_scn.get_val_for_tx(),
+      old_checkpoint.get_val_for_tx()) + DEFAULT_INC_MAJOR_STEP));
+  uint64_t data_version = 0;
+  ASSERT_EQ(OB_SUCCESS, GET_MIN_DATA_VERSION(MTL_ID(), data_version));
+  ObString import_buffer;
+  ASSERT_EQ(OB_SUCCESS, ObIncDDLMergeTaskUtils::serialize_inc_major_to_string(
+      allocator_, import, data_version, import_buffer));
+  ObDDLIncMajorCommitReplayExecutor replay;
+  ASSERT_EQ(OB_SUCCESS, replay.init(ls_handle.get_ls(), tablet_id, commit_scn,
+      import_tx, import_seq, import_snapshot, data_version, false /*rollback*/,
+      false /*co_sstable*/, import->get_table_type(), import_buffer,
+      import->get_start_scn(), true /*current END checkpoint/publication checks*/));
+  ASSERT_EQ(OB_SIZE_OVERFLOW, replay.execute(commit_scn, tablets.ls_id_, tablet_id));
+  ObDDLRedoLogReplayer log_replayer;
+  ASSERT_EQ(OB_SUCCESS, log_replayer.init(ls_handle.get_ls()));
+  // The outer log replayer converts local installation overflow to retry.
+  ASSERT_EQ(OB_EAGAIN, log_replayer.do_replay_inc_major_commit(tablet_id, commit_scn,
+      import_tx, import_seq, import_snapshot, data_version, false /*rollback*/,
+      false /*co_sstable*/, import->get_table_type(), import_buffer,
+      import->get_start_scn(), true /*current END checkpoint/publication checks*/));
+  ASSERT_NO_FATAL_FAILURE(link_helper.check_state(
+      input_count, medium_snapshot, initial_progress, base, original_tables));
+  ASSERT_EQ(before_replay.get_obj(), local.get_obj());
+  ASSERT_EQ(old_checkpoint, local.get_obj()->get_ddl_checkpoint_scn());
+  ASSERT_EQ(checked_epoch, ls_handle.get_ls()->get_async_index_leader_epoch());
+
+  // Exercise the SS scheduler's real pending-plan selection and admission,
+  // then run its LINK synchronously. The fixture keeps background merge paused;
+  // no mock scheduling callback or asynchronous DAG completion is claimed here.
+  ObSSScheduleTabletFunc consumer(medium_snapshot);
+  ASSERT_EQ(OB_SUCCESS, consumer.switch_ls(ls_handle));
+  bool can_merge = false;
+  bool need_schedule = false;
+  ASSERT_EQ(OB_SUCCESS, consumer.iterate_switch_tablet(local, can_merge, need_schedule));
+  ASSERT_TRUE(need_schedule);
+  ASSERT_TRUE(can_merge);
+  int64_t selected_snapshot = 0;
+  int64_t selected_base = 0;
+  ObCOMajorMergeStrategy strategy;
+  ObAdaptiveMergePolicy::AdaptiveMergeReason reason = ObAdaptiveMergePolicy::INVALID_REASON;
+  ObMediumCompactionInfo::ObCompactionType type = ObMediumCompactionInfo::COMPACTION_TYPE_MAX;
+  ASSERT_EQ(OB_SUCCESS, consumer.get_schedule_execute_info(
+      *local.get_obj(), selected_snapshot, selected_base, strategy, reason, type));
+  ASSERT_EQ(ObMediumCompactionInfo::INC_MAJOR_COMPACTION, type);
+  ASSERT_EQ(medium_snapshot, selected_snapshot);
+  ASSERT_EQ(base, selected_base);
+  ASSERT_EQ(OB_SUCCESS, consumer.check_with_schedule_scn(*local.get_obj(), selected_snapshot,
+      consumer.get_tablet_status(), INC_MAJOR_MERGE, can_merge, strategy));
+  ASSERT_TRUE(can_merge);
+  consumer.destroy_tablet_status();
+  ASSERT_EQ(OB_SUCCESS, SSCompactHelper::link_major(tablets.ls_id_, tablet_id,
+      INC_MAJOR_MERGE, selected_snapshot, selected_base, false /*prewarm*/, false /*report*/));
+  const ObSSTable *compacted_tables[] = {covering};
+  ASSERT_NO_FATAL_FAILURE(link_helper.check_state(
+      1, medium_snapshot, medium_snapshot, base, compacted_tables));
+  ASSERT_EQ(old_checkpoint, local.get_obj()->get_ddl_checkpoint_scn());
+
+  // Retry the exact same executor, payload and commit SCN after freeing slots.
+  ASSERT_EQ(OB_SUCCESS, replay.execute(commit_scn, tablets.ls_id_, tablet_id));
+  const ObSSTable *completed_tables[] = {covering, import};
+  ASSERT_NO_FATAL_FAILURE(link_helper.check_state(
+      2, import_snapshot, medium_snapshot, base, completed_tables));
+  ASSERT_EQ(commit_scn, local.get_obj()->get_ddl_checkpoint_scn());
+  ObTabletHandle completed;
+  ASSERT_EQ(OB_SUCCESS, completed.assign(local));
+  ASSERT_EQ(OB_SUCCESS, replay.execute(commit_scn, tablets.ls_id_, tablet_id));
+  ASSERT_NO_FATAL_FAILURE(link_helper.check_state(
+      2, import_snapshot, medium_snapshot, base, completed_tables));
+  ASSERT_EQ(completed.get_obj(), local.get_obj());
+  ASSERT_EQ(commit_scn, local.get_obj()->get_ddl_checkpoint_scn());
+
+  const ObInvIdxRowDesc row_desc = replayed->async_index_compaction_info_.inverted_row_desc_;
+  const bool has_pos_list = row_desc.pos_list_col_idx_ >= 0;
+  InvMergeIterReadInfo read_info;
+  ASSERT_EQ(OB_SUCCESS, read_info.init(allocator_, row_desc, has_pos_list));
+  ObSEArray<InvIdxRowSnapshot, 4> expected_rows;
+  ObSEArray<InvIdxRowSnapshot, 4> actual_rows;
+  ASSERT_EQ(OB_SUCCESS, collect_inv_rows_from_sstable(
+      *import, read_info, row_desc, has_pos_list, allocator_, expected_rows));
+  ASSERT_EQ(NON_EMPTY_INV_ROWS_PER_SEGMENT, expected_rows.count());
+  ObTabletMemberWrapper<ObTabletTableStore> completed_store;
+  ASSERT_EQ(OB_SUCCESS, local.get_obj()->fetch_table_store(completed_store));
+  ObSSTableWrapper installed;
+  ASSERT_EQ(OB_SUCCESS, completed_store.get_member()->get_sstable(import->get_key(), installed));
+  const ObSSTable *installed_import = installed.get_sstable();
+  ASSERT_NE(nullptr, installed_import);
+  ObStorageMetaHandle loaded_handle;
+  if (!installed_import->is_loaded()) {
+    ObSSTable *loaded = nullptr;
+    ASSERT_EQ(OB_SUCCESS, ObCacheSSTableHelper::load_sstable(
+        installed_import->get_addr(), installed_import->get_meta_type(), loaded_handle));
+    ASSERT_EQ(OB_SUCCESS, loaded_handle.get_sstable(loaded));
+    installed_import = loaded;
+  }
+  ASSERT_NE(nullptr, installed_import);
+  ASSERT_TRUE(installed_import->is_inv_sstable());
+  ASSERT_EQ(OB_SUCCESS, collect_inv_rows_from_sstable(
+      *const_cast<ObInvSSTable *>(static_cast<const ObInvSSTable *>(installed_import)),
+      read_info, row_desc, has_pos_list, allocator_, actual_rows));
+  sort_inv_row_snapshots(expected_rows);
+  sort_inv_row_snapshots(actual_rows);
+  ASSERT_NO_FATAL_FAILURE(verify_inv_row_snapshots_equal(expected_rows, actual_rows));
 }
 
 // Reproduce issue 2026101900119902942 without relying on concurrent scheduling.

@@ -1273,6 +1273,7 @@ ob_set_subtarget(ob_storage async_index
   async_index/ob_async_index_service.cpp
   async_index/ob_ls_async_index_scheduler.cpp
   async_index/ob_async_index_segment_group.cpp
+  async_index/ob_async_index_compaction_info.cpp
   async_index/ob_deletion_bitmap_cache.cpp
   async_index/ob_deletion_bitmap_provider.cpp
   async_index/ob_deletion_row_iter.cpp

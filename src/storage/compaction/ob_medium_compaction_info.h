@@ -14,6 +14,7 @@
 #include "storage/compaction/ob_window_compaction_utils.h"
 #include "storage/multi_data_source/mds_key_serialize_util.h"
 #include "storage/compaction/ob_mds_filter_info.h"
+#include "storage/async_index/ob_async_index_compaction_info.h"
 
 namespace oceanbase
 {
@@ -356,7 +357,7 @@ public:
   static const int64_t MEDIUM_COMPAT_VERSION_LATEST = MEDIUM_COMPAT_VERSION_V6;
 private:
   static const int32_t SCS_ONE_BIT = 1;
-  static const int32_t SCS_RESERVED_BITS = 23;
+  static const int32_t SCS_RESERVED_BITS = 22;
 
 public:
   union {
@@ -374,6 +375,7 @@ public:
       uint64_t contain_inc_major_info_          : SCS_ONE_BIT;
       uint64_t contain_window_decision_log_info_: SCS_ONE_BIT;
       uint64_t contain_noinc_storage_schema_    : SCS_ONE_BIT;
+      uint64_t contain_async_index_compaction_info_ : SCS_ONE_BIT;
       uint64_t reserved_                        : SCS_RESERVED_BITS;
     };
   };
@@ -390,6 +392,7 @@ public:
   ObCOMajorMergeStrategy co_major_merge_strategy_;
   ObWindowCompactionDecisionLogInfo window_decision_log_info_; // store score and other dynamic info for window compaction decision
   int64_t merge_base_version_; // for async index inc major merge start snapshot version
+  storage::ObAsyncIndexCompactionInfo async_index_compaction_info_;
   ObIAllocator *allocator_;
 private:
   DISALLOW_COPY_AND_ASSIGN(ObMediumCompactionInfo);

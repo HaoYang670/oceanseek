@@ -3,8 +3,6 @@
 #define USING_LOG_PREFIX STORAGE_COMPACTION
 #include "storage/compaction/ob_schedule_tablet_func.h"
 #include "storage/compaction/ob_medium_compaction_func.h"
-#include "share/schema/ob_schema_getter_guard.h"
-#include "share/schema/ob_tenant_schema_service.h"
 
 namespace oceanbase
 {
@@ -68,7 +66,6 @@ int ObScheduleTabletFunc::iterate_switch_tablet(
   const ObLSID &ls_id = ls_status_.ls_id_;
   ObTablet *tablet = nullptr;
   ObTabletID tablet_id;
-  bool skip_async_index_schedule = false;
   can_merge = false;
   need_schedule = false;
   destroy_tablet_status();
@@ -115,12 +112,6 @@ int ObScheduleTabletFunc::iterate_switch_tablet(
   if (OB_FAIL(ret)) {
   } else if (!need_schedule) {
     LOG_DEBUG("no need schedule tablet merge", KPC(tablet));
-  } else if (tablet->is_async_index()
-      && OB_FAIL(check_async_index_tablet_status_for_schedule_(*tablet, skip_async_index_schedule))) {
-    LOG_WARN("failed to check async index tablet status", KR(ret), K(tablet_id));
-  } else if (skip_async_index_schedule) {
-    need_schedule = false;
-    LOG_DEBUG("async index tablet does not need medium merge schedule", K(tablet_id), K_(ls_status));
   } else if (OB_FAIL(prepare_async_delete_index_tablet_(tablet_handle))) {
     LOG_WARN("failed to prepare deletion tablet for schedule", KR(ret), K(tablet_id));
   } else if (FALSE_IT(tablet = tablet_handle.get_obj())) {
@@ -295,7 +286,11 @@ int ObScheduleTabletFunc::prepare_async_delete_index_tablet_(ObTabletHandle &tab
       LOG_WARN("failed to get deletion transfer epoch", KR(ret), K(tablet_id));
     } else if (OB_FAIL(tablet_handle.get_obj()->get_latest_async_index_published_version(published_version))) {
       LOG_WARN("failed to get deletion published version", KR(ret), K(tablet_id));
-    } else if (OB_FAIL(ls_status_.get_ls().get_tablet(tablet_id, current_handle))) {
+    // Keep the same committed-tablet visibility as the compaction iterator.
+    // A committed deleted tablet may still carry a pending Medium until it
+    // becomes an empty shell.
+    } else if (OB_FAIL(ls_status_.get_ls().get_tablet(tablet_id, current_handle,
+        0 /*timeout*/, ObMDSGetTabletMode::READ_ALL_COMMITED))) {
       LOG_WARN("failed to get deletion tablet after publication", KR(ret), K(tablet_id));
     } else if (OB_UNLIKELY(!current_handle.is_valid()
         || !current_handle.get_obj()->is_async_delete_index())) {
@@ -321,66 +316,6 @@ int ObScheduleTabletFunc::set_merge_reason(const ObAdaptiveMergePolicy::Adaptive
     LOG_WARN("invalid merge reason", K(ret), K(merge_reason));
   } else {
     merge_reason_ = merge_reason;
-  }
-  return ret;
-}
-
-// Check whether a pending async-index medium can be scheduled.
-// Recyclebin indexes retain live tablets and must continue pending medium merges.
-//   - Schedulable status, skip_schedule=false, return OB_SUCCESS
-//   - Committed deleted-for-GC, skip_schedule=true, return OB_SUCCESS
-//   - Deleted table mapping or missing latest schema, skip_schedule=true, return OB_SUCCESS
-//   - MDS or schema lookup failed, return other errors
-int ObScheduleTabletFunc::check_async_index_tablet_status_for_schedule_(
-    const ObTablet &tablet,
-    bool &skip_schedule)
-{
-  int ret = OB_SUCCESS;
-  ObTabletCreateDeleteMdsUserData user_data;
-  mds::MdsWriter writer;
-  mds::TwoPhaseCommitState trans_stat;
-  share::SCN trans_version;
-  const ObTabletID &tablet_id = tablet.get_tablet_id();
-  const uint64_t tenant_id = MTL_ID();
-  int64_t schema_version = 0;
-  uint64_t table_id = OB_INVALID_ID;
-  share::schema::ObMultiVersionSchemaService *schema_service = nullptr;
-  share::schema::ObSchemaGetterGuard schema_guard;
-  const share::schema::ObTableSchema *index_schema = nullptr;
-  skip_schedule = false;
-  if (OB_UNLIKELY(!tablet_id.is_valid())) {
-    ret = OB_INVALID_ARGUMENT;
-    LOG_WARN("invalid tablet id", KR(ret), K(tablet_id));
-  } else if (OB_FAIL(tablet.ObITabletMdsInterface::get_latest_tablet_status(
-      user_data, writer, trans_stat, trans_version))) {
-    LOG_WARN("failed to get latest async index tablet status", KR(ret), K(tablet_id));
-  } else if (mds::TwoPhaseCommitState::ON_COMMIT == trans_stat
-             && user_data.tablet_status_.is_deleted_for_gc()) {
-    skip_schedule = true;
-    LOG_TRACE("async index tablet is deleted and delete transaction is committed, skip medium merge schedule",
-        K(tablet_id), K(trans_stat), K(trans_version), K(user_data));
-  } else if (OB_ISNULL(schema_service = MTL(share::schema::ObTenantSchemaService *)->get_schema_service())) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("failed to get schema service", KR(ret), K(tablet_id));
-  } else if (OB_FAIL(tablet.get_schema_version_from_storage_schema(schema_version))) {
-    LOG_WARN("failed to get async index schema version", KR(ret), K(tablet_id));
-  } else if (OB_FAIL(ObMediumCompactionScheduleFunc::get_table_id(
-      *schema_service, tablet_id, schema_version, table_id))) {
-    if (OB_TABLE_IS_DELETED == ret) {
-      ret = OB_SUCCESS;
-      skip_schedule = true;
-      LOG_TRACE("async index table is deleted, skip medium merge schedule",
-          K(tablet_id), K(schema_version));
-    } else {
-      LOG_WARN("failed to get async index table id", KR(ret), K(tablet_id), K(schema_version));
-    }
-  } else if (OB_FAIL(schema_service->get_tenant_schema_guard(tenant_id, schema_guard))) {
-    LOG_WARN("failed to get schema guard", KR(ret), K(tenant_id), K(tablet_id));
-  } else if (OB_FAIL(schema_guard.get_table_schema(tenant_id, table_id, index_schema))) {
-    LOG_WARN("failed to get async index schema", KR(ret), K(tenant_id), K(table_id), K(tablet_id));
-  } else if (OB_ISNULL(index_schema)) {
-    skip_schedule = true;
-    LOG_TRACE("async index schema is null, skip medium merge schedule", K(table_id), K(tablet_id));
   }
   return ret;
 }
@@ -440,7 +375,6 @@ int ObScheduleTabletFunc::request_schedule_new_round(
   ObTablet *tablet = nullptr;
   ObTabletID tablet_id;
   bool schedule_flag = false;
-  bool skip_async_index_schedule = false;
   if (OB_UNLIKELY(!ls_status_.is_valid())) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("invalid ls status", KR(ret), K_(ls_status));
@@ -453,11 +387,6 @@ int ObScheduleTabletFunc::request_schedule_new_round(
     LOG_WARN("invalid tablet handle", KR(ret), K(tablet_handle));
   } else if (FALSE_IT(tablet = tablet_handle.get_obj())) {
   } else if (FALSE_IT(tablet_id = tablet->get_tablet_id())) {
-  } else if (tablet->is_async_delete_index()
-      && OB_FAIL(check_async_index_tablet_status_for_schedule_(*tablet, skip_async_index_schedule))) {
-    LOG_WARN("failed to check deletion tablet status", KR(ret), K(tablet_id));
-  } else if (skip_async_index_schedule) {
-    // A direct medium request must not bypass the DROP checks in the periodic scheduler.
   } else if (need_load_tablet_status
       && OB_FAIL(prepare_async_delete_index_tablet_(tablet_handle))) {
     LOG_WARN("failed to prepare deletion tablet for request", KR(ret), K(tablet_id));

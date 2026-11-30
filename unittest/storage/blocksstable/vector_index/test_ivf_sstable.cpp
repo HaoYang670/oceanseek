@@ -4494,7 +4494,7 @@ TEST_F(TestIVFSSTableWriter, async_index_deletion_preparation_follows_merge_type
       ObAsyncIndexMergeCtx ctx(param, allocator_);
       ctx.static_param_.is_ivf_index_ = is_ivf;
       ctx.static_param_.is_inv_index_ = !is_ivf;
-      const int expected_ret = type == INC_MAJOR_MERGE ? OB_SUCCESS : OB_INVALID_ARGUMENT;
+      const int expected_ret = INC_MAJOR_MERGE == type ? OB_SUCCESS : OB_INVALID_DATA;
       EXPECT_EQ(expected_ret, ctx.prepare_compaction_filter());
       EXPECT_FALSE(ctx.deletion_bitmap_handle_.is_valid());
     }

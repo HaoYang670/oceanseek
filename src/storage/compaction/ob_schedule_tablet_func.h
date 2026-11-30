@@ -75,9 +75,6 @@ protected:
 private:
   virtual void schedule_freeze_dag(const bool force) override;
   int prepare_async_delete_index_tablet_(storage::ObTabletHandle &tablet_handle);
-  int check_async_index_tablet_status_for_schedule_(
-      const storage::ObTablet &tablet,
-      bool &skip_schedule);
   int schedule_tablet_execute(
     storage::ObTablet &tablet);
   int get_schedule_execute_info(

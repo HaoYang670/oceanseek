@@ -19,9 +19,10 @@
 #include "share/schema/ob_async_index_params.h"
 #include "share/search_index/ob_search_index_lifecycle_util.h"
 #include "share/schema/ob_table_schema.h"
-#include "share/schema/ob_tenant_schema_service.h"
 #include "lib/mysqlclient/ob_mysql_transaction.h"
 #include "storage/mds_table/ob_mds_tablet_schema.h"
+#include "storage/async_index/ob_async_index_compaction_info.h"
+#include "share/table/ob_table_util.h"
 
 namespace oceanbase
 {
@@ -41,6 +42,89 @@ static bool can_merge_async_index_before_transfer(const ObAdaptiveMergePolicy::A
   return ObAdaptiveMergePolicy::TENANT_MAJOR == merge_reason
       || ObAdaptiveMergePolicy::WINDOW_COMPACTION == merge_reason
       || ObAdaptiveMergePolicy::ASYNC_INDEX_FORCE_MERGE == merge_reason;
+}
+
+// Resolve auxiliary dependencies from a current view, which includes the Delete
+// table. Keep the row descriptor built with the selected physical schema.
+int ObMediumCompactionScheduleFunc::build_async_delete_read_info(
+    schema::ObSchemaGetterGuard &guard,
+    const schema::ObTableSchema &index_schema,
+    ObMediumCompactionInfo &medium_info)
+{
+  int ret = OB_SUCCESS;
+  using namespace schema;
+  const ObTablet &tablet = *tablet_handle_.get_obj();
+  const ObStorageSchema &storage_schema = medium_info.storage_schema_;
+  ObAsyncIndexCompactionInfo &info = medium_info.async_index_compaction_info_;
+  const ObTableSchema *data_schema = nullptr;
+  const ObTableSchema *parent_schema = nullptr;
+  int64_t part_idx = OB_INVALID_INDEX;
+  int64_t subpart_idx = OB_INVALID_INDEX;
+  ObTabletID expected_index_tablet_id;
+  const uint64_t index_table_id = index_schema.get_table_id();
+  const ObTabletID &index_tablet_id = tablet.get_tablet_id();
+  const ObTabletID &data_tablet_id = tablet.get_data_tablet_id();
+  if (info.physical_index_type_ != index_schema.get_index_type()) {
+    ret = OB_SCHEMA_ERROR;
+    LOG_WARN("async dependency index type differs from selected schema", KR(ret), K(index_schema), K(storage_schema));
+  } else if (OB_FAIL(guard.get_table_schema(MTL_ID(), index_schema.get_data_table_id(), parent_schema))) {
+    LOG_WARN("failed to get async index parent schema", KR(ret));
+  } else if (OB_ISNULL(parent_schema)) {
+    ret = OB_TABLE_IS_DELETED;
+  } else if (parent_schema->is_async_search_def_index()) {
+    if (OB_FAIL(guard.get_table_schema(MTL_ID(), parent_schema->get_data_table_id(), data_schema))) {
+      LOG_WARN("failed to get search index data schema", KR(ret));
+    }
+  } else {
+    data_schema = parent_schema;
+  }
+  if (OB_FAIL(ret)) {
+  } else if (OB_ISNULL(data_schema)) {
+    ret = OB_TABLE_IS_DELETED;
+  } else if (data_schema->is_partitioned_table()) {
+    if (OB_FAIL(data_schema->get_part_idx_by_tablet(data_tablet_id, part_idx, subpart_idx))) {
+      LOG_WARN("failed to resolve async plan data partition", KR(ret));
+    }
+  } else if (data_schema->get_tablet_id() != data_tablet_id) {
+    ret = OB_SCHEMA_ERROR;
+    LOG_WARN("async plan data tablet does not match data schema", KR(ret), K(data_tablet_id),
+        "schema_tablet_id", data_schema->get_tablet_id());
+  }
+  if (OB_FAIL(ret)) {
+  } else if (OB_FAIL(table::ObTableUtils::get_tablet_id_by_part_idx(
+      guard, index_table_id, part_idx, subpart_idx, expected_index_tablet_id))) {
+    LOG_WARN("failed to resolve async plan index partition", KR(ret));
+  } else if (expected_index_tablet_id != index_tablet_id) {
+    ret = OB_SCHEMA_ERROR;
+    LOG_WARN("async plan index and data partitions do not match", KR(ret), K(info), K(expected_index_tablet_id));
+  } else {
+    ObAsyncDeleteReadInfo &deletion = info.deletion_info_;
+    const ObIArray<ObAuxTableMetaInfo> &indexes = data_schema->get_simple_index_infos();
+    const ObTableSchema *delete_schema = nullptr;
+    uint64_t delete_table_id = OB_INVALID_ID;
+    ObTabletID delete_tablet_id;
+    for (int64_t i = 0; i < indexes.count(); ++i) {
+      if (is_async_delete_index(indexes.at(i).index_type_)) {
+        delete_table_id = indexes.at(i).table_id_;
+        break;
+      }
+    }
+    if (OB_INVALID_ID == delete_table_id) {
+      ret = OB_ENTRY_NOT_EXIST;
+      LOG_WARN("deletion table is absent from async plan dependency view", KR(ret),
+          K(info), "data_schema_version", data_schema->get_schema_version(), K(indexes));
+    } else if (OB_FAIL(guard.get_table_schema(MTL_ID(), delete_table_id, delete_schema))) {
+      LOG_WARN("failed to get deletion schema", KR(ret));
+    } else if (OB_ISNULL(delete_schema)) {
+      ret = OB_TABLE_IS_DELETED;
+    } else if (OB_FAIL(table::ObTableUtils::get_tablet_id_by_part_idx(
+        guard, delete_table_id, part_idx, subpart_idx, delete_tablet_id))) {
+      LOG_WARN("failed to map deletion tablet partition", KR(ret));
+    } else if (OB_FAIL(deletion.init(*delete_schema, delete_tablet_id))) {
+      LOG_WARN("failed to capture fixed deletion scan metadata", KR(ret));
+    }
+  }
+  return ret;
 }
 
 int64_t ObMediumCompactionScheduleFunc::to_string(char *buf, const int64_t buf_len) const
@@ -1176,7 +1260,6 @@ int ObMediumCompactionScheduleFunc::prepare_medium_info(
   } else if (medium_info.is_medium_compaction() || medium_info.is_inc_major_compaction()) {
     ObMultiVersionSchemaService *schema_service = nullptr;
     ObTablet *tablet = tablet_handle_.get_obj();
-
     if (OB_ISNULL(schema_service = MTL(ObTenantSchemaService *)->get_schema_service())) {
       ret = OB_ERR_UNEXPECTED;
       LOG_WARN("failed to get schema service from MTL", K(ret));
@@ -1212,6 +1295,118 @@ int ObMediumCompactionScheduleFunc::prepare_medium_info(
     LOG_TRACE("success to prepare medium info", K(ret), K(medium_info));
   }
 
+  return ret;
+}
+
+int ObMediumCompactionScheduleFunc::prepare_async_index_compaction_info(
+    const int64_t schema_version,
+    ObMediumCompactionInfo &medium_info)
+{
+  int ret = OB_SUCCESS;
+  const uint64_t tenant_id = MTL_ID();
+  const ObStorageSchema &storage_schema = medium_info.storage_schema_;
+  ObAsyncIndexCompactionInfo &async_info = medium_info.async_index_compaction_info_;
+  schema::ObMultiVersionSchemaService *schema_service = MTL(schema::ObTenantSchemaService *)->get_schema_service();
+  schema::ObSchemaGetterGuard dependency_guard;
+  schema::ObSchemaGetterGuard schema_guard;
+  const schema::ObTableSchema *dependency_schema = nullptr;
+  const schema::ObTableSchema *index_schema = nullptr;
+  const schema::ObTableSchema *parent_schema = nullptr;
+  int64_t save_schema_version = schema_version;
+  ObTabletCreateDeleteMdsUserData user_data;
+  mds::MdsWriter writer;
+  mds::TwoPhaseCommitState trans_stat;
+  SCN trans_version;
+  medium_info.contain_async_index_compaction_info_ = false;
+  async_info.reset();
+  if (OB_UNLIKELY(!tablet_handle_.is_valid() || OB_INVALID_ID == table_id_ || schema_version <= 0)) {
+    ret = OB_INVALID_ARGUMENT;
+    LOG_WARN("invalid async plan input", KR(ret), K_(table_id), K_(tablet_handle), K(schema_version));
+  } else if (OB_ISNULL(schema_service)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("schema service is null", KR(ret));
+  } else if (OB_FAIL(tablet_handle_.get_obj()->ObITabletMdsInterface::get_latest_tablet_status(
+      user_data, writer, trans_stat, trans_version))) {
+    LOG_WARN("failed to get async tablet status for new plan", KR(ret), K_(table_id));
+  } else if (mds::TwoPhaseCommitState::ON_COMMIT == trans_stat
+      && user_data.tablet_status_.is_deleted_for_gc()) {
+    ret = OB_NO_NEED_MERGE;
+  } else if (OB_FAIL(schema_service->get_tenant_schema_guard(tenant_id, dependency_guard))) {
+    LOG_WARN("failed to pin async plan dependency view", KR(ret), K_(table_id));
+  } else if (OB_FAIL(dependency_guard.get_table_schema(tenant_id, table_id_, dependency_schema))) {
+    LOG_WARN("failed to get async schema in dependency view", KR(ret), K_(table_id));
+  } else if (OB_ISNULL(dependency_schema)) {
+    ret = OB_NO_NEED_MERGE;
+  } else if (OB_FAIL(schema_service->retry_get_schema_guard(
+      tenant_id, schema_version, table_id_, schema_guard, save_schema_version))) {
+    LOG_WARN("failed to get selected async index schema view", KR(ret), K_(table_id), K(schema_version));
+  } else if (OB_FAIL(schema_guard.get_table_schema(tenant_id, table_id_, index_schema))) {
+    LOG_WARN("failed to get selected async index schema", KR(ret), K_(table_id));
+  } else if (OB_ISNULL(index_schema)) {
+    ret = OB_SCHEMA_ERROR;
+    LOG_WARN("async index is absent from selected schema view", KR(ret), K_(table_id), K(save_schema_version));
+  } else if (OB_FAIL(schema_guard.get_table_schema(tenant_id, index_schema->get_data_table_id(), parent_schema))) {
+    LOG_WARN("failed to get async index parent in selected schema view", KR(ret), K_(table_id));
+  }
+  if (OB_SUCC(ret) && OB_ISNULL(parent_schema)) {
+    // A Search physical index can precede its DEF parent in the same DDL.
+    // Reuse the ordinary ori_schema_version fallback to obtain a complete creation view.
+    const uint64_t parent_table_id = index_schema->get_data_table_id();
+    const int64_t selected_schema_version = save_schema_version;
+    index_schema = nullptr;
+    schema_guard.reset();
+    if (OB_FAIL(schema_service->retry_get_schema_guard(
+        tenant_id, selected_schema_version, parent_table_id, schema_guard, save_schema_version))) {
+      LOG_WARN("failed to get async index parent creation view", KR(ret), K(parent_table_id), K(selected_schema_version));
+    } else if (OB_FAIL(schema_guard.get_table_schema(tenant_id, table_id_, index_schema))) {
+      LOG_WARN("failed to get async index in parent creation view", KR(ret), K_(table_id));
+    } else if (OB_FAIL(schema_guard.get_table_schema(tenant_id, parent_table_id, parent_schema))) {
+      LOG_WARN("failed to get async index parent schema", KR(ret), K(parent_table_id));
+    }
+  }
+  if (OB_SUCC(ret)) {
+    // prepare_medium_info() already derived merge parameters from this physical
+    // schema. A later view must not silently replace it with another layout.
+    if (OB_ISNULL(index_schema) || OB_ISNULL(parent_schema)
+        || save_schema_version < schema_version
+        || index_schema->get_schema_version() != storage_schema.get_schema_version()) {
+      ret = OB_SCHEMA_ERROR;
+      LOG_WARN("async execution schema differs from selected physical schema", KR(ret),
+          K_(table_id), K(schema_version), K(save_schema_version), KPC(index_schema), K(storage_schema));
+    } else {
+      async_info.physical_index_type_ = index_schema->get_index_type();
+      if (async_info.has_ivf_info()) {
+        if (OB_FAIL(async_info.ivf_info_.init(*index_schema, *parent_schema))) {
+          LOG_WARN("failed to build IVF execution parameters with selected schema", KR(ret), K_(table_id));
+        }
+      } else if (async_info.has_inverted_info()) {
+        if (OB_FAIL(async_info.inverted_row_desc_.init(*index_schema, *parent_schema))) {
+          LOG_WARN("failed to build inverted row descriptor with selected schema", KR(ret), K_(table_id));
+        }
+      } else {
+        ret = OB_INVALID_ARGUMENT;
+        LOG_WARN("async execution description requires an async storage index", KR(ret), KPC(index_schema));
+      }
+    }
+  }
+  if (OB_SUCC(ret)) {
+    if (!medium_info.is_inc_major_compaction()
+        && OB_FAIL(build_async_delete_read_info(dependency_guard, *dependency_schema, medium_info))) {
+      LOG_WARN("failed to build async delete read info", KR(ret), K_(table_id));
+    } else {
+      async_info.contain_deletion_info_ = !medium_info.is_inc_major_compaction();
+    }
+  }
+  if (OB_SUCC(ret)) {
+    if (OB_FAIL(async_info.validate(storage_schema))) {
+      LOG_WARN("invalid async compaction execution description", KR(ret), K(medium_info));
+    } else {
+      medium_info.contain_async_index_compaction_info_ = true;
+    }
+  }
+  if (OB_TABLE_IS_DELETED == ret) {
+    ret = OB_NO_NEED_MERGE;
+  }
   return ret;
 }
 
@@ -1688,7 +1883,10 @@ int ObMediumCompactionScheduleFunc::decide_standy_tenant_schedule(
       } else {
         schedule_flag = true;
       }
-    } else if (ObMediumCompactionInfo::MEDIUM_COMPACTION == compaction_type) {
+    } else if (ObMediumCompactionInfo::MEDIUM_COMPACTION == compaction_type
+               || ObMediumCompactionInfo::INC_MAJOR_COMPACTION == compaction_type) {
+      // Restored incremental-major plans must be consumed under the same
+      // previous-major validation as medium plans, before the common DAG checks.
       if (schedule_scn > major_frozen_snapshot && ObMediumCompactionInfo::MAJOR_COMPACTION == medium_list.get_last_compaction_type()) {
         ObTabletCompactionScnInfo ret_info;
         if (OB_FAIL(get_status_from_inner_table(ls_id, tablet_id, ret_info))) {
@@ -2251,6 +2449,10 @@ int ObMediumCompactionScheduleFunc::build_async_index_medium_info(
         LOG_WARN("failed to get valid schema version", KR(ret), K(index_tablet_id));
       } else if (OB_FAIL(prepare_medium_info(result, schema_version, medium_info))) {
         LOG_WARN("failed to prepare medium info", KR(ret), K(index_tablet_id), K(result));
+      } else if (OB_FAIL(prepare_async_index_compaction_info(schema_version, medium_info))) {
+        if (OB_NO_NEED_MERGE != ret) {
+          LOG_WARN("failed to prepare async index execution info", KR(ret), K(index_tablet_id));
+        }
       } else {
         medium_info.merge_base_version_ = merge_version_range.base_version_;
         medium_info.clear_parallel_range();

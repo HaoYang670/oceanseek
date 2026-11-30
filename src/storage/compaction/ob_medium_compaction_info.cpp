@@ -614,13 +614,13 @@ const char *ObMediumCompactionInfo::get_compaction_type_str(enum ObCompactionTyp
   return str;
 }
 
-ObMediumCompactionInfo::ObMediumCompactionInfo()
+ObMediumCompactionInfo::ObMediumCompactionInfo() : allocator_(nullptr)
 {
   reset();
   STATIC_ASSERT(static_cast<int64_t>(COMPACTION_TYPE_MAX) == ARRAYSIZEOF(ObCompactionTypeStr), "compaction type str len is mismatch");
 }
 
-ObMediumCompactionInfo::ObMediumCompactionInfo(ObIAllocator &allocator)
+ObMediumCompactionInfo::ObMediumCompactionInfo(ObIAllocator &allocator) : allocator_(nullptr)
 {
   reset();
   allocator_ = &allocator;
@@ -660,6 +660,9 @@ int ObMediumCompactionInfo::init(
   } else if (medium_info.contain_window_decision_log_info_ 
           && OB_FAIL(window_decision_log_info_.assign(medium_info.window_decision_log_info_))) {
     LOG_WARN("failed to assign window decision info", K(ret), K(medium_info));
+  } else if (medium_info.contain_async_index_compaction_info_
+          && OB_FAIL(async_index_compaction_info_.assign(medium_info.async_index_compaction_info_))) {
+    LOG_WARN("failed to assign async index execution information", K(ret), K(medium_info));
   } else {
     info_ = medium_info.info_;
     cluster_id_ = medium_info.cluster_id_;
@@ -717,7 +720,8 @@ bool ObMediumCompactionInfo::is_valid() const
       && ((contain_inc_major_info_ && inc_major_info_.is_valid() && nullptr != allocator_) 
           || (!contain_inc_major_info_ && !is_inc_major_compaction())
           || (is_inc_major_compaction() && merge_base_version_ > 0 && merge_base_version_ < medium_snapshot_ && GCTX.is_shared_storage_mode()))
-      && (!contain_window_decision_log_info_ || window_decision_log_info_.is_inited());
+      && (!contain_window_decision_log_info_ || window_decision_log_info_.is_inited())
+      && (!contain_async_index_compaction_info_ || async_index_compaction_info_.is_valid());
 }
 
 void ObMediumCompactionInfo::reset()
@@ -734,6 +738,7 @@ void ObMediumCompactionInfo::reset()
   contain_inc_major_info_ = false;
   contain_window_decision_log_info_ = false;
   contain_noinc_storage_schema_ = false;
+  contain_async_index_compaction_info_ = false;
   reserved_ = 0;
   cluster_id_ = 0;
   data_version_ = 0;
@@ -744,6 +749,7 @@ void ObMediumCompactionInfo::reset()
   storage_schema_.reset();
   co_major_merge_strategy_.reset();
   merge_base_version_ = 0;
+  async_index_compaction_info_.reset();
   if (OB_NOT_NULL(allocator_)) {
     parallel_merge_info_.destroy(*allocator_);
     mds_filter_info_.destroy(*allocator_);
@@ -887,6 +893,9 @@ int ObMediumCompactionInfo::serialize(char *buf, const int64_t buf_len, int64_t 
       }
       OB_UNIS_ENCODE(merge_base_version_);
     }
+    if (OB_SUCC(ret) && contain_async_index_compaction_info_) {
+      LST_DO_CODE(OB_UNIS_ENCODE, async_index_compaction_info_);
+    }
     LOG_DEBUG("ObMediumCompactionInfo::serialize", K(ret), KCSTRING(buf), K(buf_len), K(pos));
   }
   return ret;
@@ -954,6 +963,13 @@ int ObMediumCompactionInfo::deserialize(
       window_decision_log_info_.reset();
       merge_base_version_ = 0;
     }
+    if (OB_SUCC(ret)) {
+      if (!contain_async_index_compaction_info_) {
+        async_index_compaction_info_.reset();
+      } else if (OB_FAIL(async_index_compaction_info_.deserialize(buf, data_len, pos))) {
+        LOG_WARN("failed to deserialize async index execution information", K(ret), K(data_len), K(pos));
+      }
+    }
     if (OB_FAIL(ret)) {
       reset();
     }
@@ -1007,6 +1023,9 @@ int64_t ObMediumCompactionInfo::get_serialize_size() const
     }
     OB_UNIS_ADD_LEN(merge_base_version_);
   }
+  if (contain_async_index_compaction_info_) {
+    OB_UNIS_ADD_LEN(async_index_compaction_info_);
+  }
   return len;
 }
 
@@ -1019,7 +1038,7 @@ void ObMediumCompactionInfo::gene_info(
     J_KV("compaction_type", ObMediumCompactionInfo::get_compaction_type_str((ObCompactionType)compaction_type_),
        "merge_reason", ObAdaptiveMergePolicy::merge_reason_to_str(medium_merge_reason_),
        K(medium_snapshot_), K_(last_medium_snapshot), K_(parallel_merge_info), K_(encoding_granularity), K_(contain_mds_filter_info),
-       K_(contain_window_decision_log_info), K_(merge_base_version));
+       K_(contain_window_decision_log_info), K_(merge_base_version), K_(contain_async_index_compaction_info));
     if (contain_mds_filter_info_) {
       J_COMMA();
       J_KV(K_(mds_filter_info));
@@ -1031,6 +1050,10 @@ void ObMediumCompactionInfo::gene_info(
     if (contain_window_decision_log_info_) {
       J_COMMA();
       J_KV(K_(window_decision_log_info));
+    }
+    if (contain_async_index_compaction_info_) {
+      J_COMMA();
+      J_KV(K_(async_index_compaction_info));
     }
   }
 }
@@ -1054,7 +1077,7 @@ int64_t ObMediumCompactionInfo::to_string(char* buf, const int64_t buf_len) cons
       }
       J_COMMA();
       J_KV(K_(is_skip_tenant_major), K_(contain_parallel_range), K_(parallel_merge_info), K_(encoding_granularity),
-           K_(contain_window_decision_log_info), K_(merge_base_version));
+           K_(contain_window_decision_log_info), K_(merge_base_version), K_(contain_async_index_compaction_info));
     if (contain_mds_filter_info_) {
       J_COMMA();
       J_KV(K_(mds_filter_info));
@@ -1066,6 +1089,10 @@ int64_t ObMediumCompactionInfo::to_string(char* buf, const int64_t buf_len) cons
     if (contain_window_decision_log_info_) {
       J_COMMA();
       J_KV(K_(window_decision_log_info));
+    }
+    if (contain_async_index_compaction_info_) {
+      J_COMMA();
+      J_KV(K_(async_index_compaction_info));
     }
     J_OBJ_END();
   }

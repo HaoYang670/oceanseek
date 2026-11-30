@@ -16,12 +16,10 @@
 
 namespace oceanbase
 {
-namespace common
-{
-class ObNewRowIterator;
-}
 namespace storage
 {
+struct ObAsyncDeleteReadInfo;
+class ObTableScanIterator;
 class ObDeletionRowIter
 {
 public:
@@ -30,11 +28,10 @@ public:
 
   int init(
       const share::ObLSID &ls_id,
-      const common::ObTabletID &delete_log_tablet_id,
-      const uint64_t table_id,
       const int64_t async_snapshot,
       common::ObIAllocator &allocator,
-      const int64_t base_snapshot = 0);
+      const int64_t base_snapshot,
+      const ObAsyncDeleteReadInfo &read_info);
   // The caller must first observe deletion publication covering its logical read version.
   // Acquire the current Tablet after that observation to derive physical MVCC visibility.
   static int prepare_read_snapshot(
@@ -52,14 +49,12 @@ public:
   bool is_empty() const { return is_empty_; }
 
 private:
-  int build_table_param(const uint64_t table_id);
+  int build_table_param(const ObAsyncDeleteReadInfo &read_info);
   int build_scan_param(
       const share::ObLSID &ls_id,
-      const common::ObTabletID &tablet_id,
-      const uint64_t table_id,
-      common::ObIAllocator &allocator);
+      common::ObIAllocator &allocator,
+      const ObAsyncDeleteReadInfo &read_info);
   int do_table_scan();
-  int revert_scan_iter();
 
 private:
   bool is_inited_;
@@ -72,7 +67,7 @@ private:
   common::ObArenaAllocator inner_allocator_;
   share::schema::ObTableParam table_param_;
   ObTableScanParam scan_param_;
-  common::ObNewRowIterator *row_iter_;
+  ObTableScanIterator *row_iter_;
 
   DISALLOW_COPY_AND_ASSIGN(ObDeletionRowIter);
 };

@@ -6,12 +6,10 @@
 #define USING_LOG_PREFIX STORAGE
 
 #include "storage/async_index/ob_deletion_row_iter.h"
+#include "storage/async_index/ob_async_index_compaction_info.h"
 #include "storage/access/ob_table_scan_iterator.h"
 #include "storage/meta_mem/ob_tablet_handle.h"
-#include "storage/tx_storage/ob_access_service.h"
 #include "storage/tx_storage/ob_ls_service.h"
-#include "storage/tablet/ob_tablet_table_store.h"
-#include "share/schema/ob_multi_version_schema_service.h"
 
 namespace oceanbase
 {
@@ -40,28 +38,26 @@ ObDeletionRowIter::~ObDeletionRowIter()
 
 int ObDeletionRowIter::init(
     const share::ObLSID &ls_id,
-    const common::ObTabletID &delete_log_tablet_id,
-    const uint64_t table_id,
     const int64_t async_snapshot,
     common::ObIAllocator &allocator,
-    const int64_t base_snapshot)
+    const int64_t base_snapshot,
+    const ObAsyncDeleteReadInfo &read_info)
 {
   int ret = OB_SUCCESS;
   if (IS_INIT) {
     ret = OB_INIT_TWICE;
     LOG_WARN("ObDeletionRowIter init twice", K(ret));
-  } else if (OB_UNLIKELY(!ls_id.is_valid() || !delete_log_tablet_id.is_valid()
-      || OB_INVALID_ID == table_id || async_snapshot <= 0 || INT64_MAX == async_snapshot
+  } else if (OB_UNLIKELY(!ls_id.is_valid() || !read_info.is_valid()
+      || async_snapshot <= 0 || INT64_MAX == async_snapshot
       || base_snapshot < 0 || base_snapshot > async_snapshot)) {
     ret = OB_INVALID_ARGUMENT;
-    LOG_WARN("invalid argument", K(ret), K(ls_id), K(delete_log_tablet_id), K(table_id),
+    LOG_WARN("invalid argument", K(ret), K(ls_id), K(read_info),
         K(async_snapshot), K(base_snapshot));
   } else {
     async_snapshot_ = async_snapshot;
     base_snapshot_ = base_snapshot;
-    if (OB_FAIL(build_scan_param(
-        ls_id, delete_log_tablet_id, table_id, allocator))) {
-      LOG_WARN("build scan param failed", K(ret), K(ls_id), K(delete_log_tablet_id));
+    if (OB_FAIL(build_scan_param(ls_id, allocator, read_info))) {
+      LOG_WARN("build scan param failed", K(ret), K(ls_id), K(read_info));
     } else if (OB_FAIL(do_table_scan())) {
       LOG_WARN("do table scan failed", K(ret));
     } else if (OB_FAIL(next())) {
@@ -82,7 +78,8 @@ int ObDeletionRowIter::init(
 void ObDeletionRowIter::reset()
 {
   if (nullptr != row_iter_) {
-    revert_scan_iter();
+    row_iter_->~ObTableScanIterator();
+    inner_allocator_.free(row_iter_);
     row_iter_ = nullptr;
   }
   scan_param_.destroy();
@@ -105,11 +102,10 @@ int ObDeletionRowIter::next()
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("row_iter is null", K(ret));
   } else {
-    ObTableScanIterator *tsc_iter = static_cast<ObTableScanIterator *>(row_iter_);
     bool found_visible_row = false;
     while (OB_SUCC(ret) && !is_end_ && !found_visible_row) {
       blocksstable::ObDatumRow *datum_row = nullptr;
-      if (OB_FAIL(tsc_iter->get_next_row(datum_row))) {
+      if (OB_FAIL(row_iter_->get_next_row(datum_row))) {
         if (OB_ITER_END == ret) {
           is_end_ = true;
           ret = OB_SUCCESS;
@@ -150,51 +146,6 @@ int ObDeletionRowIter::advance_to(const int64_t target_doc_id)
         LOG_WARN("next failed", K(ret));
       }
     }
-  }
-  return ret;
-}
-
-int ObDeletionRowIter::build_table_param(const uint64_t table_id)
-{
-  int ret = OB_SUCCESS;
-  const uint64_t tenant_id = MTL_ID();
-  uint64_t deletion_col_id = OB_INVALID_ID;
-  share::schema::ObSchemaGetterGuard schema_guard;
-  const share::schema::ObTableSchema *table_schema = nullptr;
-  if (OB_UNLIKELY(OB_INVALID_ID == table_id)) {
-    ret = OB_INVALID_ARGUMENT;
-    LOG_WARN("invalid argument", K(ret), K(table_id));
-  } else if (OB_FAIL(share::schema::ObMultiVersionSchemaService::get_instance()
-      .get_tenant_schema_guard(tenant_id, schema_guard))) {
-    LOG_WARN("fail to get tenant schema guard", K(ret), K(tenant_id));
-  } else if (OB_FAIL(schema_guard.get_table_schema(tenant_id, table_id, table_schema))) {
-    LOG_WARN("fail to get table schema", K(ret), K(tenant_id), K(table_id));
-  } else if (OB_ISNULL(table_schema)) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("table schema is nullptr", K(ret), K(tenant_id), K(table_id));
-  } else if (OB_UNLIKELY(!table_schema->is_async_delete_index()
-             || table_schema->get_rowkey_column_num() != 1)) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("unexpected async deletion table schema", K(ret), K(table_id),
-        "index_type", table_schema->get_index_type(), "rowkey_column_num",
-        table_schema->get_rowkey_column_num(), KPC(table_schema));
-  } else if (OB_FAIL(table_schema->get_rowkey_info().get_column_id(0, deletion_col_id))) {
-    LOG_WARN("failed to get rowkey column id from async deletion table schema",
-        K(ret), K(table_id), KPC(table_schema));
-  } else if (OB_FAIL(scan_param_.column_ids_.push_back(deletion_col_id))) {
-    LOG_WARN("fail to push async deletion column id", K(ret), K(deletion_col_id));
-  } else if (OB_FAIL(scan_param_.column_ids_.push_back(
-      common::OB_HIDDEN_TRANS_VERSION_COLUMN_ID))) {
-    LOG_WARN("fail to push async deletion row scn column", K(ret));
-  } else if (OB_FAIL(table_param_.convert(*table_schema, scan_param_.column_ids_,
-      sql::ObStoragePushdownFlag()))) {
-    LOG_WARN("fail to convert table param", K(ret), KPC(table_schema));
-  } else if (OB_FALSE_IT(trans_col_idx_ = table_param_.get_read_info().get_trans_col_index())) {
-  } else if (OB_UNLIKELY(trans_col_idx_ < 0 || trans_col_idx_ >= table_param_.get_read_info().get_request_count())) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("unexpected trans column index", K(ret), K_(trans_col_idx), K_(table_param));
-  } else {
-    scan_param_.schema_version_ = table_schema->get_schema_version();
   }
   return ret;
 }
@@ -247,11 +198,30 @@ int ObDeletionRowIter::prepare_read_snapshot(
   return ret;
 }
 
+int ObDeletionRowIter::build_table_param(const ObAsyncDeleteReadInfo &read_info)
+{
+  int ret = OB_SUCCESS;
+  if (OB_FAIL(read_info.build_table_param(table_param_))) {
+    LOG_WARN("failed to build deletion scan description", KR(ret), K(read_info));
+  } else {
+    const common::ObIArray<share::schema::ObColDesc> &columns = table_param_.get_read_info().get_columns_desc();
+    const common::ObIArray<int32_t> &projector = table_param_.get_output_projector();
+    if (OB_FAIL(scan_param_.column_ids_.push_back(columns.at(projector.at(0)).col_id_))) {
+      LOG_WARN("failed to append deletion doc id", KR(ret));
+    } else if (OB_FAIL(scan_param_.column_ids_.push_back(common::OB_HIDDEN_TRANS_VERSION_COLUMN_ID))) {
+      LOG_WARN("failed to append deletion row scn", KR(ret));
+    } else {
+      trans_col_idx_ = table_param_.get_read_info().get_trans_col_index();
+      scan_param_.schema_version_ = read_info.schema_version_;
+    }
+  }
+  return ret;
+}
+
 int ObDeletionRowIter::build_scan_param(
     const share::ObLSID &ls_id,
-    const common::ObTabletID &tablet_id,
-    const uint64_t table_id,
-    common::ObIAllocator &allocator)
+    common::ObIAllocator &allocator,
+    const ObAsyncDeleteReadInfo &read_info)
 {
   int ret = OB_SUCCESS;
 
@@ -268,17 +238,17 @@ int ObDeletionRowIter::build_scan_param(
   scan_param_.scan_flag_.flag_ = query_flag.flag_;
 
   scan_param_.column_ids_.reuse();
-  if (OB_FAIL(build_table_param(table_id))) {
-    LOG_WARN("build table param failed", K(ret), K(table_id));
+  if (OB_FAIL(build_table_param(read_info))) {
+    LOG_WARN("build table param failed", K(ret), K(read_info));
   }
 
   if (OB_SUCC(ret)) {
     const uint64_t tenant_id = MTL_ID();
     scan_param_.tenant_id_ = tenant_id;
     scan_param_.ls_id_ = ls_id;
-    scan_param_.tablet_id_ = tablet_id;
+    scan_param_.tablet_id_ = read_info.tablet_id_;
     scan_param_.reserved_cell_count_ = scan_param_.column_ids_.count();
-    scan_param_.index_id_ = table_id;
+    scan_param_.index_id_ = table_param_.get_table_id();
     scan_param_.is_get_ = false;
     scan_param_.timeout_ = THIS_WORKER.get_timeout_ts();
     scan_param_.limit_param_.limit_ = -1;
@@ -303,22 +273,13 @@ int ObDeletionRowIter::build_scan_param(
     scan_param_.scan_tasks_.set_attr(ObMemAttr(tenant_id, "ScanParamET"));
     scan_param_.tx_id_.reset();
 
-    // Derive the physical snapshot independently of the logical deletion watermark.
-    if (OB_FAIL(prepare_read_snapshot(
-        ls_id, tablet_id, scan_param_.timeout_, scan_param_.snapshot_))) {
-      LOG_WARN("failed to initialize deletion physical read snapshot", K(ret), K(ls_id),
-               K(tablet_id), K_(async_snapshot));
-    }
-
-    if (OB_SUCC(ret)) {
-      scan_param_.key_ranges_.reset();
-      scan_param_.ss_key_ranges_.reset();
-      common::ObNewRange range;
-      range.set_whole_range();
-      range.table_id_ = 0;
-      if (OB_FAIL(scan_param_.key_ranges_.push_back(range))) {
-        LOG_WARN("push key range failed", K(ret), K(range));
-      }
+    scan_param_.key_ranges_.reset();
+    scan_param_.ss_key_ranges_.reset();
+    common::ObNewRange range;
+    range.set_whole_range();
+    range.table_id_ = 0;
+    if (OB_FAIL(scan_param_.key_ranges_.push_back(range))) {
+      LOG_WARN("push key range failed", K(ret), K(range));
     }
   }
   return ret;
@@ -327,28 +288,62 @@ int ObDeletionRowIter::build_scan_param(
 int ObDeletionRowIter::do_table_scan()
 {
   int ret = OB_SUCCESS;
-  ObAccessService *oas = MTL(ObAccessService*);
-  if (OB_ISNULL(oas)) {
+  ObLSService *ls_service = MTL(ObLSService *);
+  ObTabletHandle tablet_handle;
+  int64_t physical_version = 0;
+  int64_t published_version = 0;
+  share::SCN physical_scn;
+  if (OB_ISNULL(ls_service)) {
     ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("access service is null", K(ret));
-  } else if (OB_FAIL(oas->table_scan(scan_param_, row_iter_))) {
-    LOG_WARN("table scan failed", K(ret), K_(scan_param));
-  }
-  return ret;
-}
-
-int ObDeletionRowIter::revert_scan_iter()
-{
-  int ret = OB_SUCCESS;
-  ObAccessService *oas = MTL(ObAccessService*);
-  if (OB_ISNULL(oas)) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("access service is null", K(ret));
-  } else if (OB_NOT_NULL(row_iter_)) {
-    if (OB_FAIL(oas->revert_scan_iter(row_iter_))) {
-      LOG_WARN("revert scan iter failed", K(ret));
+    LOG_WARN("ls service is null", KR(ret));
+  } else if (OB_ISNULL(row_iter_ = OB_NEWx(ObTableScanIterator, &inner_allocator_))) {
+    ret = OB_ALLOCATE_MEMORY_FAILED;
+    LOG_WARN("failed to allocate deletion table scan iterator", KR(ret), K_(scan_param));
+  } else {
+    // reset() also releases a partially initialized iterator and its LS context.
+    ObStoreCtxGuard &guard = row_iter_->get_ctx_guard();
+    ObStoreCtx &ctx = guard.get_store_ctx();
+    ObLS *ls = nullptr;
+    if (OB_FAIL(guard.init(scan_param_.ls_id_))) {
+      LOG_WARN("failed to initialize deletion read context", KR(ret));
+    } else if (OB_FAIL(ls_service->get_ls(scan_param_.ls_id_, guard.get_ls_handle(), ObLSGetMod::STORAGE_MOD))) {
+      LOG_WARN("failed to get deletion compaction ls", KR(ret));
+    } else if (OB_ISNULL(ls = guard.get_ls_handle().get_ls())) {
+      ret = OB_ERR_UNEXPECTED;
+      LOG_WARN("deletion compaction ls is null", KR(ret), K_(scan_param));
+    } else if (OB_FAIL(ls->get_tablet(scan_param_.tablet_id_, tablet_handle,
+        0 /*timeout*/, ObMDSGetTabletMode::READ_ALL_COMMITED))) {
+      LOG_WARN("failed to pin deletion compaction tablet", KR(ret), K_(scan_param));
+    } else if (tablet_handle.get_obj()->is_empty_shell()
+        || !tablet_handle.get_obj()->is_async_delete_index()
+        || !tablet_handle.get_obj()->is_data_complete()
+        || tablet_handle.get_obj()->get_tablet_meta().has_transfer_table()) {
+      ret = OB_REPLICA_NOT_READABLE;
+      LOG_WARN("deletion compaction input is not complete", KR(ret), K(tablet_handle));
+    } else if (OB_FAIL(tablet_handle.get_obj()->get_latest_async_index_published_version(published_version))) {
+      LOG_WARN("failed to read pinned deletion publication", KR(ret));
+    } else if (published_version < async_snapshot_) {
+      ret = OB_NEED_RETRY;
+      LOG_INFO("pinned deletion publication has not reached merge snapshot", KR(ret), K(published_version), K_(async_snapshot));
+    } else if (OB_FAIL(tablet_handle.get_obj()->get_deletion_physical_snapshot(
+        scan_param_.timeout_, physical_version))) {
+      LOG_WARN("failed to derive pinned deletion physical snapshot", KR(ret));
+    } else if (OB_FAIL(physical_scn.convert_for_tx(physical_version))) {
+      LOG_WARN("invalid deletion physical snapshot", KR(ret), K(physical_version));
+    } else {
+      // Derive the physical snapshot and scan from the same committed Tablet.
+      // init() retains the Tablet handle for the iterator's lifetime.
+      scan_param_.snapshot_.init_special_read(physical_scn);
+      ctx.ls_ = ls;
+      ctx.timeout_ = scan_param_.timeout_;
+      ctx.tablet_id_ = scan_param_.tablet_id_;
+      if (OB_FAIL(ls->get_read_store_ctx(scan_param_.snapshot_, false /*read_latest*/,
+          scan_param_.tx_lock_timeout_, ctx))) {
+        LOG_WARN("failed to acquire deletion MVCC read context", KR(ret));
+      } else if (OB_FAIL(row_iter_->init(scan_param_, tablet_handle))) {
+        LOG_WARN("failed to scan pinned deletion compaction input", KR(ret), K_(scan_param));
+      }
     }
-    row_iter_ = nullptr;
   }
   return ret;
 }

@@ -9,6 +9,7 @@
 #include "storage/blocksstable/async_index/ob_inv_idx_row_desc.h"
 #include "storage/compaction/ob_basic_tablet_merge_ctx.h"
 #include "storage/async_index/ob_deletion_bitmap_provider.h"
+#include "storage/async_index/ob_async_index_compaction_info.h"
 
 namespace oceanbase
 {
@@ -36,16 +37,14 @@ struct ObAsyncIndexMergeCtx : public ObBasicTabletMergeCtx
   ObAsyncIndexMergeCtx(
       ObTabletMergeDagParam &param,
       common::ObArenaAllocator &allocator)
-    : ObBasicTabletMergeCtx(param, allocator),
-      delete_index_table_id_(common::OB_INVALID_ID),
-      delete_index_tablet_id_()
+    : ObBasicTabletMergeCtx(param, allocator)
   {}
   virtual ~ObAsyncIndexMergeCtx() { reset(); }
   void reset();
 
-  // --- pure virtuals from ObBasicTabletMergeCtx: not driven through this ctx yet ---
+  // --- merge lifecycle implementations ---
   virtual int init_tablet_merge_info() override;
-  virtual int get_merge_tables(ObGetMergeTablesResult &get_merge_table_result) override;
+  using ObBasicTabletMergeCtx::get_merge_tables;
   virtual int prepare_index_tree() override;
   virtual int create_sstable(const blocksstable::ObSSTable *&new_sstable) override;
   virtual int collect_running_info() override;
@@ -62,22 +61,22 @@ struct ObAsyncIndexMergeCtx : public ObBasicTabletMergeCtx
   // --- async index specific methods ---
   // Resolve delete-log tablet and build deletion bitmap + row iter
   int prepare_deletion_bitmap();
-  // Resolve delete_index_table_id_ and delete_index_tablet_id_ via schema
-  int prepare_delete_index_tablet_id();
   // prepare compaction filter for async index merge
   virtual int prepare_compaction_filter() override;
-  // Prepare inv row desc for async index merge.
+  // Load the row description resolved and persisted with this Medium plan.
   int prepare_inv_row_desc();
   // Collect inc major input tx info into uncommit_tx_info_ for integrate.
   int init_inc_major_uncommit_tx_info();
 
 private:
+  int load_async_index_compaction_info(const ObMediumCompactionInfo &medium_info);
   static int check_deletion_bitmap_ready(
       storage::ObLS &ls,
       const common::ObTabletID &delete_index_tablet_id,
       const int64_t async_snapshot);
 
 public:
+  storage::ObAsyncIndexCompactionInfo async_index_compaction_info_;
   // Output inv SSTable produced after merge completes (set during close phase)
   storage::ObTableHandleV2 merged_table_handle_;
 
@@ -91,16 +90,10 @@ public:
   // and is not thread safe here.
   storage::ObDeletionBitmapHandle deletion_bitmap_handle_;
 
-  // Delete-index auxiliary table id resolved from data table schema
-  uint64_t delete_index_table_id_;
-
-  // Delete-index tablet id in the same partition as this async index tablet
-  common::ObTabletID delete_index_tablet_id_;
-
   blocksstable::ObInvIdxRowDesc inv_idx_row_desc_;
 
   INHERIT_TO_STRING_KV("ObBasicTabletMergeCtx", ObBasicTabletMergeCtx,
-      K_(delete_index_table_id), K_(delete_index_tablet_id), K_(inv_idx_row_desc));
+      K_(async_index_compaction_info), K_(inv_idx_row_desc));
 };
 
 } // namespace compaction

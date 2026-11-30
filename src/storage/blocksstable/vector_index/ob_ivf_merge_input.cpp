@@ -9,9 +9,7 @@
 #include "storage/blocksstable/vector_index/ob_ivf_merge_capture_pipeline.h"
 
 #include "lib/utility/ob_sort.h"
-#include "share/ob_index_builder_util.h"
 #include "observer/omt/ob_tenant_config_mgr.h"
-#include "share/schema/ob_tenant_schema_service.h"
 #include "share/scheduler/ob_tenant_dag_scheduler.h"
 #include "share/vector_index/ob_vector_index_util.h"
 #include "share/vector_index/ob_plugin_vector_index_service.h"
@@ -37,7 +35,6 @@ namespace compaction
 {
 using namespace common;
 using namespace share;
-using namespace share::schema;
 using namespace storage;
 using namespace blocksstable;
 
@@ -304,89 +301,17 @@ int ObIVFMergeInputAdapter::prepare_schema_and_meta_(
 {
   int ret = OB_SUCCESS;
   const ObStorageSchema *storage_schema = merge_ctx.get_schema();
-  const ObTablet *tablet = merge_ctx.get_tablet();
-  ObTenantSchemaService *tenant_schema_service =
-      MTL(ObTenantSchemaService *);
-  ObMultiVersionSchemaService *schema_service = nullptr;
-  const ObTableSchema *index_schema = nullptr;
-  const ObTableSchema *data_schema = nullptr;
-  const ObColumnSchemaV2 *source_column = nullptr;
-  ObSchemaGetterGuard schema_guard;
-  ObVectorIndexParam vector_param;
-  ObSEArray<ObTabletID, 2> tablet_ids;
-  ObSEArray<uint64_t, 2> table_ids;
-  ObTabletID data_tablet_id;
-  int64_t schema_vector_dim = 0;
+  const ObAsyncIndexCompactionInfo &compaction_info = merge_ctx.async_index_compaction_info_;
+  const ObAsyncIvfCompactionInfo &ivf_info = compaction_info.ivf_info_;
   const ObTablesHandleArray &tables = merge_ctx.get_tables_handle();
-  if (OB_ISNULL(storage_schema) || !storage_schema->is_async_ivf_index()
-      || OB_ISNULL(tablet)
-      || tables.empty()) {
+  if (OB_ISNULL(storage_schema) || !storage_schema->is_async_ivf_index() || tables.empty()) {
     ret = OB_INVALID_ARGUMENT;
     LOG_WARN("invalid async IVF merge source",
         K(ret), KPC(storage_schema), "input_count", tables.get_count());
-  } else if (OB_ISNULL(tenant_schema_service)
-      || OB_ISNULL(schema_service =
-          tenant_schema_service->get_schema_service())) {
-    ret = OB_ERR_UNEXPECTED;
-    LOG_WARN("tenant schema service is unavailable for IVF merge", K(ret),
-        KP(tenant_schema_service), KP(schema_service));
-  } else if (FALSE_IT(data_tablet_id = tablet->get_data_tablet_id())) {
-  } else if (!data_tablet_id.is_valid()) {
-    ret = OB_INVALID_ARGUMENT;
-    LOG_WARN("invalid data tablet ID for IVF merge", K(ret), K(data_tablet_id));
-  } else if (OB_FAIL(schema_service->get_tenant_schema_guard(
-      MTL_ID(), schema_guard))) {
-    LOG_WARN("failed to get tenant schema guard", K(ret));
-  } else if (OB_FAIL(tablet_ids.push_back(merge_ctx.get_tablet_id()))) {
-    LOG_WARN("failed to append IVF index tablet ID", K(ret),
-        "tablet_id", merge_ctx.get_tablet_id());
-  } else if (OB_FAIL(tablet_ids.push_back(data_tablet_id))) {
-    LOG_WARN("failed to append IVF data tablet ID", K(ret), K(data_tablet_id));
-  } else if (OB_FAIL(schema_service->get_tablet_to_table_history(
-      MTL_ID(), tablet_ids, storage_schema->get_schema_version(),
-      table_ids))) {
-    LOG_WARN("failed to resolve IVF merge table IDs",
-        K(ret), K(tablet_ids));
-  } else if (table_ids.count() != 2
-      || OB_INVALID_ID == table_ids.at(0)
-      || OB_INVALID_ID == table_ids.at(1)) {
-    ret = OB_TABLE_IS_DELETED;
-    LOG_WARN("failed to resolve valid IVF merge table IDs", K(ret), K(table_ids));
-  } else if (OB_FAIL(schema_guard.get_table_schema(
-      MTL_ID(), table_ids.at(0), index_schema))) {
-    LOG_WARN("failed to get async IVF index schema", K(ret));
-  } else if (OB_FAIL(schema_guard.get_table_schema(
-      MTL_ID(), table_ids.at(1), data_schema))) {
-    LOG_WARN("failed to get async IVF data schema", K(ret));
-  } else if (OB_ISNULL(index_schema) || OB_ISNULL(data_schema)) {
-    ret = OB_TABLE_NOT_EXIST;
-    LOG_WARN("async IVF index or data schema does not exist", K(ret),
-        KP(index_schema), KP(data_schema), K(table_ids));
-  } else if (OB_FAIL(ObIndexBuilderUtil::get_async_ivf_source_column(
-      *data_schema, *index_schema, source_column))) {
-    LOG_WARN("failed to resolve async IVF source column", K(ret));
-  } else if (OB_ISNULL(source_column)) {
+  } else if (!compaction_info.has_ivf_info() || !ivf_info.is_valid()) {
     ret = OB_SCHEMA_ERROR;
-    LOG_WARN("async IVF source column is null", K(ret),
-        "index_table_id", table_ids.at(0), "data_table_id", table_ids.at(1));
-  } else if (OB_FAIL(ObVectorIndexUtil::get_vector_dim_from_extend_type_info(
-      source_column->get_extended_type_info(), schema_vector_dim))) {
-    LOG_WARN("failed to resolve async IVF vector dimension", K(ret));
-  } else if (OB_FAIL(ObVectorIndexUtil::parser_params_from_string(
-      index_schema->get_index_params(), ObVectorIndexType::VIT_IVF_INDEX,
-      vector_param, true /* set_default */))) {
-    LOG_WARN("failed to parse async IVF index parameters", K(ret));
-  } else if (schema_vector_dim <= 0
-      || schema_vector_dim
-          > INT32_MAX / static_cast<int64_t>(sizeof(float))
-      || vector_param.nlist_ <= 0
-      || vector_param.sample_per_nlist_ <= 0
-      || vector_param.dist_algorithm_ < VIDA_L2
-      || vector_param.dist_algorithm_ >= VIDA_MAX
-      || INT64_MAX / vector_param.sample_per_nlist_ < vector_param.nlist_) {
-    ret = OB_SCHEMA_ERROR;
-    LOG_WARN("invalid async IVF merge parameters",
-        K(ret), K(schema_vector_dim), K(vector_param));
+    LOG_WARN("invalid persisted async IVF compaction information",
+        K(ret), K(compaction_info));
   } else {
     const ObIvfSSTableMeta *source_meta = nullptr;
     for (int64_t i = 0; OB_SUCC(ret) && i < tables.get_count(); ++i) {
@@ -408,12 +333,12 @@ int ObIVFMergeInputAdapter::prepare_schema_and_meta_(
             ret = OB_INVALID_DATA;
             LOG_WARN("empty IVF metadata on non-empty input SSTable", K(ret), K(i));
           }
-        } else if (meta.dim_ != schema_vector_dim
-            || meta.dist_type_ != vector_param.dist_algorithm_
+        } else if (meta.dim_ != ivf_info.vector_dim_
+            || meta.dist_type_ != ivf_info.dist_algorithm_
             || meta.format_version_ != IVF_SSTABLE_FORMAT_VERSION) {
           ret = OB_SCHEMA_ERROR;
-          LOG_WARN("refresh IVF SSTable metadata does not match schema",
-              K(ret), K(i), K(meta), K(schema_vector_dim), K(vector_param));
+          LOG_WARN("refresh IVF SSTable metadata does not match persisted compaction information",
+              K(ret), K(i), K(meta), K(ivf_info));
         } else if (OB_ISNULL(source_meta)) {
           source_meta = &meta;
         } else if (source_meta->dim_ != meta.dim_
@@ -433,14 +358,13 @@ int ObIVFMergeInputAdapter::prepare_schema_and_meta_(
         ? IVF_SSTABLE_FORMAT_VERSION : source_meta->format_version_))) {
       LOG_WARN("failed to initialize refresh IVF row descriptor", K(ret));
     } else {
-      index_table_id_ = table_ids.at(0);
+      index_table_id_ = ivf_info.index_table_id_;
       index_tablet_id_ = merge_ctx.get_tablet_id();
-      vector_dim_ = schema_vector_dim;
-      cluster_size_ = vector_param.cluster_size_ > 0
-          ? vector_param.cluster_size_ : ObVectorIndexParam::DEFAULT_DISK_BBQ_CLUSTER_SIZE;
+      vector_dim_ = ivf_info.vector_dim_;
+      cluster_size_ = ivf_info.cluster_size_;
       const share::ObHcaTrainParam train_param;
       max_sample_count_ = train_param.max_local_k_ * train_param.samples_per_cluster_;
-      dist_type_ = vector_param.dist_algorithm_;
+      dist_type_ = ivf_info.dist_algorithm_;
     }
   }
   return ret;

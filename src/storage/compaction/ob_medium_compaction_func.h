@@ -248,6 +248,12 @@ protected:
   int schedule_for_async_index_impl(const int64_t tenant_major_snapshot);
 
 private:
+  int prepare_async_index_compaction_info(
+      const int64_t schema_version, ObMediumCompactionInfo &medium_info);
+  int build_async_delete_read_info(
+      share::schema::ObSchemaGetterGuard &guard,
+      const share::schema::ObTableSchema &index_schema,
+      ObMediumCompactionInfo &medium_info);
   int schedule_async_index_with_major_snapshot_(const int64_t tenant_major_snapshot);
 
   ObArenaAllocator allocator_;

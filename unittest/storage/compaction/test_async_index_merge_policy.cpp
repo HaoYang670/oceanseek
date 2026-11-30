@@ -1313,8 +1313,7 @@ TEST_F(TestAsyncIndexMergePolicy, s5_m07_inc_major_does_not_prepare_delete_bitma
   // No LS/schema/tablet is installed: the IncMajor branch must return before
   // any shared Delete lookup. Calling the real context proves this routing.
   ASSERT_EQ(OB_SUCCESS, ctx.prepare_deletion_bitmap());
-  ASSERT_EQ(OB_INVALID_ID, ctx.delete_index_table_id_);
-  ASSERT_FALSE(ctx.delete_index_tablet_id_.is_valid());
+  ASSERT_TRUE(ctx.deletion_bitmap_handle_.is_empty());
 }
 
 } // namespace unittest

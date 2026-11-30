@@ -8,6 +8,7 @@
 #include "storage/async_index/ob_deletion_bitmap_provider.h"
 #include "common/ob_clock_generator.h"
 #include "share/config/ob_server_config.h"
+#include "storage/async_index/ob_async_index_compaction_info.h"
 #include "storage/async_index/ob_deletion_row_iter.h"
 #include "storage/access/ob_table_scan_iterator.h"
 #include "storage/tx_storage/ob_access_service.h"
@@ -270,24 +271,24 @@ int ObDeletionBitmapHandle::init_from_bitmap(common::ObIAllocator &allocator, co
 
 int ObDeletionBitmapProvider::get_or_build_bitmap(
     const share::ObLSID &ls_id,
-    const common::ObTabletID &delete_log_tablet_id,
-    const uint64_t table_id,
     const int64_t async_snapshot,
     common::ObIAllocator &allocator,
     ObDeletionBitmapHandle &handle,
-    const int64_t base_snapshot)
+    const int64_t base_snapshot,
+    const ObAsyncDeleteReadInfo &read_info)
 {
   int ret = OB_SUCCESS;
   const uint64_t tenant_id = MTL_ID();
+  const common::ObTabletID &delete_log_tablet_id = read_info.tablet_id_;
   ObDeletionBitmapCacheKey cache_key(tenant_id, delete_log_tablet_id, async_snapshot, base_snapshot);
   ObDeletionBitmapCacheHandle cache_handle;
   ObDeletionBitmapCache &cache = OB_DELETION_BITMAP_CACHE;
 
-  if (OB_UNLIKELY(!ls_id.is_valid() || !delete_log_tablet_id.is_valid()
-      || OB_INVALID_ID == table_id || async_snapshot <= 0
+  if (OB_UNLIKELY(!ls_id.is_valid() || !read_info.is_valid()
+      || async_snapshot <= 0 || INT64_MAX == async_snapshot
       || base_snapshot < 0 || base_snapshot > async_snapshot)) {
     ret = OB_INVALID_ARGUMENT;
-    LOG_WARN("invalid argument", K(ret), K(ls_id), K(delete_log_tablet_id), K(table_id),
+    LOG_WARN("invalid argument", K(ret), K(ls_id), K(read_info),
         K(async_snapshot), K(base_snapshot));
   } else if (OB_FAIL(cache.get_bitmap(cache_key, cache_handle))) {
     if (OB_UNLIKELY(OB_ENTRY_NOT_EXIST != ret)) {
@@ -295,9 +296,8 @@ int ObDeletionBitmapProvider::get_or_build_bitmap(
     } else {
       ret = OB_SUCCESS;
       common::ObRoaringBitmap *bitmap = nullptr;
-      if (OB_FAIL(scan_and_build_bitmap(ls_id, delete_log_tablet_id,
-                                         table_id, async_snapshot,
-                                         allocator, bitmap, base_snapshot))) {
+      if (OB_FAIL(scan_and_build_bitmap(ls_id, async_snapshot,
+          allocator, bitmap, base_snapshot, read_info))) {
         LOG_WARN("failed to scan and build bitmap", K(ret), K(ls_id), K(delete_log_tablet_id));
       } else if (OB_FAIL(handle.init_from_bitmap(allocator, bitmap))) {
         LOG_WARN("failed to init handle from bitmap", K(ret));
@@ -439,12 +439,11 @@ int ObDeletionBitmapProvider::get_or_build_bitmap(
 
 int ObDeletionBitmapProvider::scan_and_build_bitmap(
     const share::ObLSID &ls_id,
-    const common::ObTabletID &delete_log_tablet_id,
-    const uint64_t table_id,
     const int64_t async_snapshot,
     common::ObIAllocator &allocator,
     common::ObRoaringBitmap *&bitmap,
-    const int64_t base_snapshot)
+    const int64_t base_snapshot,
+    const ObAsyncDeleteReadInfo &read_info)
 {
   int ret = OB_SUCCESS;
   bitmap = nullptr;
@@ -454,9 +453,8 @@ int ObDeletionBitmapProvider::scan_and_build_bitmap(
     LOG_WARN("failed to allocate roaring bitmap", K(ret));
   } else {
     ObDeletionRowIter row_iter;
-    if (OB_FAIL(row_iter.init(ls_id, delete_log_tablet_id, table_id,
-        async_snapshot, allocator, base_snapshot))) {
-      LOG_WARN("failed to init deletion row iter", K(ret), K(ls_id), K(delete_log_tablet_id));
+    if (OB_FAIL(row_iter.init(ls_id, async_snapshot, allocator, base_snapshot, read_info))) {
+      LOG_WARN("failed to init deletion row iter", K(ret), K(ls_id), K(read_info));
     } else {
       while (OB_SUCC(ret) && !row_iter.is_end()) {
         if (OB_FAIL(bm->value_add(static_cast<uint64_t>(row_iter.get_current_doc_id())))) {
