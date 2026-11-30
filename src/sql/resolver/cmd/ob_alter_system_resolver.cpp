@@ -20,6 +20,7 @@
 #include "sql/resolver/cmd/ob_variable_set_stmt.h"
 #include "sql/resolver/cmd/ob_backup_clean_resolver.h"
 #include "observer/ob_server.h"
+#include "share/catalog/ob_unified_catalog.h"
 #include "share/backup/ob_backup_config.h"
 #include "observer/mysql/ob_query_response_time.h"
 #include "share/restore/ob_import_util.h"
@@ -2671,6 +2672,7 @@ static int alter_system_set_reset_constraint_check_and_add_item_mysql_mode(obrpc
   int ret = OB_SUCCESS;
   bool is_backup_config = false;
   bool can_set_trace_control_info = false;
+  const bool is_sync_token = 0 == STRCASECMP(item.name_.ptr(), ObUnifiedCatalog::ADMIN_TOKEN_PARAMETER);
   share::ObBackupConfigChecker backup_config_checker;
   if (OB_ISNULL(session_info)) {
     ret = OB_INVALID_ARGUMENT;
@@ -2699,6 +2701,14 @@ static int alter_system_set_reset_constraint_check_and_add_item_mysql_mode(obrpc
 #endif
 
   if (OB_FAIL(ret)) {
+  } else if (is_sync_token && !is_user_tenant(item.exec_tenant_id_)) {
+    ret = OB_NOT_SUPPORTED;
+    LOG_USER_ERROR(OB_NOT_SUPPORTED, "setting unified_catalog_admin_token outside the target MySQL user tenant");
+    LOG_WARN("Unified Catalog sync token requires a user tenant", K(ret), K(item.exec_tenant_id_));
+  } else if (is_sync_token && !item.value_.is_empty()
+             && OB_FAIL(ObUnifiedCatalog::encrypt_sync_token(item.exec_tenant_id_, item.value_.str(),
+                                                             item.value_.ptr(), item.value_.capacity()))) {
+    LOG_WARN("failed to encrypt Unified Catalog sync token for ALTER SYSTEM", K(ret), K(item.exec_tenant_id_));
   } else if (OB_FAIL(rpc_arg.items_.push_back(item))) {
     LOG_WARN("add config item failed", K(ret), K(item));
   } else if (0 == STRCMP(item.name_.ptr(), Ob_STR_BACKUP_REGION)) {
@@ -2828,6 +2838,10 @@ static int alter_system_set_reset_constraint_check_and_add_item_oracle_mode(obrp
 #endif
 
   if (OB_FAIL(ret)) {
+  } else if (0 == STRCASECMP(item.name_.ptr(), ObUnifiedCatalog::ADMIN_TOKEN_PARAMETER)) {
+    ret = OB_NOT_SUPPORTED;
+    LOG_USER_ERROR(OB_NOT_SUPPORTED, "unified_catalog_admin_token in Oracle mode");
+    LOG_WARN("Unified Catalog sync token is unsupported in Oracle mode", K(ret), K(tenant_id));
   } else if (OB_FAIL(set_reset_check_param_valid_oracle_mode(
           tenant_id,
           ObString(item.name_.size(), item.name_.ptr()),

@@ -71,6 +71,11 @@ public:
   static int get_session_token(const sql::ObBasicSessionInfo &session,
                                common::ObIAllocator &allocator,
                                common::ObString &access_token);
+  static constexpr const char *ADMIN_TOKEN_PARAMETER = "unified_catalog_admin_token";
+  static int encrypt_sync_token(const uint64_t tenant_id, const common::ObString &token,
+                                char *encoded, const int64_t capacity);
+  static int get_sync_token(const uint64_t tenant_id, common::ObIAllocator &allocator,
+                            common::ObString &access_token);
   static int catalog_exists(const uint64_t tenant_id,
                             const common::ObString &access_token,
                             const common::ObString &catalog_name,

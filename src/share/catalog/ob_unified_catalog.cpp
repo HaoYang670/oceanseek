@@ -10,12 +10,14 @@
 
 #include "lib/allocator/page_arena.h"
 #include "lib/container/ob_iarray.h"
+#include "lib/utility/ob_print_utils.h"
 #include "observer/omt/ob_tenant_config_mgr.h"
 #include "share/catalog/ob_unified_catalog_config.h"
 #include "sql/session/ob_basic_session_info.h"
 #include "share/catalog/ob_unified_catalog_client.h"
 #include "share/catalog/ob_unified_catalog_schema_codec.h"
 #include "share/config/ob_server_config.h"
+#include "share/ob_encryption_util.h"
 #include "share/schema/ob_table_schema.h"
 
 namespace oceanbase
@@ -93,6 +95,86 @@ int ObUnifiedCatalog::get_session_token(const sql::ObBasicSessionInfo &session,
     LOG_WARN("Unified Catalog session token is not set", K(ret));
   } else if (OB_FAIL(ob_write_string(allocator, session_token, access_token))) {
     LOG_WARN("failed to copy Unified Catalog session token", K(ret));
+  }
+  return ret;
+}
+
+int ObUnifiedCatalog::encrypt_sync_token(const uint64_t tenant_id, const ObString &token,
+                                        char *encoded, const int64_t capacity)
+{
+  int ret = OB_SUCCESS;
+#ifdef OB_BUILD_TDE_SECURITY
+  ObArenaAllocator allocator("UnifiedCatalog", OB_MALLOC_NORMAL_BLOCK_SIZE, tenant_id);
+  const int64_t buf_len = ObEncryptionUtil::sys_encrypted_length(token.length());
+  char *cipher = nullptr;
+  int64_t cipher_len = 0;
+  if (buf_len * 2 + 1 > capacity) {
+    ret = OB_BUF_NOT_ENOUGH;
+    LOG_WARN("Unified Catalog sync token exceeds parameter capacity", K(ret), K(tenant_id));
+  } else if (OB_ISNULL(cipher = static_cast<char *>(allocator.alloc(buf_len)))) {
+    ret = OB_ALLOCATE_MEMORY_FAILED;
+    LOG_WARN("failed to allocate Unified Catalog token buffer", K(ret), K(tenant_id));
+  } else if (OB_FAIL(ObEncryptionUtil::encrypt_sys_data(tenant_id, token.ptr(), token.length(),
+                                                        cipher, buf_len, cipher_len))) {
+    LOG_WARN("failed to encrypt Unified Catalog sync token", K(ret), K(tenant_id));
+  } else if (OB_FAIL(to_hex_cstr(cipher, cipher_len, encoded, capacity))) {
+    LOG_WARN("failed to encode encrypted Unified Catalog sync token", K(ret), K(tenant_id));
+  }
+#else
+  ret = OB_NOT_SUPPORTED;
+  LOG_USER_ERROR(OB_NOT_SUPPORTED, "unified_catalog_admin_token without TDE support");
+  LOG_WARN("Unified Catalog sync token requires encryption support", K(ret), K(tenant_id));
+#endif
+  return ret;
+}
+
+int ObUnifiedCatalog::get_sync_token(const uint64_t tenant_id, ObIAllocator &allocator,
+                                     ObString &access_token)
+{
+  int ret = OB_SUCCESS;
+  ObArenaAllocator tmp_allocator("UnifiedCatalog", OB_MALLOC_NORMAL_BLOCK_SIZE, tenant_id);
+  ObString encoded;
+  access_token.reset();
+  {
+    omt::ObTenantConfigGuard tenant_config(TENANT_CONF(tenant_id));
+    if (!tenant_config.is_valid()) {
+      ret = OB_INVALID_ARGUMENT;
+      LOG_WARN("invalid tenant config for Unified Catalog sync", K(ret), K(tenant_id));
+    } else if (OB_FAIL(tenant_config->unified_catalog_admin_token.deep_copy_value_string(tmp_allocator, encoded))) {
+      LOG_WARN("failed to read encrypted Unified Catalog sync token", K(ret), K(tenant_id));
+    }
+  }
+  if (OB_SUCC(ret)) {
+    if (encoded.empty()) {
+      ret = OB_OP_NOT_ALLOW;
+      LOG_USER_ERROR(OB_OP_NOT_ALLOW, "Unified Catalog sync without unified_catalog_admin_token");
+      LOG_WARN("Unified Catalog sync token is not set", K(ret), K(tenant_id));
+    } else {
+#ifdef OB_BUILD_TDE_SECURITY
+      // Decode the hex snapshot in place before decrypting into the caller's allocator.
+      const int64_t cipher_len = encoded.length() / 2;
+      char *plain = nullptr;
+      int64_t plain_len = 0;
+      if (OB_FAIL(hex_to_cstr(encoded.ptr(), encoded.length(), encoded.ptr(), encoded.length()))) {
+        LOG_WARN("failed to decode encrypted Unified Catalog sync token", K(ret), K(tenant_id));
+      } else if (OB_ISNULL(plain = static_cast<char *>(allocator.alloc(cipher_len)))) {
+        ret = OB_ALLOCATE_MEMORY_FAILED;
+        LOG_WARN("failed to allocate Unified Catalog sync token", K(ret), K(tenant_id));
+      } else if (OB_FAIL(ObEncryptionUtil::decrypt_sys_data(tenant_id, encoded.ptr(), cipher_len,
+                                                            plain, cipher_len, plain_len))) {
+        LOG_WARN("failed to decrypt Unified Catalog sync token", K(ret), K(tenant_id));
+      } else if (plain_len <= 0) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("decrypted Unified Catalog sync token is empty", K(ret), K(tenant_id));
+      } else {
+        access_token.assign_ptr(plain, plain_len);
+      }
+#else
+      ret = OB_NOT_SUPPORTED;
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, "unified_catalog_admin_token without TDE support");
+      LOG_WARN("Unified Catalog sync token requires encryption support", K(ret), K(tenant_id));
+#endif
+    }
   }
   return ret;
 }

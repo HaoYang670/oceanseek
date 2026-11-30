@@ -11,7 +11,6 @@
 #include "lib/utility/ob_tracepoint.h"
 #include "sql/engine/cmd/ob_catalog_sync_helper.h"
 #include "sql/ob_sql_utils.h"
-#include "sql/session/ob_sql_session_info.h"
 #include "share/catalog/ob_catalog_meta_writer.h"
 #include "share/catalog/ob_unified_catalog.h"
 #include "share/ob_rpc_struct.h"
@@ -33,13 +32,11 @@ ObDropTableCatalogSyncOperation::ObDropTableCatalogSyncOperation(
     const uint64_t tenant_id,
     const bool is_unified_catalog,
     const bool is_hms_sync_enabled,
-    const ObSQLSessionInfo &session,
     const uint64_t lookup_session_id,
     const ObIArray<obrpc::ObTableItem> &table_items)
   : tenant_id_(tenant_id),
     is_unified_catalog_(is_unified_catalog),
     is_hms_sync_enabled_(is_hms_sync_enabled),
-    session_(session),
     lookup_session_id_(lookup_session_id),
     table_items_(table_items),
     allocator_("CatalogSync", OB_MALLOC_NORMAL_BLOCK_SIZE, tenant_id),
@@ -168,8 +165,8 @@ int ObDropTableCatalogSyncOperation::prepare(ObCatalogSyncPrepareResult &result)
       target_snapshot_ret_ = ret;
       ret = OB_SUCCESS;
     } else if (!raw_target_.empty()
-               && OB_FAIL(ObUnifiedCatalog::get_session_token(
-                   session_, allocator_, access_token_))) {
+               && OB_FAIL(ObUnifiedCatalog::get_sync_token(
+                   tenant_id_, allocator_, access_token_))) {
       access_token_.reset();
       LOG_WARN("failed to get Unified Catalog token for drop table sync",
                KR(ret), K(tenant_id_));
@@ -377,7 +374,6 @@ int ObDropTableCatalogSyncOperation::complete_hms(const char *stage,
 }
 
 int ObCatalogSync::get_drop_table_operator(
-    const ObSQLSessionInfo &session,
     const obrpc::ObDropTableArg &drop_table_arg,
     ObCatalogSyncOperationHandle &handle)
 {
@@ -404,7 +400,6 @@ int ObCatalogSync::get_drop_table_operator(
                                              tenant_id,
                                              is_unified_catalog,
                                              is_hms_sync_enabled,
-                                             session,
                                              USER_TABLE == drop_table_arg.table_type_
                                                  ? drop_table_arg.session_id_
                                                  : 0,

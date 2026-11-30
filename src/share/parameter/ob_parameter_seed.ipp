@@ -3026,6 +3026,9 @@ DEF_STR_WITH_CHECKER(unified_catalog_config, OB_TENANT_PARAMETER, "",
                      "Unified Catalog connection settings as JSON with endpoint and realm. "
                      "Empty disables Unified Catalog.",
                      ObParameterAttr(Section::OBSERVER, Source::DEFAULT, EditLevel::DYNAMIC_EFFECTIVE));
+DEF_STR(unified_catalog_admin_token, OB_TENANT_PARAMETER, "",
+        "Bearer token for automatic Unified Catalog synchronization. Stored encrypted.",
+        ObParameterAttr(Section::OBSERVER, Source::DEFAULT, EditLevel::DYNAMIC_EFFECTIVE));
 DEF_CAP(_parquet_row_group_prebuffer_size, OB_CLUSTER_PARAMETER, "0M", "[0M,)",
         "the parquet prefetch maximum row group size. Range: [0, +∞)",
         ObParameterAttr(Section::SSTABLE, Source::DEFAULT, EditLevel::DYNAMIC_EFFECTIVE));

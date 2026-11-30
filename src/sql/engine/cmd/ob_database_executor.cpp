@@ -370,8 +370,8 @@ int ObCreateDatabaseExecutor::execute(ObExecContext &ctx, ObCreateDatabaseStmt &
   bool local_ddl_attempted = false;
   bool local_ddl_rejected_existing = false;
   if (is_unified_catalog && OB_NOT_NULL(session)
-      && OB_FAIL(ObUnifiedCatalog::get_session_token(
-          *session, ctx.get_allocator(), catalog_sync_access_token))) {
+      && OB_FAIL(ObUnifiedCatalog::get_sync_token(
+          tenant_id, ctx.get_allocator(), catalog_sync_access_token))) {
     SQL_ENG_LOG(WARN, "failed to capture Unified Catalog token for create database",
                 K(ret), K(tenant_id));
   } else if (OB_FAIL(catalog_sync.get_create_database_operator(
@@ -695,8 +695,8 @@ int ObDropDatabaseExecutor::execute(ObExecContext &ctx, ObDropDatabaseStmt &stmt
   bool local_ddl_attempted = false;
   bool catalog_sync_complete_called = false;
   if (OB_NOT_NULL(session) && is_unified_catalog
-      && OB_FAIL(ObUnifiedCatalog::get_session_token(
-          *session, ctx.get_allocator(), catalog_sync_access_token))) {
+      && OB_FAIL(ObUnifiedCatalog::get_sync_token(
+          tenant_id, ctx.get_allocator(), catalog_sync_access_token))) {
     SQL_ENG_LOG(WARN, "failed to capture Unified Catalog token for drop database",
                 K(ret), K(tenant_id));
   } else if (OB_FAIL(stmt.get_first_stmt(first_stmt))) {

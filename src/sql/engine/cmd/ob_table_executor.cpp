@@ -392,8 +392,8 @@ int ObCreateTableExecutor::execute_ctas(ObExecContext &ctx,
     LOG_WARN("session is null before Unified Catalog create table as select sync",
              KR(ret), K(catalog_sync_tenant_id));
   } else if (catalog_sync_unified_catalog
-             && OB_FAIL(ObUnifiedCatalog::get_session_token(
-                 *my_session, ctx.get_allocator(), catalog_sync_access_token))) {
+             && OB_FAIL(ObUnifiedCatalog::get_sync_token(
+                 catalog_sync_tenant_id, ctx.get_allocator(), catalog_sync_access_token))) {
     LOG_WARN("failed to capture Unified Catalog token for create table as select",
              KR(ret), K(catalog_sync_tenant_id));
   } else if (OB_FAIL(catalog_sync.get_create_table_as_select_operator(
@@ -733,8 +733,8 @@ int ObCreateTableExecutor::execute(ObExecContext &ctx, ObCreateTableStmt &stmt)
   if (table_schema.is_user_table()
       && catalog_sync_unified_catalog
       && OB_NOT_NULL(my_session)
-      && OB_FAIL(ObUnifiedCatalog::get_session_token(
-          *my_session, ctx.get_allocator(), catalog_sync_access_token))) {
+      && OB_FAIL(ObUnifiedCatalog::get_sync_token(
+          tenant_id, ctx.get_allocator(), catalog_sync_access_token))) {
     LOG_WARN("failed to capture Unified Catalog token for create table",
              KR(ret), K(tenant_id));
   } else if (OB_ISNULL(my_session)) {
@@ -1409,8 +1409,8 @@ int ObAlterTableExecutor::execute(ObExecContext &ctx, ObAlterTableStmt &stmt)
     LOG_WARN("session is null before Unified Catalog alter table sync",
              KR(ret), K(tenant_id));
   } else if (catalog_sync_precheck_result.need_access_token()
-             && OB_FAIL(ObUnifiedCatalog::get_session_token(
-                 *catalog_sync_session, ctx.get_allocator(), catalog_sync_access_token))) {
+             && OB_FAIL(ObUnifiedCatalog::get_sync_token(
+                 tenant_id, ctx.get_allocator(), catalog_sync_access_token))) {
     LOG_WARN("failed to capture Unified Catalog token for alter table",
              KR(ret), K(tenant_id));
   } else if (OB_FAIL(catalog_sync.get_alter_table_operator(
@@ -2565,7 +2565,7 @@ int ObDropTableExecutor::execute(ObExecContext &ctx, ObDropTableStmt &stmt)
     } else if (FALSE_IT(tmp_arg.compat_mode_ = ORACLE_MODE == my_session->get_compatibility_mode() ?
         lib::Worker::CompatMode::ORACLE : lib::Worker::CompatMode::MYSQL)) {
     } else if (OB_FAIL(catalog_sync.get_drop_table_operator(
-                   *my_session, drop_table_arg, catalog_sync_operation))) {
+                   drop_table_arg, catalog_sync_operation))) {
       LOG_WARN("failed to get drop table catalog sync operation",
                KR(ret), K(tenant_id), K(catalog_sync_unified_catalog));
     } else {
@@ -2729,8 +2729,8 @@ int ObRenameTableExecutor::execute(ObExecContext &ctx, ObRenameTableStmt &stmt)
     LOG_WARN("session is null before Unified Catalog rename table sync",
              KR(ret), K(tenant_id));
   } else if (catalog_sync_precheck_result.need_access_token()
-             && OB_FAIL(ObUnifiedCatalog::get_session_token(
-                 *catalog_sync_session, ctx.get_allocator(), catalog_sync_access_token))) {
+             && OB_FAIL(ObUnifiedCatalog::get_sync_token(
+                 tenant_id, ctx.get_allocator(), catalog_sync_access_token))) {
     LOG_WARN("failed to capture Unified Catalog token for rename table",
              KR(ret), K(tenant_id));
   } else if (OB_FAIL(catalog_sync.get_rename_table_operator(
@@ -3108,8 +3108,8 @@ int ObCreateTableLikeExecutor::execute(ObExecContext &ctx, ObCreateTableLikeStmt
     LOG_WARN("session is null before Unified Catalog create table like sync",
              KR(ret), K(create_table_like_arg.tenant_id_));
   } else if (is_unified_catalog
-             && OB_FAIL(ObUnifiedCatalog::get_session_token(
-                 *my_session, ctx.get_allocator(), catalog_sync_access_token))) {
+             && OB_FAIL(ObUnifiedCatalog::get_sync_token(
+                 create_table_like_arg.tenant_id_, ctx.get_allocator(), catalog_sync_access_token))) {
     LOG_WARN("failed to capture Unified Catalog token for create table like",
              KR(ret), K(create_table_like_arg.tenant_id_));
   } else if (OB_FAIL(catalog_sync.get_create_table_like_operator(
@@ -3213,8 +3213,8 @@ int ObForkTableExecutor::execute(ObExecContext &ctx, ObForkTableStmt &stmt)
     LOG_WARN("session is null before Unified Catalog fork table sync",
              KR(ret), K(tenant_id), K(fork_table_arg));
   } else if (catalog_sync_unified_catalog
-             && OB_FAIL(ObUnifiedCatalog::get_session_token(
-                 *my_session, ctx.get_allocator(), catalog_sync_access_token))) {
+             && OB_FAIL(ObUnifiedCatalog::get_sync_token(
+                 tenant_id, ctx.get_allocator(), catalog_sync_access_token))) {
     LOG_WARN("failed to capture Unified Catalog token for fork table",
              KR(ret), K(tenant_id), K(fork_table_arg));
   } else if (OB_FAIL(catalog_sync.get_fork_table_operator(

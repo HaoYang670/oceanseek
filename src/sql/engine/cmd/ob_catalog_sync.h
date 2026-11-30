@@ -191,8 +191,7 @@ public:
                                  const common::ObString &access_token,
                                  const obrpc::ObDropDatabaseArg &drop_database_arg,
                                  ObCatalogSyncOperationHandle &handle);
-  int get_drop_table_operator(const ObSQLSessionInfo &session,
-                              const obrpc::ObDropTableArg &drop_table_arg,
+  int get_drop_table_operator(const obrpc::ObDropTableArg &drop_table_arg,
                               ObCatalogSyncOperationHandle &handle);
 
 private:
