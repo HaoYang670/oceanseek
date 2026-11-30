@@ -414,7 +414,6 @@ int maintain_async_index_refresh_info(
 int lock_async_index_refresh_for_drop(
     const uint64_t tenant_id,
     const common::ObIArray<common::ObTabletID> &index_tablet_ids,
-    const int64_t lock_timeout_us,
     common::ObMySQLTransaction &trans);
 
 } // namespace storage

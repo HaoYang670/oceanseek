@@ -7204,15 +7204,27 @@ static int lock_async_index_refresh_for_drop_(
     }
   }
   if (OB_SUCC(ret)) {
-    // Get the timeout for the fence.
-    const int64_t timeout_us = THIS_WORKER.is_timeout_ts_valid()
-        ? THIS_WORKER.get_timeout_remain() : GCONF.rpc_timeout;
     // Hold the fences in the same transaction as the following table locks.
     if (OB_FAIL(storage::lock_async_index_refresh_for_drop(
-            tenant_id, index_tablet_ids, timeout_us, trans))) {
+            tenant_id, index_tablet_ids, trans))) {
       LOG_WARN("failed to fence async index refresh for drop", K(ret),
                K(data_table_schema.get_table_id()), K(index_tablet_ids));
     }
+  }
+  return ret;
+}
+
+// Acquire refresh locks on the physical index's own tablets before dropping it.
+static int lock_async_index_refresh_for_drop_index_(
+    const ObTableSchema &index_schema, ObMySQLTransaction &trans)
+{
+  int ret = OB_SUCCESS;
+  ObSEArray<ObTabletID, 8> index_tablet_ids;
+  if (OB_FAIL(index_schema.get_tablet_ids(index_tablet_ids))) {
+    LOG_WARN("failed to collect tablets for drop index", KR(ret), K(index_schema.get_table_id()));
+  } else if (OB_FAIL(storage::lock_async_index_refresh_for_drop(
+                 index_schema.get_tenant_id(), index_tablet_ids, trans))) {
+    LOG_WARN("failed to fence refresh for drop index", KR(ret), K(index_schema.get_table_id()), K(index_tablet_ids));
   }
   return ret;
 }
@@ -30554,6 +30566,10 @@ int ObDDLService::drop_table(const ObDropTableArg &drop_table_arg, const obrpc::
                    && OB_FAIL(lock_async_index_refresh_for_drop_(
                        schema_guard, *table_schema, trans))) {
           LOG_WARN("fail to lock async index refresh for drop", KR(ret), KPC(table_schema));
+        } else if (USER_INDEX == drop_table_arg.table_type_
+                   && share::schema::is_async_index_refresh_target(table_schema->get_index_type())
+                   && OB_FAIL(lock_async_index_refresh_for_drop_index_(*table_schema, trans))) {
+          LOG_WARN("fail to lock async index refresh for drop index", KR(ret), KPC(table_schema));
         } else if (OB_FAIL(lock_table(trans, *table_schema))) {
           LOG_WARN("fail to lock_table", KR(ret), KPC(table_schema));
         } else if (table_schema->is_materialized_view()) {

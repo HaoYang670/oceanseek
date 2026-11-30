@@ -102,50 +102,64 @@ int get_async_index_refresh_tablet(
 int lock_async_index_refresh_for_drop(
     const uint64_t tenant_id,
     const common::ObIArray<common::ObTabletID> &index_tablet_ids,
-    const int64_t lock_timeout_us,
     common::ObMySQLTransaction &trans)
 {
   int ret = OB_SUCCESS;
   observer::ObInnerSQLConnection *conn = nullptr;
   ObSEArray<ObTabletID, 8> sorted_tablet_ids;
   transaction::tablelock::ObLockObjsRequest lock_arg;
-  // Copy and sort the ids so concurrent DROP operations acquire multiple
-  // refresh fences in the same tablet order.
-  if (OB_FAIL(sorted_tablet_ids.assign(index_tablet_ids))) {
+  ObTimeoutCtx ctx;
+  if (index_tablet_ids.empty()) {
+    // Nothing to fence.
+  } else if (OB_FAIL(ObShareUtil::set_default_timeout_ctx(ctx, GCONF.rpc_timeout))) {
+    LOG_WARN("failed to set timeout ctx for async index refresh fence", K(ret), K(tenant_id));
+  } else if (OB_FAIL(sorted_tablet_ids.assign(index_tablet_ids))) {
     LOG_WARN("failed to collect async index tablet ids", K(ret), K(index_tablet_ids));
   } else {
+    // Copy and sort the ids so concurrent DROP operations acquire multiple
+    // refresh fences in the same tablet order.
     lib::ob_sort(sorted_tablet_ids.begin(), sorted_tablet_ids.end());
-  }
-  lock_arg.lock_mode_ = transaction::tablelock::EXCLUSIVE;
-  lock_arg.op_type_ = transaction::tablelock::ObTableLockOpType::IN_TRANS_COMMON_LOCK;
-  lock_arg.timeout_us_ = lock_timeout_us;
-  lock_arg.lock_priority_ = transaction::tablelock::ObTableLockPriority::HIGH1;
-  lock_arg.force_use_priority_ = true;
-  // Skip duplicate tablet ids and collect all refresh fences into one request.
-  for (int64_t i = 0; OB_SUCC(ret) && i < sorted_tablet_ids.count(); ++i) {
-    const ObTabletID &tablet_id = sorted_tablet_ids.at(i);
-    if (i > 0 && tablet_id == sorted_tablet_ids.at(i - 1)) {
-      continue;
+    lock_arg.lock_mode_ = transaction::tablelock::EXCLUSIVE;
+    lock_arg.op_type_ = transaction::tablelock::ObTableLockOpType::IN_TRANS_COMMON_LOCK;
+    lock_arg.lock_priority_ = transaction::tablelock::ObTableLockPriority::HIGH1;
+    lock_arg.force_use_priority_ = true;
+    // Skip duplicate tablet ids and collect all refresh fences into one request.
+    for (int64_t i = 0; OB_SUCC(ret) && i < sorted_tablet_ids.count(); ++i) {
+      const ObTabletID &tablet_id = sorted_tablet_ids.at(i);
+      if (i > 0 && tablet_id == sorted_tablet_ids.at(i - 1)) {
+        continue;
+      }
+      transaction::tablelock::ObLockID lock_id;
+      if (OB_FAIL(lock_id.set(
+              transaction::tablelock::ObLockOBJType::OBJ_TYPE_ASYNC_INDEX_REFRESH,
+              tablet_id.id()))) {
+        LOG_WARN("failed to build async index refresh lock id", K(ret), K(tablet_id));
+      } else if (OB_FAIL(lock_arg.objs_.push_back(lock_id))) {
+        LOG_WARN("failed to collect async index refresh lock id", K(ret), K(lock_id));
+      }
     }
-    transaction::tablelock::ObLockID lock_id;
-    if (OB_FAIL(lock_id.set(
-            transaction::tablelock::ObLockOBJType::OBJ_TYPE_ASYNC_INDEX_REFRESH,
-            tablet_id.id()))) {
-      LOG_WARN("failed to build async index refresh lock id", K(ret), K(tablet_id));
-    } else if (OB_FAIL(lock_arg.objs_.push_back(lock_id))) {
-      LOG_WARN("failed to collect async index refresh lock id", K(ret), K(lock_id));
-    }
-  }
-  // Acquire every fence through one table-lock request so priority registration
-  // and timeout accounting cover the complete tablet set as one batch.
-  if (OB_SUCC(ret) && !lock_arg.objs_.empty()) {
-    if (OB_ISNULL(conn = static_cast<observer::ObInnerSQLConnection *>(trans.get_connection()))) {
-      ret = OB_ERR_UNEXPECTED;
-      LOG_WARN("connection is null", K(ret), K(tenant_id));
-    } else if (OB_FAIL(transaction::tablelock::ObInnerConnectionLockUtil::lock_obj(
-                   tenant_id, lock_arg, conn))) {
-      LOG_WARN("failed to fence async index refresh for drop", K(ret), K(tenant_id),
-               K(lock_arg), K(lock_timeout_us));
+    // Acquire every fence through one table-lock request so priority registration
+    // and timeout accounting cover the complete tablet set as one batch.
+    if (OB_SUCC(ret) && !lock_arg.objs_.empty()) {
+      // Sample remaining time against the same absolute deadline right before locking.
+      // ObTableLockService treats timeout_us=0 as try-lock with DEFAULT_TIMEOUT_US,
+      // so reject non-positive remaining timeouts before issuing the lock request.
+      const int64_t lock_timeout_us = ctx.get_timeout();
+      if (OB_UNLIKELY(lock_timeout_us <= 0)) {
+        ret = OB_TIMEOUT;
+        LOG_WARN("async index refresh fence lock timeout", K(ret), K(tenant_id),
+                 K(lock_timeout_us));
+      } else if (OB_ISNULL(conn = static_cast<observer::ObInnerSQLConnection *>(trans.get_connection()))) {
+        ret = OB_ERR_UNEXPECTED;
+        LOG_WARN("connection is null", K(ret), K(tenant_id));
+      } else {
+        lock_arg.timeout_us_ = lock_timeout_us;
+        if (OB_FAIL(transaction::tablelock::ObInnerConnectionLockUtil::lock_obj(
+                tenant_id, lock_arg, conn))) {
+          LOG_WARN("failed to fence async index refresh for drop", K(ret), K(tenant_id),
+                   K(lock_arg), K(lock_timeout_us));
+        }
+      }
     }
   }
   return ret;

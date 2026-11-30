@@ -196,12 +196,9 @@ int ObDropTableHelper::lock_async_index_refresh_for_drop_()
     }
   }
   if (OB_SUCC(ret) && !index_tablet_ids.empty()) {
-    // Get the timeout for acquiring the refresh fences.
-    const int64_t timeout_us = THIS_WORKER.is_timeout_ts_valid()
-        ? THIS_WORKER.get_timeout_remain() : GCONF.rpc_timeout;
     // The shared helper sorts and deduplicates the collected tablet ids.
     if (OB_FAIL(storage::lock_async_index_refresh_for_drop(
-            tenant_id_, index_tablet_ids, timeout_us, get_trans_()))) {
+            tenant_id_, index_tablet_ids, get_trans_()))) {
       LOG_WARN("fail to fence async index refresh for drop", KR(ret),
                K_(tenant_id), K(index_tablet_ids));
     }
