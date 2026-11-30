@@ -429,7 +429,6 @@ int ObMigrationStatusHelper::check_ls_transfer_tablet_(
   ObLSPersistentState ls_status;
   bool need_check_allow_gc = true;
   bool need_wait_dest_ls_replay = false;
-  ObLSRestoreStatus restore_status;
   if (!ls_id.is_valid()) {
     ret = OB_INVALID_ARGUMENT;
     LOG_WARN("ls id is invalid", K(ret), K(ls_id));
@@ -450,11 +449,6 @@ int ObMigrationStatusHelper::check_ls_transfer_tablet_(
     //do nothing
   }  else if (!ObReplicaTypeCheck::is_replica_with_ssstore(ls->get_ls_meta().get_replica_type())) {
     //do nothing
-  } else if (OB_FAIL(ls->get_restore_status(restore_status))) {
-    LOG_WARN("failed to get restore status", K(ret), KPC(ls));
-  } else if (restore_status.is_in_restoring_or_failed()) {
-    allow_gc = true;
-    LOG_INFO("ls ls in restore status, allow gc", K(ret), K(restore_status), K(ls_id));
   } else if (OB_FAIL(check_transfer_dest_ls_(ls_id, allow_gc))) {
     LOG_WARN("failed to check transfer dest ls", K(ret), K(ls_id));
   }
@@ -566,6 +560,8 @@ int ObMigrationStatusHelper::check_transfer_dest_tablets_(
       const ObTabletID &tablet_id = transfer_meta_info.tablet_id_array_.at(i);
       if (OB_FAIL(check_transfer_dest_tablet_for_ls_gc(&dest_ls, tablet_id, allow_gc))) {
         LOG_WARN("failed to check transfer dest tablet for ls gc", K(ret), K(dest_ls), K(tablet_id));
+      } else if (!allow_gc) {
+        break;
       }
     }
   }
@@ -975,8 +971,8 @@ int ObMigrationStatusHelper::check_ls_transfer_tablet_v1_(
   } else if (OB_FAIL(ls->get_restore_status(restore_status))) {
     LOG_WARN("failed to get restore status", K(ret), KPC(ls));
   } else if (restore_status.is_in_restoring()) {
-    allow_gc = true;
-    LOG_INFO("ls ls in restore status, allow gc", K(ret), K(restore_status), K(ls_id));
+    // During restore, use the LS meta dependency check without waiting for old source LS replay.
+    allow_gc = allow_gc_v2;
   } else if (OB_FAIL(check_ls_with_transfer_task_v1_(*ls, allow_gc_v2, need_check_allow_gc, need_wait_dest_ls_replay))) {
     LOG_WARN("failed to check ls with transfer task", K(ret), KPC(ls));
   } else if (!need_check_allow_gc) {
