@@ -332,7 +332,7 @@ private:
   int apply_ivf_partition_path_(const ObIvfPathDecision &decision);
   int evaluate_async_ivf_partition_path();
   int refresh_bruteforce_fallback_threshold(int64_t partition_row_count);
-  void update_go_brute_force_after_pre_filter();
+  int update_go_brute_force_after_pre_filter();
   void update_async_ivf_go_brute_force_after_pre_filter(int64_t allowed_count);
   void switch_to_pre_filter();
   void switch_to_post_filter();

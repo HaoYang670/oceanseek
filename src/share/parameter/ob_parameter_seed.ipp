@@ -1086,6 +1086,14 @@ DEF_BOOL(_enable_hybrid_search_plan_cache, OB_TENANT_PARAMETER, "False",
          "without reusing or adding cached plans. "
          "This parameter does not affect plan caching for ordinary SQL queries.",
          ObParameterAttr(Section::OBSERVER, Source::DEFAULT, EditLevel::DYNAMIC_EFFECTIVE));
+DEF_BOOL(_enable_hnsw_optimized_filter_strategy, OB_TENANT_PARAMETER, "False",
+         "Specifies whether to enable query routing optimization for HNSW, HNSW_SQ, and HNSW_BQ indexes "
+         "in SQL vector queries and HYBRID_SEARCH queries. When set to True, eligible queries use cost-based "
+         "selection between brute-force search and graph search within pre-filtering. HYBRID_SEARCH queries "
+         "also use optimized routing between pre-filtering and post-filtering. SQL vector queries retain "
+         "their existing pre/post-filter routing and adaptive switching rules. When set to False, the original "
+         "routing rules are used. This parameter does not affect routing for other index types.",
+         ObParameterAttr(Section::OBSERVER, Source::DEFAULT, EditLevel::DYNAMIC_EFFECTIVE));
 DEF_BOOL(_enable_hybrid_search_parallel_execution, OB_TENANT_PARAMETER, "True",
          "specifies whether to enable parallel execution for hybrid search queries, "
          "including multi-path parallelism and intra-query-path range parallelism. "

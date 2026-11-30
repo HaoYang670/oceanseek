@@ -397,6 +397,8 @@ SQL_MONITOR_STATNAME_DEF(HS_SORT_LOOKUP_SCAN_ROWS, metric::Unit::INT, "sort look
 SQL_MONITOR_STATNAME_DEF(HS_SORT_BOTTOM_GROUPS, metric::Unit::INT, "sort bottom async segment groups", "async segment groups where the current TopN bottom is checked", M_SUM, metric::Level::STANDARD)
 SQL_MONITOR_STATNAME_DEF(HS_SORT_BOTTOM_BLOCKED, metric::Unit::INT, "sort bottom blocked subtrees", "subtrees skipped because their input is read, shared, or unsupported", M_SUM, metric::Level::STANDARD)
 SQL_MONITOR_STATNAME_DEF(HS_SORT_BOTTOM_RANGE_UNCHANGED, metric::Unit::INT, "sort bottom range unchanged", "visited scalar leaves for which the bound is inapplicable or already weaker", M_SUM, metric::Level::STANDARD)
+SQL_MONITOR_STATNAME_DEF(HS_VEC_GRAPH_EST_COST, metric::Unit::INT, "vec graph est cost", "estimated graph search cost after pre-filtering in brute-force coarse-work units, including cost correction and reranking, rounded down", M_FIRST_VAL, metric::Level::STANDARD)
+SQL_MONITOR_STATNAME_DEF(HS_VEC_BRUTE_EST_COST, metric::Unit::INT, "vec brute est cost", "estimated brute-force search cost after pre-filtering in brute-force coarse-work units, including reranking, before routing margin, rounded down", M_FIRST_VAL, metric::Level::STANDARD)
 SQL_MONITOR_STATNAME_DEF(MONITOR_STATNAME_END, metric::Unit::INVALID, "monitor end", "monitor stat name end", E_MIN | E_MAX, metric::Level::AD_HOC)
 #endif
 

@@ -440,22 +440,53 @@ int ObDASVecIndexDriverIter::refresh_bruteforce_fallback_threshold(int64_t parti
   return ret;
 }
 
-void ObDASVecIndexDriverIter::update_go_brute_force_after_pre_filter()
+int ObDASVecIndexDriverIter::update_go_brute_force_after_pre_filter()
 {
-  const ObKnnFilterMode knn_filter_mode = OB_NOT_NULL(vec_index_driver_ctdef_)
-      ? vec_index_driver_ctdef_->filter_mode_
-      : ObKnnFilterMode::INVALID_KNN_FILTER_MODE;
-  const int64_t actual_filter_cnt = bitmap_.get_valid_cnt();
-  const bool can_brute_force = actual_filter_cnt <= bruteforce_fallback_threshold_;
-
-  go_brute_force_ = (ObKnnFilterMode::PRE_KNN != knn_filter_mode) && can_brute_force;
-  last_filter_est_row_count_ = actual_filter_cnt;
-  if (OB_NOT_NULL(vec_index_scan_iter_)) {
-    vec_index_scan_iter_->set_vec_index_type(vec_index_type_, vec_idx_try_path_, go_brute_force_);
+  int ret = OB_SUCCESS;
+  const int64_t filter_rows = bitmap_.get_valid_cnt();
+  if (OB_ISNULL(vec_index_driver_ctdef_) || OB_ISNULL(vec_index_scan_iter_)) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("unexpected null pre-filter routing context", K(ret),
+             KP_(vec_index_driver_ctdef), KP_(vec_index_scan_iter));
+  } else {
+    const ObKnnFilterMode mode = vec_index_driver_ctdef_->filter_mode_;
+    const ObVectorIndexQueryParam &param = vec_index_driver_ctdef_->query_param_;
+    if (ObKnnFilterMode::PRE_BRUTE_FORCE == mode) {
+      go_brute_force_ = true;
+    } else if (ObKnnFilterMode::PRE_KNN == mode) {
+      go_brute_force_ = false;
+    } else if (param.is_set_bruteforce_fallback_threshold_ || last_partition_row_count_ <= 0
+        || !ObDasVecScanUtils::is_hnsw_filter_optimization_enabled(vec_index_driver_ctdef_->algorithm_type_)) {
+      go_brute_force_ = filter_rows <= bruteforce_fallback_threshold_;
+    } else {
+      const int64_t topk = limit_param_.limit_ > INT64_MAX - limit_param_.offset_
+          ? INT64_MAX : OB_MAX(limit_param_.limit_ + limit_param_.offset_, 1L);
+      ObDASVecIndexHNSWScanIter *hnsw_iter = static_cast<ObDASVecIndexHNSWScanIter *>(vec_index_scan_iter_);
+      uint64_t ef_search = 0;
+      if (OB_FAIL(hnsw_iter->get_ob_hnsw_ef_search(ef_search))) {
+        LOG_WARN("failed to get ef_search for pre-filter routing", K(ret));
+      } else {
+        int64_t brute_reorder_count = 0;
+        int64_t graph_reorder_count = 0;
+        hnsw_iter->get_pre_filter_reorder_counts(ef_search, topk, brute_reorder_count, graph_reorder_count);
+        const double brute_cost = ObDasVecScanUtils::estimate_brute_cost(
+            vec_index_driver_ctdef_->algorithm_type_, filter_rows, brute_reorder_count);
+        const double graph_cost = ObDasVecScanUtils::estimate_graph_cost(
+            vec_index_driver_ctdef_->algorithm_type_, last_partition_row_count_, filter_rows, topk,
+            static_cast<double>(ef_search), vec_index_driver_ctdef_->vector_index_param_.m_, graph_reorder_count);
+        go_brute_force_ = 0.90 * brute_cost <= graph_cost;
+        SET_METRIC_VAL(common::ObMetricId::HS_VEC_BRUTE_EST_COST, static_cast<uint64_t>(brute_cost));
+        SET_METRIC_VAL(common::ObMetricId::HS_VEC_GRAPH_EST_COST, static_cast<uint64_t>(graph_cost));
+      }
+    }
+    if (OB_SUCC(ret)) {
+      last_filter_est_row_count_ = filter_rows;
+      vec_index_scan_iter_->set_vec_index_type(vec_index_type_, vec_idx_try_path_, go_brute_force_);
+      LOG_TRACE("choose pre-filter search path", K(mode), K_(go_brute_force),
+                K_(bruteforce_fallback_threshold), K(filter_rows));
+    }
   }
-  LOG_TRACE("update go_brute_force by actual pre filter row count",
-            K(knn_filter_mode), K(go_brute_force_), K_(bruteforce_fallback_threshold),
-            K(actual_filter_cnt), K(bitmap_.type_));
+  return ret;
 }
 
 int ObDASVecIndexDriverIter::evaluate_async_ivf_partition_path()
@@ -738,13 +769,27 @@ int ObDASVecIndexDriverIter::evaluate_partition_path()
       bool new_bf = false;
       if (OB_FAIL(refresh_bruteforce_fallback_threshold(partition_row_count))) {
         LOG_WARN("failed to refresh bruteforce fallback threshold", K(ret));
-      } else if (p_cost.cost() <= bruteforce_fallback_threshold_) {
+      }
+      if (partition_row_count <= 0) {
         new_type = ObVecIndexType::VEC_INDEX_PRE;
         new_bf = true;
-      } else if (partition_row_count > 0
-                 && static_cast<double>(p_cost.cost()) / static_cast<double>(partition_row_count)
-                        <= ObVecIdxExtraInfo::get_pre_filter_threshold(vec_index_driver_ctdef_->query_param_)) {
-        new_type = ObVecIndexType::VEC_INDEX_PRE;
+      } else {
+        const double selectivity = static_cast<double>(p_cost.cost()) / partition_row_count;
+        const int64_t topk = limit_param_.limit_ > INT64_MAX - limit_param_.offset_
+              ? INT64_MAX : OB_MAX(limit_param_.limit_ + limit_param_.offset_, 1L);
+        const bool is_hnsw_filter_optimization_enabled = ObDasVecScanUtils::is_hnsw_filter_optimization_enabled(vec_index_driver_ctdef_->algorithm_type_);
+        double pre_filter_threshold = ObVecIdxExtraInfo::get_pre_filter_threshold(vec_index_driver_ctdef_->query_param_);
+        if (is_hnsw_filter_optimization_enabled && !vec_index_driver_ctdef_->query_param_.is_set_pre_filter_threshold_) {
+          pre_filter_threshold = ObDasVecScanUtils::get_hybrid_pre_filter_threshold(
+                  vec_index_driver_ctdef_->algorithm_type_, partition_row_count, topk);
+        }
+        if ((!is_hnsw_filter_optimization_enabled || vec_index_driver_ctdef_->query_param_.is_set_bruteforce_fallback_threshold_)
+            && p_cost.cost() <= bruteforce_fallback_threshold_) {
+          new_type = ObVecIndexType::VEC_INDEX_PRE;
+          new_bf = true;
+        } else if (selectivity <= pre_filter_threshold) {
+          new_type = ObVecIndexType::VEC_INDEX_PRE;
+        }
       }
 
       const bool choose_pre = ObVecIndexType::VEC_INDEX_PRE == new_type;
@@ -1091,24 +1136,28 @@ int ObDASVecIndexDriverIter::process_pre_filter_mode(int64_t &count, int64_t cap
     if (is_async_ivf_index()) {
       update_async_ivf_go_brute_force_after_pre_filter(allowed_count);
     } else if (!is_ivf_index()) {
-      update_go_brute_force_after_pre_filter();
+      if (OB_FAIL(update_go_brute_force_after_pre_filter())) {
+        LOG_WARN("failed to update pre-filter search path", K(ret));
+      } else {
+        SET_METRIC_VAL(common::ObMetricId::HS_VEC_INDEX_PATH, static_cast<uint64_t>(get_vec_index_path_type()));
+      }
     }
 
-    common::ScopedTimer timer(common::ObMetricId::HS_VEC_DRIVER_VEC_INDEX_TIME);
-    if (!is_async_ivf_index()) {
-      // The old IVF/HNSW paths upgrade ObVecIndexBitmap (VIDS -> BYTE_ARRAY)
-      // inside do_ivf_flat/pq_pre_filter and init_pre_filter, respectively.
-      vec_index_scan_iter_->set_bitmap(&bitmap_);
-    }
-    vec_index_scan_iter_->clear_evaluated_flag();
-    int64_t dummy_count = 0;
-    if (OB_FAIL(vec_index_scan_iter_->get_next_rows(dummy_count, capacity))) {
-      if (OB_UNLIKELY(OB_ITER_END != ret)) {
-        if (OB_SCHEMA_EAGAIN != ret) {
-          LOG_WARN("failed to query with prefilter", K(ret));
+    if (OB_SUCC(ret)) {
+      common::ScopedTimer timer(common::ObMetricId::HS_VEC_DRIVER_VEC_INDEX_TIME);
+      if (!is_async_ivf_index()) {
+        vec_index_scan_iter_->set_bitmap(&bitmap_);
+      }
+      vec_index_scan_iter_->clear_evaluated_flag();
+      int64_t dummy_count = 0;
+      if (OB_FAIL(vec_index_scan_iter_->get_next_rows(dummy_count, capacity))) {
+        if (OB_UNLIKELY(OB_ITER_END != ret)) {
+          if (OB_SCHEMA_EAGAIN != ret) {
+            LOG_WARN("failed to query with prefilter", K(ret));
+          }
+        } else {
+          ret = OB_SUCCESS;
         }
-      } else {
-        ret = OB_SUCCESS;
       }
     }
   }

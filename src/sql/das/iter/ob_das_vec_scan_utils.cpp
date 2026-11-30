@@ -10,6 +10,80 @@ namespace oceanbase
 {
 namespace sql
 {
+namespace
+{
+constexpr double BQ_REORDER_COST_FACTOR = 38.61;
+}
+
+bool ObDasVecScanUtils::is_hnsw_filter_optimization_enabled(share::ObVectorIndexAlgorithmType algorithm)
+{
+  bool is_enabled = false;
+  if (share::VIAT_HNSW == algorithm || share::VIAT_HNSW_BQ == algorithm || share::VIAT_HNSW_SQ == algorithm) {
+    omt::ObTenantConfigGuard config(TENANT_CONF(MTL_ID()));
+    is_enabled = config.is_valid() && config->_enable_hnsw_optimized_filter_strategy;
+  }
+  return is_enabled;
+}
+
+double ObDasVecScanUtils::get_hybrid_pre_filter_threshold(
+    share::ObVectorIndexAlgorithmType algorithm, int64_t total_rows, int64_t topk)
+{
+  static const double HNSW_THRESHOLDS[2][3] = {{0.05, 0.20, 0.50}, {0.01, 0.05, 0.15}};
+  static const double SQ_THRESHOLDS[2][3] = {{0.05, 0.14, 0.45}, {0.02, 0.06, 0.23}};
+  static const double BQ_THRESHOLDS[2][3] = {{0.28, 0.56, 0.99}, {0.06, 0.46, 0.99}};
+  const int64_t size_idx = total_rows < 5000000 ? 0 : 1;
+  const int64_t topk_idx = topk <= 50 ? 0 : (topk <= 500 ? 1 : 2);
+  double threshold = HNSW_THRESHOLDS[size_idx][topk_idx];
+  if (share::VIAT_HNSW_SQ == algorithm) {
+    threshold = SQ_THRESHOLDS[size_idx][topk_idx];
+  } else if (share::VIAT_HNSW_BQ == algorithm) {
+    threshold = BQ_THRESHOLDS[size_idx][topk_idx];
+  }
+  return threshold;
+}
+
+double ObDasVecScanUtils::estimate_brute_cost(
+    share::ObVectorIndexAlgorithmType algorithm, int64_t filter_rows, int64_t brute_reorder_count)
+{
+  double brute_cost = static_cast<double>(filter_rows);
+  if (share::VIAT_HNSW_BQ == algorithm) {
+    brute_cost += BQ_REORDER_COST_FACTOR * std::min(filter_rows, brute_reorder_count);
+  }
+  return brute_cost;
+}
+
+double ObDasVecScanUtils::estimate_graph_cost(
+    share::ObVectorIndexAlgorithmType algorithm, int64_t total_rows, int64_t filter_rows,
+    int64_t topk, double ef_search, int64_t m, int64_t graph_reorder_count)
+{
+  double graph_work = static_cast<double>(std::max(total_rows, filter_rows));
+  if (filter_rows <= 0) {
+    graph_work = 0.0;
+  } else if (total_rows > 0 && topk > 0
+      && std::isfinite(ef_search) && ef_search >= 1.0 && m > 1) {
+    const double n = static_cast<double>(total_rows);
+    const double log_n = std::log(n) / std::log(static_cast<double>(m));
+    const double width = std::max(ef_search, static_cast<double>(topk));
+    const double log_inverse_selectivity = std::log(n / std::min(filter_rows, total_rows));
+    const double navigation = m * std::floor(log_n);
+    const double base_search = 2.0 * m * width * 0.55 * log_n / (1.0 + std::log(width));
+    graph_work = std::min(n, navigation + base_search
+        * (1.0 + 0.17 * std::pow(log_inverse_selectivity, 3.37)));
+  }
+
+  double graph_cost_factor = 1.82;
+  if (share::VIAT_HNSW_SQ == algorithm) {
+    graph_cost_factor = 2.76;
+  } else if (share::VIAT_HNSW_BQ == algorithm) {
+    graph_cost_factor = 3.41;
+  }
+  double graph_cost = graph_cost_factor * graph_work;
+  if (share::VIAT_HNSW_BQ == algorithm) {
+    graph_cost += BQ_REORDER_COST_FACTOR * std::min(filter_rows, graph_reorder_count);
+  }
+  return graph_cost;
+}
+
 int ObDasVecScanUtils::set_lookup_key(ObRowkey &rowkey, ObTableScanParam &scan_param, uint64_t table_id)
 {
   int ret = OB_SUCCESS;

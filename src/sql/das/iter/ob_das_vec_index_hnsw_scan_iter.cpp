@@ -1425,6 +1425,17 @@ int ObDASVecIndexHNSWScanIter::get_ob_hnsw_ef_search(uint64_t &ob_hnsw_ef_search
   return ret;
 }
 
+void ObDASVecIndexHNSWScanIter::get_pre_filter_reorder_counts(
+    int64_t ef_search, int64_t topk, int64_t &brute_reorder_count, int64_t &graph_reorder_count)
+{
+  brute_reorder_count = 0;
+  graph_reorder_count = 0;
+  if (is_hnsw_bq()) {
+    brute_reorder_count = get_reorder_count_for_brute_force(ef_search, topk, search_param_);
+    graph_reorder_count = get_reorder_count(ef_search, topk, search_param_);
+  }
+}
+
 int64_t ObDASVecIndexHNSWScanIter::get_reorder_count(const int64_t ef_search, const int64_t topK, const ObVectorIndexParam& param) const
 {
   // max is ef_search

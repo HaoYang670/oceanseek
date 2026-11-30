@@ -43,6 +43,14 @@ class ObDasVecScanUtils
 {
 public:
   static const uint64_t MAX_BRUTE_FORCE_SIZE = 1;
+  static bool is_hnsw_filter_optimization_enabled(share::ObVectorIndexAlgorithmType algorithm);
+  static double get_hybrid_pre_filter_threshold(
+      share::ObVectorIndexAlgorithmType algorithm, int64_t total_rows, int64_t topk);
+  static double estimate_brute_cost(
+      share::ObVectorIndexAlgorithmType algorithm, int64_t filter_rows, int64_t brute_reorder_count);
+  static double estimate_graph_cost(
+      share::ObVectorIndexAlgorithmType algorithm, int64_t total_rows, int64_t filter_rows,
+      int64_t topk, double ef_search, int64_t m, int64_t graph_reorder_count);
   static int set_lookup_key(ObRowkey &rowkey, ObTableScanParam &scan_param, uint64_t table_id);
   static int set_lookup_range(const ObNewRange &look_range, ObTableScanParam &scan_param, uint64_t table_id);
   static void release_scan_param(ObTableScanParam &scan_param);

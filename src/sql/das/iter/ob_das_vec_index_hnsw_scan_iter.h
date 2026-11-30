@@ -147,6 +147,9 @@ public:
       int64_t iter_scan_total_num, bool &stop_search) override;
   virtual int64_t get_max_query_result_size() const override { return MAX_VSAG_QUERY_RES_SIZE; }
   virtual uint64_t get_expected_result_buffer_size(uint64_t limit) const override;
+  int get_ob_hnsw_ef_search(uint64_t &ob_hnsw_ef_search);
+  void get_pre_filter_reorder_counts(int64_t ef_search, int64_t topk,
+                                    int64_t &brute_reorder_count, int64_t &graph_reorder_count);
 
   virtual void set_related_tablet_ids(const ObDASRelatedTabletID &related_tablet_ids) 
   {
@@ -211,7 +214,6 @@ private:
                         ObVectorQueryAdaptorResultContext& ada_ctx,
                         ObPluginVectorIndexAdaptor &adaptor);
   int next_state(ObVidAdaLookupStatus& cur_state, ObVectorQueryAdaptorResultContext& ada_ctx);
-  int get_ob_hnsw_ef_search(uint64_t &ob_hnsw_ef_search);
   int prepare_complete_vector_data(ObVectorQueryAdaptorResultContext& ada_ctx);
   int build_vec_index_acquire_ctx(share::ObVectorIndexAcquireCtx &index_ctx);
 
