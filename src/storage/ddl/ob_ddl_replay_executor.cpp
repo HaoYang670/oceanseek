@@ -2013,8 +2013,9 @@ int ObDDLIncMajorCommitReplayExecutor::deserialize_and_update_ss_inc_major(
         LOG_WARN("mismatched inc major start info for shared replay",
             KR(ret), K_(tablet_id), K_(trans_id), K_(start_scn), K_(scn), K(user_data));
       } else {
-        // START MDS from 4.6.3.1 and earlier may omit original defaults.
-        const bool use_mds_schema = user_data.data_format_version_ > DATA_VERSION_4_6_3_1;
+        // Supported 4.6.3.1+ writers preserve original defaults in START MDS.
+        // Records from older default-clearing 4.6.3.1 writers are unsupported.
+        const bool use_mds_schema = user_data.data_format_version_ >= DATA_VERSION_4_6_3_1;
         const ObStorageSchema *storage_schema = nullptr;
         if (use_mds_schema) {
           storage_schema = &user_data.storage_schema_;
