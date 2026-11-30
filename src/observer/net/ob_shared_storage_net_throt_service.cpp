@@ -561,59 +561,113 @@ int ObSharedStorageNetThrotManager::cal_bw_quota(
     obrpc::ObQuotaPlanMap::iterator iter = quota_plan_map->begin();
     int64_t predict_elements[quota_plan_map->size()];
     memset(predict_elements, 0, sizeof(predict_elements));
+    int64_t remaining_predict_sum = 0;
+    bool predict_sum_overflow = false;
     for (int64_t i = 0; iter != quota_plan_map->end() && i < quota_plan_map->size(); ++iter, ++i) {
       ObSSNTValue *value = iter->second;
       if (OB_ISNULL(value)) {
         ret = OB_INVALID_CONFIG;
         LOG_WARN("value is nullptr", K(ret));
-      } else if (OB_UNLIKELY(
-                     (value->predicted_resource_.*member_ptr < 0) && (value->assigned_resource_.*member_ptr >= 0))) {
-        remain_limit -= value->assigned_resource_.*member_ptr;
+      } else if (OB_UNLIKELY(value->predicted_resource_.*member_ptr < 0)) {
+        if (value->assigned_resource_.*member_ptr >= 0) {
+          remain_limit -= value->assigned_resource_.*member_ptr;
+        }
       } else {
-        predict_elements[valid_count++] = value->predicted_resource_.*member_ptr;
+        const int64_t predict = value->predicted_resource_.*member_ptr;
+        predict_elements[valid_count++] = predict;
+        if (!predict_sum_overflow) {
+          if (predict > INT64_MAX - remaining_predict_sum) {
+            predict_sum_overflow = true;
+            remaining_predict_sum = INT64_MAX;
+          } else {
+            remaining_predict_sum += predict;
+          }
+        }
       }
     }
     // cal the baseline_resource and extra_resource
     int64_t baseline_resource = 0;
-    int64_t extra_resource = 0;
     if (remain_limit <= 0) {
       remain_limit = 0;
     }
     lib::ob_sort(predict_elements, predict_elements + valid_count);
-    int64_t average = 0;
-    bool is_break = false;
-    for (int64_t i = 0; (!is_break) && i < valid_count; ++i) {
-      average = remain_limit / (valid_count - i);
-      if (predict_elements[i] >= average) {
-        remain_limit = 0;
-        is_break = true;
-      } else {
-        remain_limit -= predict_elements[i];
-      }
-    }
-    baseline_resource = average;
+    const int64_t allocatable_limit = remain_limit;
+    // Reserve a bounded startup write-bandwidth floor (beta = 1/16 of B / N)
+    // so low-demand / late-starting nodes are not starved at 2 MiB/s when
+    // other nodes approach or reach bucket saturation.
+    constexpr int64_t OBW_MIN_FLOOR_DIVISOR = 16;
+    const int64_t min_bw_floor =
+        (&ObSSNTResource::obw_ == member_ptr && valid_count > 0 && allocatable_limit > 0)
+            ? (allocatable_limit / OBW_MIN_FLOOR_DIVISOR / valid_count)
+            : 0;
     int64_t remain_average = 0;
     int64_t remain_quota = 0;
     if (OB_UNLIKELY(0 == valid_count)) {
       LOG_WARN("SSNT Service: cal assigned resource failed, valid_count == 0", K(valid_count));
     } else {
-      remain_average = remain_limit / valid_count;
-      remain_quota = remain_limit % valid_count;
+      // Locate the exact prefix [0, floor_count) pinned to min_bw_floor in O(N)
+      // using the sorted suffix sum, then run a single O(N) water-filling pass
+      // over [floor_count, valid_count). Since valid_count * min_bw_floor <=
+      // allocatable_limit / 16, at least one node always remains unpinned.
+      int64_t floor_count = 0;
+      if (min_bw_floor > 0) {
+        for (; floor_count < valid_count - 1; ++floor_count) {
+          const int64_t predict = predict_elements[floor_count];
+          if (predict >= min_bw_floor) {
+            break;
+          }
+          const int64_t active_count = valid_count - floor_count;
+          const int64_t active_budget = allocatable_limit - floor_count * min_bw_floor;
+          // If total predict sum overflowed INT64_MAX (>= allocatable_limit), subtracting
+          // only elements < min_bw_floor guarantees true remaining_predict_sum > active_budget.
+          if (!predict_sum_overflow && remaining_predict_sum < active_budget) {
+            const int64_t surplus_avg = (active_budget - remaining_predict_sum) / active_count;
+            if (surplus_avg >= min_bw_floor || predict >= min_bw_floor - surplus_avg) {
+              break;
+            }
+          }
+          if (!predict_sum_overflow) {
+            remaining_predict_sum = remaining_predict_sum > predict ? (remaining_predict_sum - predict) : 0;
+          }
+        }
+      }
+      const int64_t active_count = valid_count - floor_count;
+      int64_t cur_remain = allocatable_limit - floor_count * min_bw_floor;
+      int64_t average = 0;
+      bool is_break = false;
+      for (int64_t i = floor_count; (!is_break) && i < valid_count; ++i) {
+        average = cur_remain / (valid_count - i);
+        if (predict_elements[i] >= average) {
+          cur_remain = 0;
+          is_break = true;
+        } else {
+          cur_remain -= predict_elements[i];
+        }
+      }
+      baseline_resource = average;
+      remain_average = cur_remain / active_count;
+      remain_quota = cur_remain % active_count;
     }
+    ObSSNTValue *remain_quota_target = nullptr;
     for (iter = quota_plan_map->begin(); iter != quota_plan_map->end(); ++iter) {
       ObSSNTValue *value = iter->second;
-      if (OB_UNLIKELY(value->predicted_resource_.*member_ptr == -1)) {
-      } else if (OB_ISNULL(value)) {
+      if (OB_ISNULL(value)) {
+      } else if (OB_UNLIKELY(value->predicted_resource_.*member_ptr < 0)) {
       } else {
-        int64_t temp_resource = value->predicted_resource_.*member_ptr > baseline_resource
-                                    ? baseline_resource
-                                    : value->predicted_resource_.*member_ptr;
-        value->assigned_resource_.*member_ptr = temp_resource + remain_average;
+        const int64_t predict = value->predicted_resource_.*member_ptr;
+        const int64_t temp_resource = predict > baseline_resource ? baseline_resource : predict;
+        if (remain_average < min_bw_floor && temp_resource < min_bw_floor - remain_average) {
+          value->assigned_resource_.*member_ptr = min_bw_floor;
+        } else {
+          value->assigned_resource_.*member_ptr = temp_resource + remain_average;
+          if (OB_ISNULL(remain_quota_target)) {
+            remain_quota_target = value;
+          }
+        }
       }
     }
-    if (quota_plan_map->size() > 0) {
-      ObSSNTValue *value = quota_plan_map->begin()->second;
-      value->assigned_resource_.*member_ptr += remain_quota;
+    if (remain_quota > 0 && OB_NOT_NULL(remain_quota_target)) {
+      remain_quota_target->assigned_resource_.*member_ptr += remain_quota;
     }
   }
   return ret;
