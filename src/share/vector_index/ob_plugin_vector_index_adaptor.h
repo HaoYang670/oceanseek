@@ -367,6 +367,7 @@ public:
       bq_hgraph_result_count_(0) {};
   ~ObVectorQueryAdaptorResultContext();
   int64_t get_bq_hgraph_result_count() const { return bq_hgraph_result_count_; }
+  bool has_multiple_segments() const { return segments_.count() > 1; }
   int init_bitmaps();
   int init_prefilter(const int64_t &min, const int64_t &max);
   int init_prefilter(void *adaptor, double selectivity, const ObIArray<const ObNewRange *> &range,

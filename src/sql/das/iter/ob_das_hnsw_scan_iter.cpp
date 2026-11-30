@@ -3097,6 +3097,7 @@ int ObDASHNSWScanIter::process_adaptor_state_post_filter(
     bool is_vectorized) 
 {
   int ret = OB_SUCCESS;
+  bool is_result_sorted = true;
   if (!is_ipivf()) {
     common::ObProfileSwitcher algorithm_switcher(profile_);
     SET_METRIC_VAL(common::ObMetricId::VEC_FILTER_MODE, 0);
@@ -3128,6 +3129,8 @@ int ObDASHNSWScanIter::process_adaptor_state_post_filter(
       vec_aux_ctdef_->vec_query_param_,
       tenant_config.is_valid() ? tenant_config->_hnsw_max_scan_vectors : 0);
   while (OB_SUCC(ret) && !end_search) {
+    const int64_t old_count = OB_NOT_NULL(adaptor_vid_iter_)
+        ? adaptor_vid_iter_->get_total() : 0;
     ++adaptive_ctx_.iter_times_;
     if (first_search && OB_FAIL(process_adaptor_state_post_filter_once(ada_ctx, adaptor))) {
       LOG_WARN("failed to process adaptor state post filter once.", K(ret), K(vec_index_type_), K(vec_idx_try_path_));
@@ -3155,6 +3158,11 @@ int ObDASHNSWScanIter::process_adaptor_state_post_filter(
           iter_scan_total_num, is_vectorized))) {
         LOG_WARN("failed to query vid with filter", K(ret), K(extra_column_count_), K(adaptive_ctx_.iter_times_));
       }
+      if (OB_SUCC(ret) && is_result_sorted && old_count > 0
+          && adaptor_vid_iter_->get_total() > old_count) {
+        const float *distances = adaptor_vid_iter_->get_distance();
+        is_result_sorted = !(distances[old_count] < distances[old_count - 1]);
+      }
       if (OB_SUCC(ret) && query_cond_.query_limit_ == 0) {
         end_search = true;
       }
@@ -3163,6 +3171,15 @@ int ObDASHNSWScanIter::process_adaptor_state_post_filter(
   if (OB_SUCC(ret) && OB_NOT_NULL(non_bq_vid_iter_) &&
       OB_FAIL(concat_bq_post_filter_results())) {
     LOG_WARN("finish post-filter groups failed", K(ret));
+  }
+  if (OB_SUCC(ret) && !is_result_sorted && is_iter_filter() && adaptive_ctx_.iter_times_ > 1
+      && ada_ctx->has_multiple_segments()) {
+    const ObVectorIndexAlgorithmType algorithm = vec_aux_ctdef_->algorithm_type_;
+    // Keep single-segment iteration unchanged; only reorder cross-round merges.
+    if ((VIAT_HNSW == algorithm || VIAT_HNSW_SQ == algorithm)
+        && OB_FAIL(sort_adaptor_vid_iter_by_distance())) {
+      LOG_WARN("failed to sort accumulated HNSW filter results", K(ret));
+    }
   }
   LOG_TRACE("print hnsw search times", K(adaptive_ctx_));
   return ret;
