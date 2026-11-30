@@ -663,7 +663,7 @@ TEST_F(TestDASAsyncMatchPhraseOp, phrase_match_next_rowid)
   param.index_table_id_ = ASYNC_INDEX_TABLE_ID;
   param.group_slot_ = 0;
   param.direct_bind_ = false;
-  param.boost_ = 1.0;
+  param.boost_ = 10.0;
   param.use_rich_format_ = false;
   OK(param.token_ids_.push_back(0));
   OK(param.token_ids_.push_back(1));
@@ -679,11 +679,27 @@ TEST_F(TestDASAsyncMatchPhraseOp, phrase_match_next_rowid)
   const common::ObNewVersionRange &range = ctx.binding_.get_version_range();
   OK(op->rescan_segment(range));
 
+  const double expected_max_score = param.boost_ *
+      (sql::ObExprBM25::query_token_weight(2, kTotalDocCnt)
+       + sql::ObExprBM25::query_token_weight(1, kTotalDocCnt));
+  double max_score = 0.0;
+  OK(op->calc_max_score(max_score));
+  ASSERT_DOUBLE_EQ(expected_max_score, max_score);
+
+  sql::ObDASRowID target;
+  target.set_uint64(1);
+  const sql::MaxScoreTuple *tuple = nullptr;
+  OK(op->advance_shallow(target, true, tuple));
+  ASSERT_NE(nullptr, tuple);
+  ASSERT_DOUBLE_EQ(expected_max_score, tuple->get_max_score());
+
+  OK(op->rescan_segment(range));
   sql::ObDASRowID rid;
   double score = 0.0;
   OK(op->next_rowid(rid, score));
   ASSERT_EQ(1u, rid.get_uint64());
   ASSERT_GT(score, 0.0);
+  ASSERT_LE(score, max_score);
 
   int ret = op->next_rowid(rid, score);
   ASSERT_EQ(OB_ITER_END, ret);

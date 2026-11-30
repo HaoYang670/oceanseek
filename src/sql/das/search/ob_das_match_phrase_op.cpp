@@ -86,7 +86,7 @@ int ObDASMatchPhraseOp::do_init(const ObIDASSearchOpParam &op_param)
         helper_param.index_table_id_ = param.index_table_id_;
         helper_param.group_slot_ = param.group_slot_;
         helper_param.direct_bind_ = param.direct_bind_;
-        // Per-token dim weight only; phrase-level boost_ is applied in evaluate().
+        // Per-token dim weight only.
         helper_param.token_boost_ = 1.0;
         for (int64_t i = 0; OB_SUCC(ret) && i < param.query_tokens_.count(); ++i) {
           helper_param.query_token_ = param.query_tokens_.at(i);
@@ -755,7 +755,7 @@ int ObDASMatchPhraseOp::do_advance_shallow(
     if (OB_SUCC(ret)) {
       ObDASRowID max_id;
       max_id.set_max();
-      max_score_tuple_.set(tmp_id, max_id, total_token_weight_);
+      max_score_tuple_.set(tmp_id, max_id, total_token_weight_ * boost_);
       max_score_tuple = &max_score_tuple_;
     }
   }
@@ -768,7 +768,6 @@ int ObDASMatchPhraseOp::do_advance_shallow_async(
     const MaxScoreTuple *&max_score_tuple)
 {
   // Intersect per-token block ranges via helper advance_shallow (no materialize).
-  // Score upper bound stays total_token_weight_; per-token block_max unused for score.
   int ret = OB_SUCCESS;
   ObDatum target_datum;
   ObDASRowID maximum_min_id;
@@ -847,7 +846,7 @@ int ObDASMatchPhraseOp::do_advance_shallow_async(
     }
   }
   if (OB_SUCC(ret)) {
-    max_score_tuple_.set(maximum_min_id, minimal_max_id, total_token_weight_);
+    max_score_tuple_.set(maximum_min_id, minimal_max_id, total_token_weight_ * boost_);
     max_score_tuple = &max_score_tuple_;
   }
   return ret;
@@ -862,7 +861,7 @@ int ObDASMatchPhraseOp::do_calc_max_score(double &threshold)
   } else if (OB_FAIL(calculate_total_token_weight_on_demand())) {
     LOG_WARN("failed to calculate total token weight", K(ret));
   } else {
-    threshold = total_token_weight_;
+    threshold = total_token_weight_ * boost_;
   }
   return ret;
 }
