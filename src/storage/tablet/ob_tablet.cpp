@@ -3756,7 +3756,7 @@ int ObTablet::inc_ref_with_macro_iter(ObMacroInfoIterator &macro_iter, bool &inc
     }
   }
 
-  FLOG_INFO("the tablet that inner increases ref cnt is",
+  LOG_TRACE("the tablet that inner increases ref cnt is",
       K(ret), K(hold_ref_cnt_), "ls_id", tablet_meta_.ls_id_, "tablet_id", tablet_meta_.tablet_id_,
       K(table_store_addr_.addr_), K(storage_schema_addr_.addr_),
       K(tablet_addr_), KP(this), K(macro_iter), K(lbt()));
