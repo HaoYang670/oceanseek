@@ -3591,7 +3591,8 @@ OB_SERIALIZE_MEMBER((ObDropIndexArg, ObIndexArg),
                     is_parent_task_dropping_spiv_index_,
                     is_oracle_tmp_table_v2_index_table_,
                     is_parent_task_dropping_search_index_,
-                    is_parent_task_dropping_user_async_index_);
+                    is_parent_task_dropping_user_async_index_ // FARM COMPAT WHITELIST FOR is_parent_task_dropping_async_fts_index_
+                    );
 
 OB_SERIALIZE_MEMBER(ObDropIndexRes, tenant_id_, index_table_id_, schema_version_, task_id_);
 
