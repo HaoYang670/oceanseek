@@ -18148,8 +18148,16 @@ int ObDDLService::do_offline_ddl_in_trans(obrpc::ObAlterTableArg &alter_table_ar
         if (ObDDLType::DDL_TABLE_REDEFINITION == ddl_type
             || ObDDLType::DDL_MODIFY_COLUMN == ddl_type) {
           HEAP_VAR(AlterTableSchema, tmp_alter_table_schema) {
-            if (OB_FAIL(tmp_alter_table_schema.assign(alter_table_schema))) {
+            // ADD_CONSTRAINT consumes only constraints here. ALTER COLUMN carries
+            // a partial column definition which cannot be copied as a full schema.
+            if (obrpc::ObAlterTableArg::ADD_CONSTRAINT == alter_table_arg.alter_constraint_type_) {
+              if (OB_FAIL(tmp_alter_table_schema.assign_constraint(alter_table_schema))) {
+                LOG_WARN("failed to assign constraints", K(ret));
+              }
+            } else if (OB_FAIL(tmp_alter_table_schema.assign(alter_table_schema))) {
               LOG_WARN("failed to assign", K(ret));
+            }
+            if (OB_FAIL(ret)) {
             } else if (OB_FAIL(refill_column_id_array_for_constraint(alter_table_arg.alter_constraint_type_, new_table_schema, schema_guard, tmp_alter_table_schema))) {
               LOG_WARN("failed to refill columns id", K(ret));
             } else if (OB_FAIL(alter_table_constraints(
