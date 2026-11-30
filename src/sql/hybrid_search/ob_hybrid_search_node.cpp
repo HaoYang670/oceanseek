@@ -1502,7 +1502,8 @@ bool ObHybridSearchGenerator::enable_merged_probe(const ObBooleanQueryNode *node
         node->should_nodes_.empty()
         || (OB_NOT_NULL(node->minimum_should_match_)
             && ob_is_integer_type(node->minimum_should_match_->get_value().get_type())
-            && 1 == node->minimum_should_match_->get_value().get_int());
+            && 1 == node->minimum_should_match_->get_value().get_int())
+        || (OB_ISNULL(node->minimum_should_match_) && 1 == node->min_should_match_);
     const int64_t required_clauses = node->must_nodes_.count() + node->filter_nodes_.count();
     enabled = enable_primary_get_merge
               && GET_MIN_CLUSTER_VERSION() >= CLUSTER_VERSION_4_6_2_0

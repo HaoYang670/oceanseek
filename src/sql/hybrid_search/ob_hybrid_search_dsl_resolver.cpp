@@ -8,6 +8,7 @@
 #include "sql/engine/ob_exec_context.h"
 #include "sql/engine/ob_physical_plan_ctx.h"
 #include "sql/ob_sql_utils.h"
+#include "sql/das/search/ob_das_msm_runtime_util.h"
 #include "sql/hybrid_search/ob_hybrid_search_dsl_resolver.h"
 #include "sql/hybrid_search/ob_hybrid_search_plan_cache.h"
 #include "sql/hybrid_search/ob_hybrid_search_dsl_parameterizer.h"
@@ -4541,7 +4542,7 @@ int ObDSLResolver::resolve_bool(ObIJsonBase &req_node, ObDSLQuery *&query, ObDSL
   ObSEArray<ObDSLQuery*, 4, ModulePageAllocator, true> filter;
   ObSEArray<ObDSLQuery*, 4, ModulePageAllocator, true> must_not;
   int64_t score_cnt = 0;
-  int32_t msm_snapshot = 1;
+  int32_t resolved_msm = 1;
   ObConstRawExpr *msm_expr = nullptr;
   ObConstRawExpr *boost_expr = nullptr;
   ObDSLBoolQuery *bool_query = nullptr;
@@ -4615,9 +4616,9 @@ int ObDSLResolver::resolve_bool(ObIJsonBase &req_node, ObDSLQuery *&query, ObDSL
     }
   }
   if (OB_FAIL(ret)) {
-  } else if (OB_FAIL(ObDSLResolver::dsl_bool_msm_snapshot_from_msm_expr(msm_expr, msm_snapshot))) {
-    LOG_WARN("failed to derive bool msm snapshot", K(ret));
-  } else if (msm_snapshot <= 1 && OB_FAIL(try_merge_json_overlaps(should, bool_query, QUERY_ITEM_SHOULD))) {
+  } else if (OB_FAIL(resolve_bool_msm(msm_expr, should.count(), resolved_msm))) {
+    LOG_WARN("failed to resolve bool minimum_should_match", K(ret));
+  } else if (resolved_msm <= 1 && OB_FAIL(try_merge_json_overlaps(should, bool_query, QUERY_ITEM_SHOULD))) {
     LOG_WARN("fail to merge json overlaps in should clause", K(ret));
   } else if (OB_FAIL(bool_query->must_.assign(must))) {
     LOG_WARN("fail to assign must queries", K(ret));
@@ -4631,8 +4632,8 @@ int ObDSLResolver::resolve_bool(ObIJsonBase &req_node, ObDSLQuery *&query, ObDSL
     if (bool_query->should_cnt_ >= 0 && bool_query->should_cnt_ != should.count()) { // merge happened, update should_cnt_
       bool_query->should_cnt_ = should.count();
     }
-    bool_query->msm_ = msm_snapshot;
-    bool_query->minimum_should_match_ = msm_expr;
+    bool_query->msm_ = resolved_msm;
+    bool_query->minimum_should_match_ = nullptr;
     bool_query->boost_ = setup_boost(boost_expr);
     // score is true only if there is at least one item which really needs to calculate score
     bool_query->need_cal_score_ = bool_query->need_cal_score_ && score_cnt > 0;
@@ -5426,9 +5427,9 @@ int ObDSLResolver::resolve_search_options(ObIJsonBase &req_node, ObDSLKnnQuery::
   int64_t ef_search = 1000;
   double refine_k = 1.0;
   double drop_ratio_search = 0.0;
-  int64_t ivf_nprobes = 1;
+  uint64_t ivf_nprobes = 1;
   int64_t bruteforce_fallback_threshold = 0;
-  int64_t post_filter_max_scan_rows = 0;
+  uint64_t post_filter_max_scan_rows = 0;
   double pre_filter_threshold = 0.0;
   ObIJsonBase *multi_value_node = nullptr;
   if (req_node.json_type() != ObJsonNodeType::J_OBJECT) {
@@ -5510,13 +5511,15 @@ int ObDSLResolver::resolve_search_options(ObIJsonBase &req_node, ObDSLKnnQuery::
         ret = OB_INVALID_ARGUMENT;
         LOG_USER_ERROR(OB_INVALID_ARGUMENT, "search_options, duplicate drop_ratio_search key (case-insensitive)");
         LOG_WARN("duplicate search_options parameter", K(ret), K(key));
-      } else if (sub_node->json_type() != ObJsonNodeType::J_DOUBLE) {
+      } else if (!sub_node->is_json_number(sub_node->json_type())) {
         ret = OB_INVALID_ARGUMENT;
-        LOG_WARN("drop_ratio_search should be double type", K(ret), K(sub_node->json_type()));
+        LOG_USER_ERROR(OB_INVALID_ARGUMENT, "drop_ratio_search, should be number");
+        LOG_WARN("drop_ratio_search should be number type", K(ret), K(sub_node->json_type()));
       } else if (OB_FAIL(sub_node->to_double(drop_ratio_search))) {
         LOG_WARN("fail to get double value from drop_ratio_search", K(ret));
       } else if (drop_ratio_search < 0.0 || drop_ratio_search > 0.9) {
         ret = OB_INVALID_ARGUMENT;
+        LOG_USER_ERROR(OB_INVALID_ARGUMENT, "drop_ratio_search, should be in range [0, 0.9]");
         LOG_WARN("drop_ratio_search value not in valid range", K(ret), K(drop_ratio_search));
       } else {
         search_option->param_.ob_sparse_drop_ratio_search_ = drop_ratio_search;
@@ -5527,18 +5530,24 @@ int ObDSLResolver::resolve_search_options(ObIJsonBase &req_node, ObDSLKnnQuery::
         ret = OB_INVALID_ARGUMENT;
         LOG_USER_ERROR(OB_INVALID_ARGUMENT, "duplicate field nprobes in search options");
         LOG_WARN("duplicate field nprobes in search options", K(ret), K(key));
-      } else if (sub_node->json_type() != ObJsonNodeType::J_INT) {
+      } else if (sub_node->json_type() != ObJsonNodeType::J_INT
+                 && sub_node->json_type() != ObJsonNodeType::J_UINT
+                 && (sub_node->json_type() != ObJsonNodeType::J_DOUBLE || sub_node->get_double() != 0.0)) {
         ret = OB_INVALID_ARGUMENT;
-        LOG_WARN("nprobes should be int type", K(ret), K(sub_node->json_type()));
-      } else if (OB_FAIL(sub_node->to_int(ivf_nprobes))) {
-        LOG_WARN("fail to get int value from nprobes", K(ret));
-      } else if (ivf_nprobes < 0 || ivf_nprobes > 65536) {
+        LOG_USER_ERROR(OB_INVALID_ARGUMENT, "nprobes, should be integer or floating-point zero");
+        LOG_WARN("nprobes should be integer or floating-point zero", K(ret), K(sub_node->json_type()));
+      } else if (OB_FAIL(sub_node->to_uint(ivf_nprobes))) {
+        LOG_WARN("fail to get uint value from nprobes", K(ret));
+      } else if (ivf_nprobes > 65536) {
+        // Negative JSON integers also convert to uint64 values above the upper bound.
         ret = OB_INVALID_ARGUMENT;
+        LOG_USER_ERROR(OB_INVALID_ARGUMENT, "nprobes, should be in range [0, 65536]");
         LOG_WARN("nprobes value not in valid range", K(ret), K(ivf_nprobes));
       } else {
-        // Explicit zero enables DiskBBQ automatic search. Other index types
-        // reject zero when the query parameters are bound to the chosen index.
-        search_option->param_.ivf_nprobes_ = ivf_nprobes;
+        // Integer and floating-point zero enable DiskBBQ automatic search.
+        // JSON normalizes 0.0, -0.0 and 0e0 to the same numeric zero.
+        // Other index types reject zero when parameters bind to the chosen index.
+        search_option->param_.ivf_nprobes_ = static_cast<int32_t>(ivf_nprobes);
         search_option->param_.is_set_ivf_nprobes_ = 1;
       }
     } else if (key.case_compare("primary_get_ratio") == 0) {
@@ -5597,16 +5606,20 @@ int ObDSLResolver::resolve_search_options(ObIJsonBase &req_node, ObDSLKnnQuery::
         ret = OB_INVALID_ARGUMENT;
         LOG_USER_ERROR(OB_INVALID_ARGUMENT, "duplicate field post_filter_max_scan_rows in search options");
         LOG_WARN("duplicate field post_filter_max_scan_rows in search options", K(ret));
-      } else if (sub_node->json_type() != ObJsonNodeType::J_INT) {
+      } else if (sub_node->json_type() != ObJsonNodeType::J_INT
+                 && sub_node->json_type() != ObJsonNodeType::J_UINT) {
         ret = OB_INVALID_ARGUMENT;
-        LOG_WARN("post_filter_max_scan_rows should be int type", K(ret), K(sub_node->json_type()));
-      } else if (OB_FAIL(sub_node->to_int(post_filter_max_scan_rows))) {
-        LOG_WARN("fail to get int value from post_filter_max_scan_rows", K(ret));
-      } else if (post_filter_max_scan_rows < 0) {
+        LOG_USER_ERROR(OB_INVALID_ARGUMENT, "post_filter_max_scan_rows, should be integer");
+        LOG_WARN("post_filter_max_scan_rows should be integer type", K(ret), K(sub_node->json_type()));
+      } else if (OB_FAIL(sub_node->to_uint(post_filter_max_scan_rows))) {
+        LOG_WARN("fail to get uint value from post_filter_max_scan_rows", K(ret));
+      } else if (post_filter_max_scan_rows > static_cast<uint64_t>(INT64_MAX)) {
+        // Negative JSON integers also convert to uint64 values above INT64_MAX.
         ret = OB_INVALID_ARGUMENT;
+        LOG_USER_ERROR(OB_INVALID_ARGUMENT, "post_filter_max_scan_rows, should be in range [0, 9223372036854775807]");
         LOG_WARN("post_filter_max_scan_rows value not in valid range", K(ret), K(post_filter_max_scan_rows));
       } else {
-        search_option->param_.post_filter_max_scan_rows_ = post_filter_max_scan_rows;
+        search_option->param_.post_filter_max_scan_rows_ = static_cast<int64_t>(post_filter_max_scan_rows);
         search_option->param_.is_set_post_filter_max_scan_rows_ = 1;
       }
     } else if (key.case_compare("pre_filter_threshold") == 0) {
@@ -5893,28 +5906,34 @@ int ObDSLResolver::resolve_min_score(ObIJsonBase &req_node)
   return ret;
 }
 
-int ObDSLResolver::dsl_bool_msm_snapshot_from_msm_expr(ObConstRawExpr *msm_expr, int32_t &msm_snapshot)
+int ObDSLResolver::resolve_bool_msm(ObConstRawExpr *msm_expr,
+                                    const int64_t should_count,
+                                    int32_t &resolved_msm)
 {
   int ret = OB_SUCCESS;
-  static const int64_t INT32_MAX_AS_I64 = static_cast<int64_t>(2147483647LL);
-  msm_snapshot = 1;
-  if (msm_expr != nullptr) {
-    const ObObj &v = msm_expr->get_value();
-    const ObObjType tp = v.get_type();
-    if (ob_is_string_type(tp)) {
-      msm_snapshot = 1;
-    } else if (ob_is_integer_type(tp)) {
-      const int64_t raw = v.get_int();
-      if (raw < 0) {
-        msm_snapshot = 0;
-      } else if (raw > INT32_MAX_AS_I64) {
-        msm_snapshot = static_cast<int32_t>(INT32_MAX_AS_I64);
-      } else {
-        msm_snapshot = static_cast<int32_t>(raw);
+  int64_t msm = 0;
+  if (OB_ISNULL(msm_expr) || should_count < 0) {
+    ret = OB_ERR_UNEXPECTED;
+    LOG_WARN("invalid bool MSM input", K(ret), KP(msm_expr), K(should_count));
+  } else {
+    const ObObj &value = msm_expr->get_value();
+    if (ob_is_string_type(value.get_type())) {
+      ObArenaAllocator allocator(ObModIds::OB_SQL_EXPR_CALC, OB_MALLOC_NORMAL_BLOCK_SIZE, MTL_ID());
+      if (OB_FAIL(ObDASMinShouldMatchSpec::string_calc(
+              allocator, should_count, value.get_string(), msm))) {
+        LOG_WARN("failed to resolve string bool MSM", K(ret), K(should_count), K(value));
+      }
+    } else if (ob_is_integer_type(value.get_type())) {
+      if (OB_FAIL(ObDASMinShouldMatchSpec::int_calc(should_count, value.get_int(), msm))) {
+        LOG_WARN("failed to resolve integer bool MSM", K(ret), K(should_count), K(value));
       }
     } else {
       ret = OB_ERR_UNEXPECTED;
-      LOG_WARN("unexpected minimum_should_match const expr type", K(ret), K(tp));
+      LOG_WARN("unexpected bool MSM type", K(ret), K(value));
+    }
+    if (OB_SUCC(ret)) {
+      // Resolve against the original clauses before any count-changing rewrite.
+      resolved_msm = static_cast<int32_t>(MAX(0L, MIN(msm, should_count)));
     }
   }
   return ret;
@@ -8209,37 +8228,47 @@ int ObDSLResolver::resolve_aggs_terms_or_cardinality(const ObString &agg_name,
         }
       } else if (agg_type == ObDSLAggTermsItem::TERMS) {
         if (key.case_compare("size") == 0) {
+          uint64_t size = 0;
           if (OB_NOT_NULL(size_node)) {
             ret = OB_INVALID_ARGUMENT;
             LOG_USER_ERROR(OB_INVALID_ARGUMENT, "aggs.terms, duplicate size key (case-insensitive)");
             LOG_WARN("duplicate aggs.terms parameter", K(ret), K(key));
-          } else if (val->json_type() != ObJsonNodeType::J_INT) {
+          } else if (val->json_type() != ObJsonNodeType::J_INT
+                     && val->json_type() != ObJsonNodeType::J_UINT) {
             ret = OB_INVALID_ARGUMENT;
             LOG_USER_ERROR(OB_INVALID_ARGUMENT, "agg.terms.size, should be integer");
             LOG_WARN("terms.size should be integer", K(ret));
-          } else if (val->get_int() <= 0) {
+          } else if (OB_FAIL(val->to_uint(size))) {
+            LOG_WARN("failed to get uint value from agg.terms.size", K(ret));
+          } else if (size == 0 || size > static_cast<uint64_t>(INT64_MAX)) {
+            // Negative JSON integers also convert to uint64 values above INT64_MAX.
             ret = OB_INVALID_ARGUMENT;
-            LOG_USER_ERROR(OB_INVALID_ARGUMENT, "agg.terms.size, should be > 0");
-            LOG_WARN("terms.size should be > 0", K(ret), K(val->get_int()));
+            LOG_USER_ERROR(OB_INVALID_ARGUMENT, "agg.terms.size, should be in range [1, 9223372036854775807]");
+            LOG_WARN("agg.terms.size value not in valid range", K(ret), K(size));
           } else {
-            item.size_ = val->get_int();
+            item.size_ = static_cast<int64_t>(size);
             size_node = val;
           }
         } else if (key.case_compare("min_doc_count") == 0) {
+          uint64_t min_doc_count = 0;
           if (OB_NOT_NULL(min_doc_count_node)) {
             ret = OB_INVALID_ARGUMENT;
             LOG_USER_ERROR(OB_INVALID_ARGUMENT, "aggs.terms, duplicate min_doc_count key (case-insensitive)");
             LOG_WARN("duplicate aggs.terms parameter", K(ret), K(key));
-          } else if (val->json_type() != ObJsonNodeType::J_INT) {
+          } else if (val->json_type() != ObJsonNodeType::J_INT
+                     && val->json_type() != ObJsonNodeType::J_UINT) {
             ret = OB_INVALID_ARGUMENT;
             LOG_USER_ERROR(OB_INVALID_ARGUMENT, "aggs.terms.min_doc_count, should be integer");
             LOG_WARN("aggs.terms.min_doc_count should be integer", K(ret));
-          } else if (val->get_int() <= 0) {
+          } else if (OB_FAIL(val->to_uint(min_doc_count))) {
+            LOG_WARN("failed to get uint value from aggs.terms.min_doc_count", K(ret));
+          } else if (min_doc_count == 0 || min_doc_count > static_cast<uint64_t>(INT64_MAX)) {
+            // Negative JSON integers also convert to uint64 values above INT64_MAX.
             ret = OB_INVALID_ARGUMENT;
-            LOG_USER_ERROR(OB_INVALID_ARGUMENT, "aggs.terms.min_doc_count, should be > 0");
-            LOG_WARN("aggs.terms.min_doc_count should be > 0", K(ret), K(item.min_doc_count_));
+            LOG_USER_ERROR(OB_INVALID_ARGUMENT, "aggs.terms.min_doc_count, should be in range [1, 9223372036854775807]");
+            LOG_WARN("aggs.terms.min_doc_count value not in valid range", K(ret), K(min_doc_count));
           } else {
-            item.min_doc_count_ = val->get_int();
+            item.min_doc_count_ = static_cast<int64_t>(min_doc_count);
             min_doc_count_node = val;
           }
         } else if (key.case_compare("order") == 0) {

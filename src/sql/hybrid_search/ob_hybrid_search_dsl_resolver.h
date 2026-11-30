@@ -113,7 +113,7 @@ public:
   int64_t should_cnt_;
   int64_t filter_cnt_;
   int64_t must_not_cnt_;
-  // Legacy msm int for generator/CG until expr-based bool MSM replaces ObDSLBoolQuery::msm_.
+  // Effective bool MSM resolved against the original should clauses.
   int32_t msm_;
   ObConstRawExpr *minimum_should_match_;
   ObRawExpr *origin_expr_; // for search index
@@ -630,8 +630,8 @@ private :
   int collect_col_idx(const share::schema::ObTableSchema *index_schema);
   int collect_search_index_info(const share::schema::ObTableSchema *index_schema);
   int init_bool_info(ObIJsonBase &req_node, ObConstRawExpr *&msm_expr, ObConstRawExpr *&boost_expr);
-  /// Compact int snapshot for `ObDSLBoolQuery::msm_` from the already-built const MSM expr (bool query).
-  static int dsl_bool_msm_snapshot_from_msm_expr(ObConstRawExpr *msm_expr, int32_t &msm_snapshot);
+  /// Resolve bool MSM against the original should count before clause rewrites.
+  static int resolve_bool_msm(ObConstRawExpr *msm_expr, const int64_t should_count, int32_t &resolved_msm);
   int init_col_schema_map();
   int init_index_infos();
   int init_resolver();

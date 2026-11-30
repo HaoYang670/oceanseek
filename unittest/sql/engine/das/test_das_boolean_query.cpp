@@ -6844,6 +6844,46 @@ TEST_F(ObHybridSearchNestedFulltextTest, recursive_nested_restores_scope_before_
   EXPECT_TRUE(resolver.nested_col_.empty());
 }
 
+TEST_F(ObDASBooleanQueryCgTest, resolved_bool_msm_needs_no_runtime_expression)
+{
+  ObBooleanQueryNode node(allocator_);
+  ObScalarQueryNode first(allocator_), second(allocator_);
+  ASSERT_EQ(OB_SUCCESS, node.should_nodes_.push_back(&first));
+  ASSERT_EQ(OB_SUCCESS, node.should_nodes_.push_back(&second));
+  node.min_should_match_ = 2;
+  ObDASBooleanQueryCtDef *ctdef = nullptr;
+  ASSERT_EQ(OB_SUCCESS, cg_service_.generate_ctdef(table_scan_, &node, ctdef));
+  ASSERT_NE(nullptr, ctdef);
+  EXPECT_EQ(2, ctdef->get_min_should_match());
+  EXPECT_EQ(nullptr, ctdef->min_should_match_expr_);
+  EXPECT_FALSE(ctdef->is_msm_unresolved_expr());
+}
+
+TEST_F(ObDASBooleanQueryCgTest, logical_table_preserves_baseline_should_threshold)
+{
+  TableItem table(allocator_);
+  table.is_logical_table_ = true;
+  table_scan_.set_logical_table(&table);
+  ObColumnRefRawExpr namespace_id(1001, 1, T_REF_COLUMN);
+  namespace_id.set_column_name(ObString::make_string("namespace_id"));
+  ObScalarQueryNode implicit_pk(allocator_), first(allocator_), second(allocator_);
+  ASSERT_EQ(OB_SUCCESS, implicit_pk.filter_.push_back(&namespace_id));
+  ObBooleanQueryNode node(allocator_);
+  ASSERT_EQ(OB_SUCCESS, node.should_nodes_.push_back(&implicit_pk));
+  ASSERT_EQ(OB_SUCCESS, node.should_nodes_.push_back(&first));
+  ASSERT_EQ(OB_SUCCESS, node.should_nodes_.push_back(&second));
+  for (int64_t msm : {1, 2}) {
+    SCOPED_TRACE(msm);
+    node.min_should_match_ = msm;
+    ObDASBooleanQueryCtDef *ctdef = nullptr;
+    ASSERT_EQ(OB_SUCCESS, cg_service_.generate_ctdef(table_scan_, &node, ctdef));
+    ASSERT_NE(nullptr, ctdef);
+    // Preserve baseline behavior: remove prefix clauses without subtracting MSM.
+    EXPECT_EQ(msm, ctdef->get_min_should_match());
+    EXPECT_EQ(2, ctdef->should_.count_);
+  }
+}
+
 int main(int argc, char **argv)
 {
   OB_LOGGER.set_log_level("INFO");

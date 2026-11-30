@@ -2825,6 +2825,39 @@ TEST_F(SearchTextBindingTest, native_match_rejects_sql_or_but_preserves_scalar_o
   }
 }
 
+// Bool MSM must be resolved with the original clause count before OR merging.
+TEST_F(SearchTextBindingTest, bool_msm_resolves_original_should_count)
+{
+  ObConstRawExpr expr;
+  int32_t msm = -1;
+  struct StringCase { const char *spec_; int64_t count_; int32_t expected_; };
+  const StringCase cases[] = {
+    {"100%", 2, 2}, {"50%", 2, 1}, {"25%", 2, 0},
+    {"-25%", 2, 2}, {"-34%", 3, 2}, {"2<-25% 9<-3", 10, 7},
+    {"1<100%", 2, 2}, {"100%", 0, 0}, {"200%", 2, 2}
+  };
+  for (const auto &c : cases) {
+    ObObj value;
+    value.set_varchar(ObString::make_string(c.spec_));
+    expr.set_value(value);
+    ASSERT_EQ(OB_SUCCESS, ObDSLResolver::resolve_bool_msm(&expr, c.count_, msm)) << c.spec_;
+    EXPECT_EQ(c.expected_, msm) << c.spec_;
+  }
+  const int64_t integers[] = {2, -1, -2, 5};
+  const int32_t expected[] = {2, 1, 0, 2};
+  for (int64_t i = 0; i < 4; ++i) {
+    ObObj value;
+    value.set_int(integers[i]);
+    expr.set_value(value);
+    ASSERT_EQ(OB_SUCCESS, ObDSLResolver::resolve_bool_msm(&expr, 2, msm));
+    EXPECT_EQ(expected[i], msm);
+  }
+  ObObj invalid;
+  invalid.set_varchar(ObString::make_string("invalid%"));
+  expr.set_value(invalid);
+  EXPECT_EQ(OB_INVALID_ARGUMENT, ObDSLResolver::resolve_bool_msm(&expr, 2, msm));
+}
+
 int main(int argc, char **argv)
 {
   int ret = OB_SUCCESS;

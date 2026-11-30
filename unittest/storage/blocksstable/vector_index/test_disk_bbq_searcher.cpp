@@ -12329,7 +12329,8 @@ TEST_F(TestIVFSSTable, async_ivf_query_selects_auto_or_explicit_nprobes)
   sql::TableItem table_item(allocator_);
   sql::ObDMLStmt stmt(stmt::T_SELECT, allocator_);
   sql::ObDSLResolver resolver(resolver_params, nullptr, &stmt, table_item);
-  for (const char *json : {"{\"nprobes\":0}", "{\"ivf_nprobes\":0}", "{\"NPROBES\":0}"}) {
+  for (const char *json : {"{\"nprobes\":0}", "{\"ivf_nprobes\":0}", "{\"NPROBES\":0}",
+       "{\"nprobes\":0.0}", "{\"ivf_nprobes\":0.0}"}) {
     SCOPED_TRACE(json);
     ObIJsonBase *node = nullptr;
     sql::ObDSLKnnQuery::SearchOption *options = nullptr;
@@ -12358,7 +12359,8 @@ TEST_F(TestIVFSSTable, async_ivf_query_selects_auto_or_explicit_nprobes)
     }
   }
   for (const char *json : {"{\"nprobes\":-1}", "{\"nprobes\":65537}",
-       "{\"nprobes\":0.0}", "{\"nprobes\":\"0\"}", "{\"nprobes\":null}",
+       "{\"nprobes\":0.5}", "{\"nprobes\":1.0}", "{\"ivf_nprobes\":0.5}",
+       "{\"nprobes\":\"0\"}", "{\"nprobes\":null}",
        "{\"nprobes\":true}", "{\"nprobes\":0,\"ivf_nprobes\":1}",
        "{\"ivf_nprobes\":0,\"nprobes\":0}"}) {
     SCOPED_TRACE(json);
