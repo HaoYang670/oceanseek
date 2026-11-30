@@ -26606,6 +26606,15 @@ int ObJoinOrder::init_dsl_query(const TableItem *table_item, const PathHelper &h
   } else if (table_item->dsl_query_ != NULL) {
     // use table item's dsl query resolved from DSL resolver
     dsl_query = table_item->dsl_query_;
+  } else if (get_plan()->get_stmt()->has_vec_approx()) {
+    // Native Search FULLTEXT needs Hybrid FTS, but automatic SQL-to-DSL does
+    // not build vector Top-K. Reject this combination before the SQL fallback.
+    if (has_search_text) {
+      ret = OB_NOT_SUPPORTED;
+      LOG_USER_ERROR(OB_NOT_SUPPORTED,
+                     "Combining vector index search with full-text filtering on an async search index is");
+    }
+    // Keep other APPROXIMATE queries on the normal SQL vector path.
   } else if (!has_search_text && !OPT_CTX.is_enable_search_index() &&
              (OB_ISNULL(log_table_hint =
                   get_plan()->get_log_plan_hint().get_log_table_hint(table_item->table_id_)) ||
