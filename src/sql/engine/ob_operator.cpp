@@ -200,7 +200,8 @@ ObOpSpec::ObOpSpec(ObIAllocator &alloc, const ObPhyOperatorType type)
     max_batch_size_(0),
     need_check_output_datum_(false),
     use_rich_format_(false),
-    compress_type_(NONE_COMPRESSOR)
+    compress_type_(NONE_COMPRESSOR),
+    is_block_(false)
 {
 }
 
@@ -222,7 +223,8 @@ OB_SERIALIZE_MEMBER(ObOpSpec,
                     max_batch_size_,
                     need_check_output_datum_,
                     use_rich_format_,
-                    compress_type_);
+                    compress_type_,
+                    is_block_);
 
 DEF_TO_STRING(ObOpSpec)
 {
@@ -2040,7 +2042,7 @@ bool ObOperator::enable_get_next_row() const
     ret = true;
   } else {
     // if new operator is registered, please update this check and phy operator lists below
-    static_assert(PHY_END == PHY_DIRECT_LOAD_STREAM_APPEND + 1, "");
+    static_assert(PHY_END == PHY_VEC_FUNCTION_TABLE + 1, "");
     switch (spec_.type_) {
     case PHY_TABLE_SCAN: // table scan with multi value index/geometry type
     case PHY_BLOCK_SAMPLE_SCAN: // sample scan with geometry type

@@ -152,6 +152,7 @@ PHY_OP_DEF(PHY_EXTERNAL_ROW_SAMPLE_SCAN)
 PHY_OP_DEF(PHY_EXTERNAL_BLOCK_SAMPLE_SCAN)
 PHY_OP_DEF(PHY_SYS_FUNCTION_TABLE_VEC)
 PHY_OP_DEF(PHY_DIRECT_LOAD_STREAM_APPEND)
+PHY_OP_DEF(PHY_VEC_FUNCTION_TABLE)
 PHY_OP_DEF(PHY_END)
 #endif /*PHY_OP_DEF*/
 
@@ -172,6 +173,7 @@ namespace sql
 #include "sql/engine/ob_phy_operator_type.h"
 #undef PHY_OP_DEF
   };
+  static_assert(PHY_VEC_FUNCTION_TABLE == 144, "PHY_VEC_FUNCTION_TABLE wire ID must remain stable");
   const char *get_phy_op_name(ObPhyOperatorType type, bool enable_rich_format = false);
 struct ObPhyOperatorTypeDescSet
 {

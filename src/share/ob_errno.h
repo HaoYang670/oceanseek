@@ -2084,6 +2084,7 @@ constexpr int OB_AP_QUERY_NEED_RETRY = -11128;
 constexpr int OB_KAFKA_ERROR = -11129;
 constexpr int OB_KAFKA_NEED_RETRY = -11130;
 constexpr int OB_ERR_COL_REFERENCED_BY_RLS_POLICY = -11131;
+constexpr int OB_SRF_NOT_ALLOWED = -11132;
 constexpr int OB_AI_REMOTE_SERVICE_ERROR = -11133;
 constexpr int OB_SP_RAISE_APPLICATION_ERROR = -20000;
 constexpr int OB_SP_RAISE_APPLICATION_ERROR_NUM = -21000;
@@ -4622,6 +4623,7 @@ constexpr int OB_ERR_INVALID_DATE_MSG_FMT_V2 = -4219;
 #define OB_KAFKA_ERROR__USER_ERROR_MSG "kafka server throw error: ErrorMsg=%s"
 #define OB_KAFKA_NEED_RETRY__USER_ERROR_MSG "retry with kafka error"
 #define OB_ERR_COL_REFERENCED_BY_RLS_POLICY__USER_ERROR_MSG "Security policy \'%.*s\' uses column \'%.*s\', hence column cannot be dropped or renamed."
+#define OB_SRF_NOT_ALLOWED__USER_ERROR_MSG "set-returning functions '%.*s' usage are not allowed"
 #define OB_AI_REMOTE_SERVICE_ERROR__USER_ERROR_MSG "AI REMOTE SERVICE ERROR: %.*s"
 #define OB_SP_RAISE_APPLICATION_ERROR__USER_ERROR_MSG "%.*s"
 #define OB_SP_RAISE_APPLICATION_ERROR_NUM__USER_ERROR_MSG "error number argument to raise_application_error of '%d' is out of range"
@@ -9686,6 +9688,8 @@ constexpr int OB_ERR_INVALID_DATE_MSG_FMT_V2 = -4219;
 #define OB_KAFKA_NEED_RETRY__OBE_USER_ERROR_MSG "OBE-00600: internal error code, arguments: -11130, retry with kafka error"
 #define OB_ERR_COL_REFERENCED_BY_RLS_POLICY__ORA_USER_ERROR_MSG "ORA-00600: internal error code, arguments: -11131, Security policy \'%.*s\' uses column \'%.*s\', hence column cannot be dropped or renamed."
 #define OB_ERR_COL_REFERENCED_BY_RLS_POLICY__OBE_USER_ERROR_MSG "OBE-00600: internal error code, arguments: -11131, Security policy \'%.*s\' uses column \'%.*s\', hence column cannot be dropped or renamed."
+#define OB_SRF_NOT_ALLOWED__ORA_USER_ERROR_MSG "ORA-00600: internal error code, arguments: -11132, set-returning functions '%.*s' usage are not allowed"
+#define OB_SRF_NOT_ALLOWED__OBE_USER_ERROR_MSG "OBE-00600: internal error code, arguments: -11132, set-returning functions '%.*s' usage are not allowed"
 #define OB_AI_REMOTE_SERVICE_ERROR__ORA_USER_ERROR_MSG "ORA-00600: internal error code, arguments: -11133, AI REMOTE SERVICE ERROR: %.*s"
 #define OB_AI_REMOTE_SERVICE_ERROR__OBE_USER_ERROR_MSG "OBE-00600: internal error code, arguments: -11133, AI REMOTE SERVICE ERROR: %.*s"
 #define OB_SP_RAISE_APPLICATION_ERROR__ORA_USER_ERROR_MSG "ORA%06ld: %.*s"
@@ -9707,7 +9711,7 @@ constexpr int OB_ERR_INVALID_DATE_MSG_FMT_V2 = -4219;
 #define OB_ERR_INVALID_DATE_MSG_FMT_V2__ORA_USER_ERROR_MSG "ORA-01861: Incorrect datetime value for column '%.*s' at row %ld"
 #define OB_ERR_INVALID_DATE_MSG_FMT_V2__OBE_USER_ERROR_MSG "OBE-01861: Incorrect datetime value for column '%.*s' at row %ld"
 
-extern int g_all_ob_errnos[2534];
+extern int g_all_ob_errnos[2535];
 
   const char *ob_error_name(const int oberr);
   const char* ob_error_cause(const int oberr);

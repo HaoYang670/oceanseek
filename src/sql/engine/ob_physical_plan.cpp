@@ -117,6 +117,7 @@ ObPhysicalPlan::ObPhysicalPlan(MemoryContext &mem_context /* = CURRENT_CONTEXT *
     logical_plan_(),
     is_enable_px_fast_reclaim_(false),
     use_rich_format_(false),
+    enable_vec_batch_accum_(false),
     subschema_ctx_(allocator_),
     das_dop_(0),
     disable_auto_memory_mgr_(false),
@@ -241,6 +242,7 @@ void ObPhysicalPlan::reset()
   has_instead_of_trigger_ = false;
   enable_append_ = false;
   use_rich_format_ = false;
+  enable_vec_batch_accum_ = false;
   append_table_id_ = 0;
   stat_.expected_worker_map_.destroy();
   stat_.minimal_worker_map_.destroy();
@@ -961,7 +963,8 @@ OB_SERIALIZE_MEMBER(ObPhysicalPlan,
                     phy_hint_.table_lock_mode_,
                     route_to_column_replica_,
                     need_strong_routing_,
-                    logical_table_ctx_);
+                    logical_table_ctx_,
+                    enable_vec_batch_accum_);
 
 int ObPhysicalPlan::set_table_locations(const ObTablePartitionInfoArray &infos,
                                         ObSchemaGetterGuard &schema_guard)

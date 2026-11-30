@@ -2064,6 +2064,7 @@ static ObExpr::EvalVectorFunc g_expr_eval_vector_functions[] = {
   NULL, // ObExprImageType::eval_image_type_vector,                      /* 333 */
   ObExprRegexpReplace::eval_re2_regexp_replace_vector,                   /* 334 */
   ObExprAIDecide::eval_ai_decide_vector,                                 /* 335 */
+  NULL, // ObExprGeneratorFunc::eval_next_value_vector,                 /* 336 */
 };
 
 REG_SER_FUNC_ARRAY(OB_SFA_SQL_EXPR_EVAL,
