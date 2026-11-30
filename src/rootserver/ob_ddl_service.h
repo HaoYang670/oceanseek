@@ -1766,6 +1766,7 @@ int check_will_be_having_domain_index_operation(
       common::ObMySQLTransaction &trans,
       const share::schema::ObTableSchema &orig_table_schema,
       common::ObSArray<share::schema::ObTableSchema> &new_table_schemas);
+  int check_prohibit_index_add(const obrpc::ObAlterTableArg &alter_table_arg);
  int add_new_index_schema(
       obrpc::ObAlterTableArg &alter_table_arg,
       const share::schema::ObTableSchema &orig_table_schema,

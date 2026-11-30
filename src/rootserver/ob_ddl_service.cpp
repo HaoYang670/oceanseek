@@ -23290,6 +23290,26 @@ int ObDDLService::gen_hidden_index_schema_columns(const ObTableSchema &orig_tabl
   return ret;
 }
 
+int ObDDLService::check_prohibit_index_add(const obrpc::ObAlterTableArg &alter_table_arg)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = 0; OB_SUCC(ret) && i < alter_table_arg.index_arg_list_.count(); ++i) {
+    const ObIndexArg *index_arg = alter_table_arg.index_arg_list_.at(i);
+    if (OB_ISNULL(index_arg)) {
+      ret = OB_INVALID_ARGUMENT;
+      LOG_WARN("index arg should not be null", K(ret));
+    } else if (ObIndexArg::ADD_INDEX == index_arg->index_action_type_) {
+      ret = OB_NOT_SUPPORTED;
+      const char *operation = alter_table_arg.is_convert_to_character_
+          ? "CONVERT TO CHARACTER SET together with adding an index"
+          : "Adding an index together with this table redefinition";
+      LOG_USER_ERROR(OB_NOT_SUPPORTED, operation);
+      LOG_WARN("adding an index during this table redefinition is not supported", K(ret));
+    }
+  }
+  return ret;
+}
+
 int ObDDLService::add_new_index_schema(obrpc::ObAlterTableArg &alter_table_arg,
                                        const share::schema::ObTableSchema &orig_table_schema,
                                        const ObTableSchema &hidden_table_schema,
@@ -23305,7 +23325,18 @@ int ObDDLService::add_new_index_schema(obrpc::ObAlterTableArg &alter_table_arg,
   ObSchemaService *schema_service = schema_service_->get_schema_service();
   if (OB_FAIL(check_inner_stat())) {
     LOG_WARN("variable is not init", K(ret));
+  } else if (alter_table_arg.is_convert_to_character_) {
+    // Even online column changes set is_alter_columns_; they must not bypass the CONVERT restriction.
+    // TODO: Allow ADD INDEX after character conversion supports building new indexes during hidden-table rebuild.
+    if (OB_FAIL(check_prohibit_index_add(alter_table_arg))) {
+      LOG_WARN("failed to check adding an index during character conversion", K(ret));
+    }
   } else if (!alter_table_arg.is_alter_columns_) {
+    // This path only rebuilds existing indexes; silently skipping requested new indexes would report false success.
+    // TODO: Allow ADD INDEX after non-column table redefinition supports building new indexes.
+    if (OB_FAIL(check_prohibit_index_add(alter_table_arg))) {
+      LOG_WARN("failed to check adding an index during non-column table redefinition", K(ret));
+    }
   } else if (OB_ISNULL(schema_service)) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("schema service is null", K(ret), KP(schema_service));
