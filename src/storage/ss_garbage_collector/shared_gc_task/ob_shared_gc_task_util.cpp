@@ -5,6 +5,7 @@
 
 #define USING_LOG_PREFIX STORAGE
 #include "ob_shared_gc_task_util.h"
+#include "lib/mysqlclient/ob_mysql_transaction.h"
 #include "lib/oblog/ob_log.h"
 #include "share/ob_server_struct.h"
 #include "share/ob_max_id_fetcher.h"
@@ -22,7 +23,7 @@ int ObSharedGCTaskUtil::generate_mark_sweep_gc_task(
     const uint64_t tenant_id,
     const int64_t round_id,
     const ObSharedGCMacroIdList &macro_id_list,
-    ObISQLClient &client)
+    ObMySQLTransaction &trans)
 {
   int ret = OB_SUCCESS;
   int64_t task_id = 0;
@@ -31,7 +32,8 @@ int ObSharedGCTaskUtil::generate_mark_sweep_gc_task(
   ObString value;
   if (OB_UNLIKELY(!is_valid_tenant_id(tenant_id)
       || round_id <= 0
-      || !macro_id_list.is_valid())) {
+      || !macro_id_list.is_valid()
+      || !trans.is_started())) {
     ret = OB_INVALID_ARGUMENT;
     LOG_WARN("invalid argument", KR(ret), K(tenant_id), K(round_id), K(macro_id_list));
   } else if (OB_FAIL(macro_id_list.to_value(allocator, value))) {
@@ -40,7 +42,8 @@ int ObSharedGCTaskUtil::generate_mark_sweep_gc_task(
     ret = OB_SIZE_OVERFLOW;
     LOG_WARN("serialized macro id list value size overflow", KR(ret),
         "value_length", value.length(), K(macro_id_list));
-  } else if (OB_FAIL(fetch_task_id_(tenant_id, ObSharedGCTaskType::MARK_SWEEP_GC, task_id))) {
+  } else if (OB_FAIL(ObSSGCIdUtil::fetch_gc_id(
+      trans, tenant_id, OB_MAX_USED_SHARED_MARK_SWEEP_GC_TASK_ID_TYPE, task_id))) {
     LOG_WARN("fail to fetch mark sweep gc task id", KR(ret), K(tenant_id), K(round_id));
   } else {
     task.key_ = ObSharedGCTaskKey(tenant_id,
@@ -48,7 +51,7 @@ int ObSharedGCTaskUtil::generate_mark_sweep_gc_task(
                                   round_id,
                                   task_id);
     task.value_ = value;
-    if (OB_FAIL(ObSharedGCTaskTableOperator::insert_task(task, client))) {
+    if (OB_FAIL(ObSharedGCTaskTableOperator::insert_task(task, trans))) {
       LOG_WARN("fail to insert mark sweep gc task", KR(ret), K(task));
     } else {
       LOG_TRACE("succ to insert mark sweep gc task", K(task));

@@ -15,6 +15,7 @@ namespace oceanbase
 namespace common
 {
 class ObISQLClient;
+class ObMySQLTransaction;
 }
 namespace storage
 {
@@ -36,7 +37,7 @@ public:
       const uint64_t tenant_id,
       const int64_t round_id,
       const ObSharedGCMacroIdList &macro_id_list,
-      common::ObISQLClient &client);
+      common::ObMySQLTransaction &trans);
   // Register a round marker with task_id=0 and an empty value before Study; duplicate keys succeed.
   // The caller must commit the client transaction before uploading diagnose objects.
   static int generate_mark_sweep_gc_diag_task(

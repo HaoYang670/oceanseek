@@ -2849,12 +2849,37 @@ ObSSMarkSweepDiffTask::DiffFn::DiffFn(
 int ObSSMarkSweepDiffTask::DiffFn::insert_task_(const ObSharedGCMacroIdList &macro_id_list)
 {
   int ret = OB_SUCCESS;
+  int64_t stmt_timeout_us = 0;
+  ObTimeoutCtx timeout_ctx;
+  ObMySQLTransaction trans;
+  ObSharedGCControlInfo info;
   if (OB_ISNULL(GCTX.sql_proxy_)) {
     ret = OB_ERR_UNEXPECTED;
     LOG_WARN("sql_proxy is null", KR(ret), K_(ctx));
-  } else if (OB_FAIL(ObSharedGCTaskUtil::generate_mark_sweep_gc_task(
-      ctx_.tenant_id_, ctx_.round_id_, macro_id_list, *GCTX.sql_proxy_))) {
-    LOG_WARN("fail to generate mark sweep gc task", KR(ret), K_(ctx), K(macro_id_list));
+  } else if (OB_FAIL(ObSSGCUtil::get_sql_timeout_us(ctx_.tenant_id_, stmt_timeout_us))) {
+    LOG_WARN("fail to get gc sql timeout", KR(ret), K_(ctx));
+  } else if (OB_FAIL(ObAtomicProtocolUtil::start_trans(ctx_.tenant_id_, stmt_timeout_us,
+      false/*with_snapshot*/, OBCG_STORAGE /*group_id*/, timeout_ctx, trans))) {
+    LOG_WARN("fail to start gc task transaction", KR(ret), K_(ctx));
+  } else {
+    // TODO(likaiying.lky): remove the select_for_update here, after kept_meta_scn refactor.
+    // Keep the round check and task insertion under the control row lock so a
+    // new round cannot start between them. Allocate the task ID in this transaction too.
+    if (OB_FAIL(ObSharedGCControlOperator::select_tenant_id_for_update(trans,
+        ctx_.tenant_id_, info))) {
+      LOG_WARN("fail to lock gc control row", KR(ret), K_(ctx));
+    } else if (OB_UNLIKELY(info.gc_round_id_ != ctx_.round_id_)) {
+      ret = OB_CANCELED;
+      LOG_WARN("gc round changed, cancel mark sweep task insertion", KR(ret), K_(ctx), K(info));
+    } else if (OB_FAIL(ObSharedGCTaskUtil::generate_mark_sweep_gc_task(
+        ctx_.tenant_id_, ctx_.round_id_, macro_id_list, trans))) {
+      LOG_WARN("fail to generate mark sweep gc task", KR(ret), K_(ctx), K(macro_id_list));
+    }
+    int tmp_ret = OB_SUCCESS;
+    if (OB_TMP_FAIL(ObAtomicProtocolUtil::commit_trans(ret, trans))) {
+      ret = (OB_SUCC(ret) ? tmp_ret : ret);
+      LOG_WARN("fail to end gc task transaction", KR(ret), KR(tmp_ret), K_(ctx));
+    }
   }
   return ret;
 }

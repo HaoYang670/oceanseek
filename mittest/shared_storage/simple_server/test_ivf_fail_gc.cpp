@@ -11,8 +11,10 @@
 #include "lib/utility/ob_defer.h"
 #define protected public
 #define private public
+#include "common/ob_timeout_ctx.h"
 #include "lib/container/ob_se_array.h"
 #include "lib/mysqlclient/ob_mysql_proxy.h"
+#include "lib/mysqlclient/ob_mysql_transaction.h"
 #include "lib/restore/ob_object_storage_base.h"
 #include "lib/time/ob_time_utility.h"
 #include "observer/ob_server_struct.h"
@@ -980,8 +982,18 @@ TEST_F(TestIVFFailGC, empty_delta_reuse_survives_gc)
   ASSERT_EQ(OB_ITER_END, iter_ret);
   ASSERT_GE(deleted.count(), obsolete.res_.data_block_ids_.count());
   const int64_t round_id = 230003;
-  ASSERT_EQ(OB_SUCCESS, ObSharedGCTaskUtil::generate_mark_sweep_gc_task(
-      tenant_id_, round_id, deleted, sql_proxy()));
+  {
+    ObTimeoutCtx timeout_ctx;
+    ObMySQLTransaction trans;
+    ASSERT_EQ(OB_SUCCESS, timeout_ctx.set_trx_timeout_us(FAST_SQL_TIMEOUT_US));
+    ASSERT_EQ(OB_SUCCESS, timeout_ctx.set_timeout(FAST_SQL_TIMEOUT_US));
+    ASSERT_EQ(OB_SUCCESS, trans.start(&sql_proxy(), meta_tid(), false /*with_snapshot*/, OBCG_STORAGE));
+    const int gen_ret = ObSharedGCTaskUtil::generate_mark_sweep_gc_task(
+        tenant_id_, round_id, deleted, trans);
+    const int end_ret = trans.end(OB_SUCCESS == gen_ret);
+    ASSERT_EQ(OB_SUCCESS, gen_ret);
+    ASSERT_EQ(OB_SUCCESS, end_ret);
+  }
   ObSharedGCTaskTableRangeIterator iter;
   ASSERT_EQ(OB_SUCCESS, iter.init(tenant_id_, ObSharedGCTaskType::MARK_SWEEP_GC,
       round_id, ObSSGCTaskIdRange(0, INT64_MAX), sql_proxy()));

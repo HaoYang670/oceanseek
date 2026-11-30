@@ -23,11 +23,14 @@
 #include "storage/blocksstable/ob_macro_block_id.h"
 #include "storage/blocksstable/ob_datum_row.h"
 #include "storage/blocksstable/ob_storage_object_type.h"
+#include "storage/ss_garbage_collector/shared_gc_task/ob_shared_gc_task_define.h"
 #include "storage/lob/store/ob_outtable_lob_control_page_iterator.h"
+#include "lib/alloc/ob_malloc_allocator.h"
 #include "lib/mysqlclient/ob_isql_result_handler.h"
 #include "lib/mysqlclient/ob_mysql_connection.h"
 #include "lib/mysqlclient/ob_mysql_connection_pool.h"
 #include "lib/mysqlclient/ob_mysql_result_impl.h"
+#include "lib/worker.h"
 #include "observer/omt/ob_tenant_config_mgr.h"
 #include "lib/hash/ob_hashset.h"
 #include "lib/time/ob_time_utility.h"
@@ -3247,6 +3250,306 @@ public:
   int64_t gc_read_count_;
   int64_t change_round_at_;
 };
+
+// Reuse the control-row result above; user GC additionally reads ID counters by column index.
+class MarkSweepPublishResult : public LobCtrlDeleteResult
+{
+public:
+  MarkSweepPublishResult(sqlclient::ObMySQLStatement &statement, const int64_t round_id)
+    : LobCtrlDeleteResult(statement, LobCtrlDeleteRow(), true, round_id) {}
+  using LobCtrlDeleteResult::get_int;
+  using LobCtrlDeleteResult::get_varchar;
+  int get_int(const char *column, int64_t &value) const override
+  {
+    if (0 == STRCMP(column, "tenant_id")) {
+      value = 1002;
+      return OB_SUCCESS;
+    }
+    return LobCtrlDeleteResult::get_int(column, value);
+  }
+  int get_varchar(const int64_t column, ObString &value) const override
+  {
+    EXPECT_EQ(0, column);
+    value = ObString::make_string("41");
+    return OB_SUCCESS;
+  }
+};
+
+class MarkSweepPublishResultHandler : public sqlclient::ObISQLResultHandler
+{
+public:
+  explicit MarkSweepPublishResultHandler(const int64_t round_id)
+    : statement_(), result_(statement_, round_id) {}
+  sqlclient::ObMySQLResult *mysql_result() override { return &result_; }
+private:
+  sqlclient::ObMySQLStatement statement_;
+  MarkSweepPublishResult result_;
+};
+
+class MarkSweepPublishConnection : public sqlclient::ObMySQLConnection
+{
+public:
+  MarkSweepPublishConnection()
+    : round_id_(72), read_ret_(OB_SUCCESS), insert_ret_(OB_SUCCESS), commit_ret_(OB_SUCCESS),
+      starts_(0), commits_(0), rollbacks_(0), control_reads_(0), counter_reads_(0),
+      counter_writes_(0), inserts_(0), committed_id_(41), committed_tasks_(0),
+      pending_id_(41), pending_tasks_(0), in_trans_(false) {}
+  using ObMySQLConnection::execute_read;
+  int execute_read(const uint64_t tenant_id, const ObString &sql, ObISQLClient::ReadResult &result,
+      const bool = false, const ObAddr * = nullptr) override
+  {
+    EXPECT_EQ(1001U, tenant_id);
+    EXPECT_TRUE(in_trans_);
+    const std::string text(sql.ptr(), sql.length());
+    EXPECT_NE(std::string::npos, text.find("FOR UPDATE"));
+    if (text.find("__all_shared_gc_control") != std::string::npos) {
+      ++control_reads_;
+      if (OB_SUCCESS != read_ret_) {
+        return read_ret_;
+      }
+    } else {
+      EXPECT_NE(std::string::npos, text.find("__all_sys_stat"));
+      EXPECT_GT(control_reads_, 0);
+      ++counter_reads_;
+    }
+    MarkSweepPublishResultHandler *handler = nullptr;
+    return result.create_handler(handler, round_id_);
+  }
+  int execute_write(const uint64_t tenant_id, const ObString &sql, int64_t &affected_rows,
+      const bool = false, const ObAddr * = nullptr) override
+  {
+    EXPECT_EQ(1001U, tenant_id);
+    EXPECT_TRUE(in_trans_);
+    EXPECT_GT(control_reads_, 0);
+    std::string text;
+    for (int64_t i = 0; i < sql.length(); ++i) {
+      if (' ' != sql.ptr()[i] && '`' != sql.ptr()[i]) {
+        text += sql.ptr()[i];
+      }
+    }
+    affected_rows = 0;
+    if (text.find("UPDATE__all_sys_stat") != std::string::npos) {
+      EXPECT_GT(counter_reads_, 0);
+      EXPECT_NE(std::string::npos, text.find("ob_max_used_shared_user_mark_sweep_gc_task_id"));
+      EXPECT_NE(std::string::npos, text.find("VALUE='42'"));
+      ++counter_writes_;
+      pending_id_ = 42;
+    } else {
+      EXPECT_NE(std::string::npos, text.find("INSERTINTO__all_shared_gc_task"));
+      EXPECT_NE(std::string::npos, text.find("(1002,1,72,42,"));
+      EXPECT_EQ(42, pending_id_);
+      EXPECT_EQ(1, counter_writes_);
+      ++inserts_;
+      if (OB_SUCCESS != insert_ret_) {
+        return insert_ret_;
+      }
+      ++pending_tasks_;
+    }
+    affected_rows = 1;
+    return OB_SUCCESS;
+  }
+  int start_transaction(const uint64_t &tenant_id, const bool = false) override
+  {
+    EXPECT_EQ(1001U, tenant_id);
+    EXPECT_FALSE(in_trans_);
+    ++starts_;
+    in_trans_ = true;
+    return OB_SUCCESS;
+  }
+  int commit() override
+  {
+    EXPECT_TRUE(in_trans_);
+    ++commits_;
+    if (OB_SUCCESS == commit_ret_) {
+      committed_id_ = pending_id_;
+      committed_tasks_ += pending_tasks_;
+    }
+    in_trans_ = false;
+    return commit_ret_;
+  }
+  int rollback() override
+  {
+    EXPECT_TRUE(in_trans_);
+    ++rollbacks_;
+    pending_id_ = committed_id_;
+    pending_tasks_ = 0;
+    in_trans_ = false;
+    return OB_SUCCESS;
+  }
+  int64_t round_id_;
+  int read_ret_;
+  int insert_ret_;
+  int commit_ret_;
+  int64_t starts_;
+  int64_t commits_;
+  int64_t rollbacks_;
+  int64_t control_reads_;
+  int64_t counter_reads_;
+  int64_t counter_writes_;
+  int64_t inserts_;
+  int64_t committed_id_;
+  int64_t committed_tasks_;
+  int64_t pending_id_;
+  int64_t pending_tasks_;
+  bool in_trans_;
+};
+
+class MarkSweepPublishPool : public sqlclient::ObMySQLConnectionPool
+{
+public:
+  explicit MarkSweepPublishPool(MarkSweepPublishConnection &connection)
+    : connection_(connection), acquires_(0), releases_(0) {}
+  using ObMySQLConnectionPool::acquire;
+  using ObMySQLConnectionPool::release;
+  int acquire(const uint64_t tenant_id, sqlclient::ObISQLConnection *&connection,
+      ObISQLClient *, const int32_t) override
+  {
+    EXPECT_EQ(1001U, tenant_id);
+    EXPECT_EQ(0, acquires_++);
+    connection = &connection_;
+    return OB_SUCCESS;
+  }
+  int release(sqlclient::ObISQLConnection *connection, const bool) override
+  {
+    EXPECT_EQ(&connection_, connection);
+    EXPECT_FALSE(connection_.in_trans_);
+    ++releases_;
+    return OB_SUCCESS;
+  }
+  MarkSweepPublishConnection &connection_;
+  int64_t acquires_;
+  int64_t releases_;
+};
+
+// No observer or temporary-file setup: exercise the production Diff publisher through one SQL connection.
+class TestSSMarkSweepPublish : public ::testing::Test
+{
+public:
+  TestSSMarkSweepPublish() : pool_(connection_), old_proxy_(nullptr) {}
+  static void SetUpTestCase()
+  {
+    // Task serialization allocates from the user tenant; tenant config alone does not create its allocator.
+    lib::ObMallocAllocator *allocator = lib::ObMallocAllocator::get_instance();
+    ASSERT_EQ(OB_SUCCESS, allocator->create_and_add_tenant_allocator(1002));
+    ASSERT_EQ(OB_SUCCESS, allocator->set_tenant_limit(1002, 1LL << 30));
+  }
+  static void TearDownTestCase()
+  {
+    EXPECT_EQ(OB_SUCCESS, lib::ObMallocAllocator::get_instance()->recycle_tenant_allocator(1002));
+  }
+  void SetUp() override
+  {
+    old_proxy_ = GCTX.sql_proxy_;
+    ASSERT_EQ(OB_SUCCESS, omt::ObTenantConfigMgr::get_instance().add_tenant_config(1002));
+    ASSERT_EQ(OB_SUCCESS, proxy_.init(&pool_));
+    GCTX.sql_proxy_ = &proxy_;
+  }
+  void TearDown() override
+  {
+    GCTX.sql_proxy_ = old_proxy_;
+    EXPECT_EQ(1, pool_.acquires_);
+    EXPECT_EQ(1, pool_.releases_);
+    EXPECT_EQ(1, connection_.starts_);
+    EXPECT_FALSE(connection_.in_trans_);
+  }
+  int publish_()
+  {
+    lib::WorkerTimeoutGuard timeout_guard(INT64_MAX);
+    ObSSMarkSweepCtx ctx;
+    ctx.tenant_id_ = 1002;
+    ctx.round_id_ = 72;
+    ObSSMarkSweepDiffTask task;
+    const ObGCMacroBlockItem *item = nullptr;
+    int64_t del_count = 0;
+    int64_t kept_count = 0;
+    int64_t task_count = 0;
+    ObSSMarkSweepDiffTask::DiffFn fn(task, ctx, item, del_count, kept_count, task_count);
+    ObSharedGCMacroIdList list;
+    int ret = list.add(make_id(1));
+    if (OB_SUCCESS == ret) {
+      const int64_t original_size = list.get_serialize_size();
+      int64_t serialized_size = original_size;
+      ret = fn.insert_task_and_reset_list_(list, serialized_size);
+      // A failed publication must leave the batch and its accounting available to the caller.
+      if (OB_SUCCESS == ret) {
+        EXPECT_TRUE(list.empty());
+        EXPECT_EQ(1, task_count);
+        EXPECT_EQ(list.get_serialize_size(), serialized_size);
+      } else {
+        EXPECT_EQ(1, list.count());
+        EXPECT_EQ(make_id(1), list.at(0));
+        EXPECT_EQ(0, task_count);
+        EXPECT_EQ(original_size, serialized_size);
+      }
+    }
+    return ret;
+  }
+  void expect_rollback_()
+  {
+    EXPECT_EQ(0, connection_.commits_);
+    EXPECT_EQ(1, connection_.rollbacks_);
+    EXPECT_EQ(41, connection_.committed_id_);
+    EXPECT_EQ(0, connection_.committed_tasks_);
+    EXPECT_EQ(41, connection_.pending_id_);
+    EXPECT_EQ(0, connection_.pending_tasks_);
+  }
+  MarkSweepPublishConnection connection_;
+  MarkSweepPublishPool pool_;
+  ObMySQLProxy proxy_;
+  ObMySQLProxy *old_proxy_;
+};
+
+TEST_F(TestSSMarkSweepPublish, matching_round_commits_id_and_task_together)
+{
+  ASSERT_EQ(OB_SUCCESS, publish_());
+  EXPECT_EQ(1, connection_.counter_writes_);
+  EXPECT_EQ(1, connection_.inserts_);
+  EXPECT_EQ(1, connection_.commits_);
+  EXPECT_EQ(0, connection_.rollbacks_);
+  EXPECT_EQ(42, connection_.committed_id_);
+  EXPECT_EQ(1, connection_.committed_tasks_);
+}
+
+TEST_F(TestSSMarkSweepPublish, stale_round_cancels_before_id_allocation)
+{
+  connection_.round_id_ = 73;
+  ASSERT_EQ(OB_CANCELED, publish_());
+  EXPECT_EQ(1, connection_.control_reads_);
+  EXPECT_EQ(0, connection_.counter_reads_);
+  EXPECT_EQ(0, connection_.counter_writes_);
+  EXPECT_EQ(0, connection_.inserts_);
+  expect_rollback_();
+}
+
+TEST_F(TestSSMarkSweepPublish, control_read_error_does_not_publish)
+{
+  connection_.read_ret_ = OB_TIMEOUT;
+  ASSERT_EQ(OB_TIMEOUT, publish_());
+  EXPECT_EQ(1, connection_.control_reads_);
+  EXPECT_EQ(0, connection_.counter_reads_);
+  EXPECT_EQ(0, connection_.counter_writes_);
+  EXPECT_EQ(0, connection_.inserts_);
+  expect_rollback_();
+}
+
+TEST_F(TestSSMarkSweepPublish, insert_error_rolls_back_id_allocation)
+{
+  connection_.insert_ret_ = OB_TIMEOUT;
+  ASSERT_EQ(OB_TIMEOUT, publish_());
+  EXPECT_EQ(1, connection_.counter_writes_);
+  EXPECT_EQ(1, connection_.inserts_);
+  expect_rollback_();
+}
+
+TEST_F(TestSSMarkSweepPublish, commit_error_is_propagated)
+{
+  connection_.commit_ret_ = OB_TIMEOUT;
+  ASSERT_EQ(OB_TIMEOUT, publish_());
+  EXPECT_EQ(1, connection_.counter_writes_);
+  EXPECT_EQ(1, connection_.inserts_);
+  EXPECT_EQ(1, connection_.commits_);
+  EXPECT_EQ(0, connection_.rollbacks_);
+}
 
 class TestLobCtrlGCDeleteFile : public TestLobCtrlGCDiffFile
 {
