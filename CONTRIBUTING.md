@@ -15,7 +15,7 @@ First, fork the [oceanbase repository](https://github.com/oceanbase/oceanseek) t
 
 ### Clone Your Own Repository
 ```bash
-git clone https://github.com/`your-github-name`/oceanbase
+git clone https://github.com/`your-github-name`/oceanseek
 ```
 ### Navigate to the Project Directory 📁
 ```bash
