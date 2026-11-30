@@ -2527,6 +2527,11 @@ int ObExprOperator::calc_cmp_type3(ObExprResType &type,
   int ret = OB_SUCCESS;
   // cmp type
   ObObjType cmp_type = type1.get_type();
+  const bool lower_is_date = type2.is_mysql_date_or_date()
+      || type2.is_mysql_datetime_or_datetime() || type2.is_timestamp();
+  const bool upper_is_date = type3.is_mysql_date_or_date()
+      || type3.is_mysql_datetime_or_datetime() || type3.is_timestamp();
+  const ObExprResType &other_bound = lower_is_date ? type3 : type2;
   if (is_oracle_mode() && (type1.is_blob() || type1.is_blob_locator()
     || type2.is_blob() || type2.is_blob_locator()
     || type3.is_blob() || type3.is_blob_locator())) {
@@ -2535,6 +2540,12 @@ int ObExprOperator::calc_cmp_type3(ObExprResType &type,
   } else if (type1.is_roaringbitmap() || type2.is_roaringbitmap() || type3.is_roaringbitmap()) {
     ret = OB_ERR_INVALID_TYPE_FOR_OP;
     LOG_WARN("Incorrect cmp type with roaringbitmap arguments", K(type1), K(type2), K(type3), K(type_),K(ret));
+  } else if (is_mysql_mode() && (T_OP_BTW == type_ || T_OP_NOT_BTW == type_)
+             && type1.is_numeric_type() && (lower_is_date || upper_is_date)
+             && ((lower_is_date && upper_is_date) || other_bound.is_numeric_type()
+                 || other_bound.is_character_type() || other_bound.is_text() || other_bound.is_null())) {
+    // MySQL compares date bounds by their numeric values when the probe is numeric.
+    cmp_type = ObDoubleType;
   } else if (OB_SUCC(ObExprResultTypeUtil::get_relational_cmp_type(cmp_type, type2.get_type(), cmp_type))) {
     if (OB_UNLIKELY(ObMaxType == cmp_type)) {
       ret = OB_INVALID_ARGUMENT; // not compatible input

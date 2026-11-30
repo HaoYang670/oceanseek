@@ -4899,15 +4899,17 @@ int ObRawExprResolverImpl::process_between_node(const ParseNode *node, ObRawExpr
         // skip rewrite, relevant issue : 
       } else if (btw_params[1]->is_const_expr()
                  && btw_params[2]->is_const_expr()) {
-        // We will transform if the second and the third param are both const value or const expr
-        // and the result meta types of them are same.
-        // Why need const? Because 'resolve_columns' is called later than 'expr_resolver.resolve'.
         if (OB_FAIL(btw_params[1]->deduce_type(ctx_.session_info_))) {
           LOG_WARN("fail to deduce_type child 2 of between node", K(ret));
         } else if (OB_FAIL(btw_params[2]->deduce_type(ctx_.session_info_))) {
           LOG_WARN("fail to deduce_type child 3 of between node", K(ret));
         } else if (btw_params[1]->get_result_meta() == btw_params[2]->get_result_meta()) {
-          can_transform_in_mysql_mode = true;
+          const ObObjMeta &bound_meta = btw_params[1]->get_result_meta();
+          // A numeric probe compares date bounds as numbers in BETWEEN. Column types are
+          // resolved later, so only split date bounds when the probe already has the same type.
+          can_transform_in_mysql_mode = btw_params[0]->get_result_meta() == bound_meta
+              || !(bound_meta.is_mysql_date_or_date() || bound_meta.is_mysql_datetime_or_datetime()
+                   || bound_meta.is_timestamp());
         }
       }
     }
@@ -4952,8 +4954,6 @@ int ObRawExprResolverImpl::process_between_node(const ParseNode *node, ObRawExpr
   return ret;
 }
 
-// We will transform between to >= and <= all the time in oracle mode
-// or while the result meta type of second param and the third param are same in mysql mode
 // expr1 NOT BETWEEN expr2 AND expr3 ==>  NOT (expr1 >= expr2 AND expr1 <= expr3)
 // expr1 BETWEEN expr2 AND expr3 ==> expr1 >= expr2 AND expr1 <= expr3
 int ObRawExprResolverImpl::transform_between_expr(
