@@ -1961,7 +1961,7 @@ const int64_t OB_DEFAULT_LOB_INROW_THRESHOLD = 4096; // 4K
 
 const int64_t OB_MIN_LOB_INTABLE_THRESHOLD = 0;
 const int64_t OB_MAX_LOB_INTABLE_THRESHOLD = INT64_MAX;
-const int64_t OB_DEFAULT_LOB_INTABLE_THRESHOLD = 2L * 1024L * 1024L;
+const int64_t OB_DEFAULT_LOB_INTABLE_THRESHOLD = INT64_MAX;
 
 // this's used for ob_default_lob_inrow_threshold system variable
 // used to set the default inrow threshold for newly created tables

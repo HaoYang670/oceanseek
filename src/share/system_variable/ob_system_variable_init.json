@@ -11999,8 +11999,8 @@
   "ob_default_lob_intable_threshold": {
     "id": 10767,
     "name": "ob_default_lob_intable_threshold",
-    "default_value": "2097152",
-    "base_value": "2097152",
+    "default_value": "9223372036854775807",
+    "base_value": "9223372036854775807",
     "data_type": "int",
     "info": "Default lob_intable_threshold in newly created tables, in bytes.",
     "flags": "GLOBAL | SESSION | MYSQL_ONLY",

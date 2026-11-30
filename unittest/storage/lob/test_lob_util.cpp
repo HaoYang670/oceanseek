@@ -87,7 +87,7 @@ TEST_F(TestLobUtil, unsupported_outtable_write_uses_intable)
   ASSERT_FALSE(ctx.allow_outtable_lob_);
   ASSERT_FALSE(ctx.can_write_outtable());
 
-  const uint64_t byte_lengths[] = {1, OB_DEFAULT_LOB_INTABLE_THRESHOLD + 1, UINT64_MAX};
+  const uint64_t byte_lengths[] = {1, static_cast<uint64_t>(OB_DEFAULT_LOB_INTABLE_THRESHOLD) + 1, UINT64_MAX};
   for (int64_t i = 0; i < ARRAYSIZEOF(byte_lengths); ++i) {
     bool is_outtable = true;
     ASSERT_EQ(OB_SUCCESS, ObLobUtil::check_write_outtable(ctx, byte_lengths[i], is_outtable));

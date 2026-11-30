@@ -11714,7 +11714,7 @@ static struct VarsInit{
     }();
 
     [&] (){
-      ObSysVars[850].default_value_ = "2097152" ;
+      ObSysVars[850].default_value_ = "9223372036854775807" ;
       ObSysVars[850].info_ = "Default lob_intable_threshold in newly created tables, in bytes." ;
       ObSysVars[850].name_ = "ob_default_lob_intable_threshold" ;
       ObSysVars[850].data_type_ = ObIntType ;
@@ -11724,7 +11724,7 @@ static struct VarsInit{
       ObSysVars[850].id_ = SYS_VAR_OB_DEFAULT_LOB_INTABLE_THRESHOLD ;
       cur_max_var_id = MAX(cur_max_var_id, static_cast<int64_t>(SYS_VAR_OB_DEFAULT_LOB_INTABLE_THRESHOLD)) ;
       ObSysVarsIdToArrayIdx[SYS_VAR_OB_DEFAULT_LOB_INTABLE_THRESHOLD] = 850 ;
-      ObSysVars[850].base_value_ = "2097152" ;
+      ObSysVars[850].base_value_ = "9223372036854775807" ;
     ObSysVars[850].alias_ = "OB_SV_DEFAULT_LOB_INTABLE_THRESHOLD" ;
     }();
 

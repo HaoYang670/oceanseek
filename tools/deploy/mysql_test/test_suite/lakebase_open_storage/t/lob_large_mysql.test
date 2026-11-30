@@ -8,6 +8,7 @@ set global ob_sql_work_area_percentage=90;
 disconnect default;
 sleep 1;
 connect (default,$OBMYSQL_MS0,admin@mysql,admin,test,$OBMYSQL_PORT);
+SET SESSION ob_default_lob_intable_threshold = 2097152;
 set @@session.explicit_defaults_for_timestamp=off;
 set @@recyclebin = off;
 set ob_query_timeout=1000000000;
