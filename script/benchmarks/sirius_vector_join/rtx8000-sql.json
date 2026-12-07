@@ -1,0 +1,55 @@
+{
+  "staging_ms": 1585.7894589998978,
+  "cpu_reference_ms": {
+    "1": 77.07598900015,
+    "8": 241.6061809999519,
+    "64": 1583.2589629999347,
+    "256": 6087.759781999921
+  },
+  "singleton_stage_ms": 360.42279100001906,
+  "extension_load_ms": 407.1372999997038,
+  "corpus_pin_ms": 59.3078929996409,
+  "batch": {
+    "64": {
+      "probe_pin_ms": 2.492945999620133,
+      "first_ms": 58.56927100012399,
+      "warm_median_ms": 2.2714649994668434,
+      "matched_pairs": 640,
+      "max_abs_error": 1.1920928955078125e-07
+    },
+    "1": {
+      "probe_pin_ms": 1.1923980000574375,
+      "first_ms": 1.9573359995774808,
+      "warm_median_ms": 1.7480330006947042,
+      "matched_pairs": 10,
+      "max_abs_error": 1.1920928955078125e-07
+    },
+    "8": {
+      "probe_pin_ms": 0.9416590000910219,
+      "first_ms": 2.044845999989775,
+      "warm_median_ms": 1.8906670002252213,
+      "matched_pairs": 80,
+      "max_abs_error": 1.7881393432617188e-07
+    },
+    "256": {
+      "probe_pin_ms": 2.730745000008028,
+      "first_ms": 3.721136999956798,
+      "warm_median_ms": 3.9656620001551346,
+      "matched_pairs": 2560,
+      "max_abs_error": 1.7881393432617188e-07
+    }
+  },
+  "singleton_pin_ms": 60.915497999303625,
+  "singleton_joins64": {
+    "first_ms": 138.5399740001958,
+    "warm_median_ms": 133.68818900016777,
+    "matched_pairs": 640,
+    "max_abs_error": 2.384185791015625e-07
+  },
+  "serial64": {
+    "first_ms": 3944.1768149999916,
+    "warm_median_ms": 3902.515925999978,
+    "matched_pairs": 640,
+    "max_abs_error": 2.384185791015625e-07
+  }
+}

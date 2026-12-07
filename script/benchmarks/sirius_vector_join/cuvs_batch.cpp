@@ -6,10 +6,13 @@
 #include <cstdlib>
 #include <cuda_runtime_api.h>
 #include <cuvs/neighbors/brute_force.h>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 #include <omp.h>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -61,7 +64,38 @@ struct DeviceMatrix {
   void *data() const { return tensor.dl_tensor.data; }
 };
 
-int main() {
+// Write native-endian FP32 rows for sirius_sql.py; export requires no CUDA device.
+void write_fixture(const std::filesystem::path &dir,
+                   const std::vector<float> &corpus,
+                   const std::vector<float> &probes) {
+  if (!std::filesystem::create_directory(dir))
+    throw std::runtime_error("fixture directory already exists");
+  auto write = [&](const char *name, const std::vector<float> &rows) {
+    std::ofstream out;
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out.open(dir / name, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(rows.data()),
+              static_cast<std::streamsize>(rows.size() * sizeof(float)));
+    out.close();
+  };
+  try {
+    write("corpus.bin", corpus);
+    write("queries.bin", probes);
+  } catch (...) {
+    std::error_code ignored;
+    std::filesystem::remove(dir / "corpus.bin", ignored);
+    std::filesystem::remove(dir / "queries.bin", ignored);
+    std::filesystem::remove(dir, ignored);
+    throw;
+  }
+}
+
+int main(int argc, char **argv) {
+  bool export_only = argc == 3 && std::string_view(argv[1]) == "--write-fixture";
+  if (argc != 1 && !export_only) {
+    std::fprintf(stderr, "usage: %s [--write-fixture NEW_DIRECTORY]\n", argv[0]);
+    return 2;
+  }
   constexpr int n = 32768, d = 768, k = 10, max_q = 256;
   std::mt19937 rng(42);
   std::normal_distribution<float> normal;
@@ -78,6 +112,15 @@ int main() {
     return matrix;
   };
   auto base = generate(n), query = generate(max_q);
+  if (export_only) {
+    try {
+      write_fixture(argv[2], base, query);
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "fixture export failed: %s\n", error.what());
+      return 1;
+    }
+    return 0;
+  }
   std::printf("%s, BLAS threads=%d, OpenMP threads=%d\n", openblas_get_config(),
               openblas_get_num_threads(), omp_get_max_threads());
   cuvsResources_t res{};

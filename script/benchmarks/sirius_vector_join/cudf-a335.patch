@@ -1,0 +1,35 @@
+diff --git a/src/op/scan/parquet_gpu_ingestible.cpp b/src/op/scan/parquet_gpu_ingestible.cpp
+index 0fa444e..c97a382 100644
+--- a/src/op/scan/parquet_gpu_ingestible.cpp
++++ b/src/op/scan/parquet_gpu_ingestible.cpp
+@@ -811,7 +811,7 @@ std::unique_ptr<scan_info> parquet_gpu_ingestible::build_file_scan_info(
+     hybrid_scan_reader footer_reader(cudf::host_span<uint8_t const>(footer->data(), footer->size()),
+                                      _plan->carrier_batch_index ? *_natural_reader_options : opts);
+     file_metadata =
+-      std::make_shared<cudf::io::parquet::FileMetaData const>(footer_reader.parquet_metadata());
++      footer_reader.parquet_metadata();
+     // Park the parse in the ioctx metadata store so a later scan of the same
+     // file skips the footer fetch + Thrift parse (the read above already
+     // dereferences *sirius_ds, so it is non-null here). Best-effort.
+diff --git a/src/scan_manager/sirius_scan_manager.cpp b/src/scan_manager/sirius_scan_manager.cpp
+index 81f604d..ec107fc 100644
+--- a/src/scan_manager/sirius_scan_manager.cpp
++++ b/src/scan_manager/sirius_scan_manager.cpp
+@@ -1420,7 +1420,7 @@ parquet_bind_result sirius_scan_manager::describe_parquet(std::string const& uri
+       cudf::host_span<std::uint8_t const>(footer_buffer->data(), footer_buffer->size()),
+       reader_options};
+     file_metadata =
+-      std::make_shared<cudf::io::parquet::FileMetaData const>(reader.parquet_metadata());
++      reader.parquet_metadata();
+     [[maybe_unused]] auto const stored = datasource->store_metadata(
+       std::make_shared<op::scan::parquet_metadata>(file_metadata, footer_byte_len));
+   }
+@@ -2919,7 +2919,7 @@ std::size_t sirius_scan_manager::pin_parquet_ranges(
+         cudf::host_span<std::uint8_t const>(footer_buffer->data(), footer_buffer->size()),
+         probe_options};
+       file_metadata =
+-        std::make_shared<cudf::io::parquet::FileMetaData const>(reader.parquet_metadata());
++        reader.parquet_metadata();
+       std::ignore = datasource->store_metadata(
+         std::make_shared<op::scan::parquet_metadata>(file_metadata, footer_byte_len));
+     }
