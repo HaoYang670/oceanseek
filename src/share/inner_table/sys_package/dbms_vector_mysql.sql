@@ -66,6 +66,12 @@ CREATE OR REPLACE PACKAGE dbms_vector AUTHID CURRENT_USER
     IN     item                    VARCHAR(65535),
     IN     value                   VARCHAR(65535));
 
+  FUNCTION sirius_topk (
+    IN probe_table VARCHAR(256), IN probe_id_column VARCHAR(256), IN probe_vector_column VARCHAR(256),
+    IN corpus_table VARCHAR(256), IN corpus_id_column VARCHAR(256), IN corpus_vector_column VARCHAR(256),
+    IN probe_limit INT, IN top_k INT, IN pack_tile_rows INT DEFAULT 0)
+  RETURN VARCHAR(65535);
+
   FUNCTION query_recall (
     IN     sql_query         LONGTEXT)
   RETURN FLOAT;

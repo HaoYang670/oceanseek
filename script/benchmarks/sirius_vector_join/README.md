@@ -4,6 +4,35 @@ This experiment evaluates an explicit batch of independent searches over one eli
 
 ## Executing against one authoritative corpus
 
+### In-observer GPU prototype for native tables
+
+The fork adds an opt-in `DBMS_VECTOR.SIRIUS_TOPK` function. It reads the caller's two native tables using typed SQL cursors at one SCN. Only probe IDs, matching document IDs and cosine distances are returned. By default the integration borrows each inline native VECTOR: the GPU finishes reading its mapped host address **before** the cursor advances. Aligned rows use the Sirius cosine primitive. A CUDA row kernel reads unaligned FP32 coordinates as bytes. There is no client-side corpus scan, DuckDB table, corpus upload, or integration-owned packed corpus buffer on this path. The small probe matrix is uploaded once. Native storage may still fetch or decode rows into the SQL executor, and GPU reads still travel over PCIe. In a distributed plan the native scan may fetch rows from another observer; this prototype performs reduction on the invoking observer.
+
+```sql
+SELECT DBMS_VECTOR.SIRIUS_TOPK(
+    'probes', 'id', 'v', 'corpus', 'id', 'v', 64, 10);
+```
+
+The arguments name two tables in the current database. Each needs a signed BIGINT primary key and a finite, nonzero dense FP32 VECTOR of the same dimension. The probe limit selects rows in key order. The function checks read privileges on both tables, bounds its result, and returns JSON triples. Strict mode rejects out-of-row or unmappable corpus vectors. For workloads that permit one bounded host copy, an optional positive ninth argument, `pack_tile_rows`, opts into batching (1–4,096 rows, additionally capped at **4 MiB**). The native cursor then fills a reusable host tile and Sirius searches all its rows together. Neither mode keeps a replica across requests. This experimental entry point operates on whole base tables; per-request filters and hybrid scoring require further integration.
+
+To enable it in a source build, build the bridge with `build_sirius_host_batch.sh` and pass the resulting absolute path as `-DOB_SIRIUS_HOST_BATCH_LIBRARY=/path/to/libsirius_host_batch.so` at configure time. The GPU and its compatible runtime libraries must be available to the resulting observer process. Default builds do not link GPU libraries. `check_observer_topk.py` exercises the SQL entry on an enabled server, compares its returned IDs and distances with native SQL, and can verify denial of access for a restricted user.
+
+**Validation boundary.** The GPU bridge, aligned/unaligned row reads and tile reduction ran on the RTX 8000. The enabled and disabled package translation units compiled with two temporary guards for unrelated upstream shared-storage declarations. The SQL function has yet to run in a linked observer. The upstream source requires `palf_ffi.h` from the unavailable `libpalf-1.3.4-52026111919` SDK in its shared-storage configuration. Turning off shared storage exposes unguarded shared-storage symbols in unrelated upstream code. The published-release measurements below exercise separate paths.
+
+**Cost of strict borrowing.** On the aligned FP32 fixture, the actual C++ bridge and observer reducer took **5.92 s** when called once per document, versus **117 ms** when packing 1,365 rows per call. Both returned all 640 expected neighbors. This control excludes SQL and storage execution. The current native row cursor gives only a single row a guaranteed lifetime; receiving a whole batch of still-valid native buffers would allow a GPU operator to amortize launches and registrations without packing. In a distributed OceanSeek plan, native execution can also fetch data between observers. [Control timings and transfer accounting](native-data-path-results.json)
+
+To reproduce the reducer control separately from SQL, run these commands from the repository root after building the bridge. The program reports timing to standard error and writes the 640 result triples to standard output.
+
+```sh
+g++ -std=c++17 -O2 -I src script/benchmarks/sirius_vector_join/observer_reducer_control.cpp \
+  -L/tmp -Wl,-rpath,/tmp -Wl,-rpath-link,"$P/lib" -lsirius_host_batch -o /tmp/check-reducer
+LD_LIBRARY_PATH="/tmp:$P/lib:$P/targets/x86_64-linux/lib" /tmp/check-reducer \
+  /tmp/sirius-vectors/corpus.bin /tmp/sirius-vectors/queries.bin 0
+# Use 1365 as the last argument for the bounded 4 MiB control.
+```
+
+### Measured on the published 4.6.3.0 release
+
 **Native OceanSeek tables.** `native_in_place.py` runs exact SQL on the observer and sends only probe keys, winning document keys and distances over MySQL. Four connections read both tables at the same explicit SCN. With 64 probes already in a table, the median of three warm requests was **614 ms**, including discovering the probe IDs and fetching all 640 hits. This CPU path is available in the stock 4.6.3.0 server. It needs signed, unique document and probe keys and requires permission to read the tables at the chosen snapshot. [Measurement](native-data-path-results.json)
 
 ```sh

@@ -148,6 +148,13 @@ CREATE OR REPLACE PACKAGE BODY dbms_vector
   RETURN VARCHAR(65535);
   PRAGMA INTERFACE(C, DBMS_VECTOR_MYSQL_INDEX_VECTOR_MEMORY_ESTIMATE);
 
+  FUNCTION sirius_topk (
+    IN probe_table VARCHAR(256), IN probe_id_column VARCHAR(256), IN probe_vector_column VARCHAR(256),
+    IN corpus_table VARCHAR(256), IN corpus_id_column VARCHAR(256), IN corpus_vector_column VARCHAR(256),
+    IN probe_limit INT, IN top_k INT, IN pack_tile_rows INT DEFAULT 0)
+  RETURN VARCHAR(65535);
+  PRAGMA INTERFACE(C, DBMS_VECTOR_MYSQL_SIRIUS_TOPK);
+
   FUNCTION query_recall (
     IN     sql_query         LONGTEXT)
   RETURN FLOAT;

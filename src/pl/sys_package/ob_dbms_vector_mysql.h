@@ -33,6 +33,7 @@ public:
   DECLARE_FUNC(index_vector_memory_advisor);
   DECLARE_FUNC(index_vector_memory_estimate);
   DECLARE_FUNC(query_recall);
+  DECLARE_FUNC(sirius_topk);
   DECLARE_FUNC(index_recall);
   DECLARE_FUNC(set_attribute);
   DECLARE_FUNC(alter_index_params);

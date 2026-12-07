@@ -72,6 +72,7 @@ ob_set_subtarget(ob_pl sys_package
   sys_package/ob_dbms_balance.cpp
   sys_package/ob_dbms_limit_calculator_mysql.cpp
   sys_package/ob_dbms_vector_mysql.cpp
+  sys_package/ob_dbms_sirius_topk.cpp
   sys_package/ob_dbms_hybrid_vector_mysql.cpp
   sys_package/ob_dbms_async_index_mysql.cpp
   sys_package/ob_dbms_external_table.cpp
@@ -108,6 +109,15 @@ ob_set_subtarget(ob_pl external_routine
 )
 
 ob_server_add_target(ob_pl)
+
+set(OB_SIRIUS_HOST_BATCH_LIBRARY "" CACHE FILEPATH "Optional Sirius native vector search bridge")
+if(OB_SIRIUS_HOST_BATCH_LIBRARY)
+  if(NOT IS_ABSOLUTE "${OB_SIRIUS_HOST_BATCH_LIBRARY}" OR NOT EXISTS "${OB_SIRIUS_HOST_BATCH_LIBRARY}")
+    message(FATAL_ERROR "OB_SIRIUS_HOST_BATCH_LIBRARY must name an existing absolute library path")
+  endif()
+  target_compile_definitions(ob_pl PRIVATE OB_SIRIUS_HOST_BATCH=1)
+  target_link_libraries(ob_pl PUBLIC "${OB_SIRIUS_HOST_BATCH_LIBRARY}")
+endif()
 
 set(SYS_PACK_SQL_SOURCE_DIR ${PROJECT_SOURCE_DIR}/src/share/inner_table/sys_package)
 set(gen_syspack_src ${SYS_PACK_SQL_SOURCE_DIR}/syspack_source.cpp)

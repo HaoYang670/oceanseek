@@ -1,6 +1,8 @@
 // C ABI for the native scan benchmark. Each call borrows one contiguous FP32
 // corpus tile. Callers serialize access to a context on its current CUDA device.
 #include "cuda/vss/brute_force_search.hpp"
+#include "sirius_unaligned_row.h"
+#include "share/vector_type/ob_sirius_host_batch.h"
 
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
@@ -56,11 +58,13 @@ struct Context {
   rmm::cuda_stream stream;
   raft::device_resources resources{stream};
   rmm::device_buffer probes;
+  rmm::device_buffer row_distances;
   int64_t nq, dims, k;
   unsigned int register_flags = cudaHostRegisterMapped;
 
   Context(float const* queries, int64_t nq, int64_t dims, int64_t k)
-    : probes(matrix_bytes(nq, dims), stream), nq(nq), dims(dims), k(k)
+    : probes(matrix_bytes(nq, dims), stream),
+      row_distances(nq * sizeof(float), stream), nq(nq), dims(dims), k(k)
   {
     int device, supports_read_only;
     check(cudaGetDevice(&device), "cudaGetDevice");
@@ -75,8 +79,8 @@ struct Context {
 
 class HostTile {
  public:
-  HostTile(float const* rows, size_t bytes, Context const& ctx)
-    : host_(const_cast<float*>(rows)), stream_(ctx.stream.value())
+  HostTile(void const* rows, size_t bytes, Context const& ctx)
+    : host_(const_cast<void*>(rows)), stream_(ctx.stream.value())
   {
     check(cudaHostRegister(host_, bytes, ctx.register_flags), "cudaHostRegister corpus tile");
   }
@@ -92,11 +96,11 @@ class HostTile {
     }
   }
 
-  float const* device_data() const
+  void const* device_data() const
   {
     void* mapped = nullptr;
     check(cudaHostGetDevicePointer(&mapped, host_, 0), "cudaHostGetDevicePointer corpus tile");
-    return static_cast<float const*>(mapped);
+    return mapped;
   }
 
   void finish()
@@ -136,6 +140,9 @@ extern "C" int sirius_host_search(void* context, float const* rows, int64_t nrow
     if (!context || !rows || !indices || !distances) {
       throw std::invalid_argument("null search input or output pointer");
     }
+    if (reinterpret_cast<uintptr_t>(rows) % alignof(float) != 0) {
+      throw std::invalid_argument("unaligned FP32 matrix; use the single-row byte API");
+    }
     check_extent(nrows);
     auto& ctx        = *static_cast<Context*>(context);
     auto const k     = std::min(ctx.k, nrows);
@@ -144,7 +151,8 @@ extern "C" int sirius_host_search(void* context, float const* rows, int64_t nrow
       throw std::invalid_argument("tile result exceeds cuDF column size limit");
     }
     HostTile tile(rows, matrix_bytes(nrows, ctx.dims), ctx);
-    auto const corpus = raft::make_device_matrix_view(tile.device_data(), nrows, ctx.dims);
+    auto const corpus = raft::make_device_matrix_view(
+      static_cast<float const*>(tile.device_data()), nrows, ctx.dims);
     auto const probes = raft::make_device_matrix_view(
       static_cast<float const*>(ctx.probes.data()), ctx.nq, ctx.dims);
     auto result = sirius::vss::brute_force_knn(ctx.resources, corpus, probes, k,
@@ -157,6 +165,29 @@ extern "C" int sirius_host_search(void* context, float const* rows, int64_t nrow
     check(cudaMemcpyAsync(distances, result.distances->view().data<float>(), count * sizeof(*distances),
                           cudaMemcpyDeviceToHost, ctx.stream.value()), "copy result distances");
     tile.finish();
+  });
+}
+
+extern "C" int sirius_host_search_row(void* context, void const* row,
+                                      int64_t* indices, float* distances) noexcept
+{
+  if (reinterpret_cast<uintptr_t>(row) % alignof(float) == 0) {
+    return sirius_host_search(context, static_cast<float const*>(row), 1, indices, distances);
+  }
+  return call([&] {
+    if (!context || !indices || !distances) {
+      throw std::invalid_argument("null search input or output pointer");
+    }
+    auto& ctx = *static_cast<Context*>(context);
+    HostTile tile(row, matrix_bytes(1, ctx.dims), ctx);
+    check(launch_unaligned_row_cosine(static_cast<unsigned char const*>(tile.device_data()),
+                                      static_cast<float const*>(ctx.probes.data()), ctx.nq, ctx.dims,
+                                      static_cast<float*>(ctx.row_distances.data()), ctx.stream.value()),
+          "launch unaligned row cosine");
+    check(cudaMemcpyAsync(distances, ctx.row_distances.data(), ctx.row_distances.size(),
+                          cudaMemcpyDeviceToHost, ctx.stream.value()), "copy single-row distances");
+    tile.finish();
+    std::fill_n(indices, ctx.nq, int64_t{0});
   });
 }
 
