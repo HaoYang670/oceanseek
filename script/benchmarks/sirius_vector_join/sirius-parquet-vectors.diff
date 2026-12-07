@@ -1,0 +1,39 @@
+diff --git a/src/expression_evaluator/specializations/cast.cpp b/src/expression_evaluator/specializations/cast.cpp
+index 9aace65..374aba5 100644
+--- a/src/expression_evaluator/specializations/cast.cpp
++++ b/src/expression_evaluator/specializations/cast.cpp
+@@ -26,4 +26,8 @@
+ #include <cudf/column/column_factories.hpp>
+ #include <cudf/cudf_utils.hpp>
++#include <cudf/lists/count_elements.hpp>
++#include <cudf/lists/lists_column_view.hpp>
++#include <cudf/reduction.hpp>
++#include <cudf/scalar/scalar.hpp>
+ #include <cudf/unary.hpp>
+
+@@ -88,4 +92,25 @@ evaluate_result expression_evaluator::evaluate(sirius::ast::cast const& alt, eva
+       cudf::make_column_from_scalar(child.get_scalar(), _input_table.num_rows(), _stream, _mr));
+   }
++  // Parquet represents fixed-dimension embeddings as LIST<FLOAT>. Both physical
++  // column types are cuDF LIST. Only the width constraint needs to be checked.
++  if (mode == evaluation_mode::MATERIALIZE && alt.kind == sirius::ast::cast_kind::semantic &&
++      !alt.try_cast && alt.target_type.is_array() &&
++      alt.target_type.array_child().id() == sirius::type_id::FLOAT &&
++      child.get_column_view().type().id() == cudf::type_id::LIST) {
++    auto const lists = cudf::lists_column_view{child.get_column_view()};
++    if (lists.child().type().id() == cudf::type_id::FLOAT32 && !lists.has_nulls()) {
++      if (lists.size() != 0) {
++        auto lengths = cudf::lists::count_elements(lists, _stream, _mr);
++        auto bounds  = cudf::minmax(lengths->view(), _stream, _mr);
++        auto width   = static_cast<cudf::size_type>(alt.target_type.array_size());
++        using length_scalar = cudf::numeric_scalar<cudf::size_type>;
++        if (static_cast<length_scalar const&>(*bounds.first).value(_stream) != width ||
++            static_cast<length_scalar const&>(*bounds.second).value(_stream) != width) {
++          throw invalid_input_exception("LIST length does not match the target ARRAY dimension");
++        }
++      }
++      return child;
++    }
++  }
+   // Only planner-certified carrier restoration may tunnel through the narrowed representation.
+   // A semantic cast delegates to cuDF and is never reinterpreted as a physical DATE restore.

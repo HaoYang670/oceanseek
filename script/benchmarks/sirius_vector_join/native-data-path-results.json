@@ -1,0 +1,101 @@
+{
+  "native_cpu_in_place": {
+    "source": "OceanSeek 4.6.3.0 native",
+    "workers": 4,
+    "corpus_rows": 32768,
+    "probe_rows": 64,
+    "dimensions": 768,
+    "matched_pairs": 640,
+    "search_fetch_ms": [
+      632.9919689997041,
+      693.3533279989206,
+      572.6598850014852,
+      614.0789160017448
+    ],
+    "warm_median_ms": 614.0789160017448,
+    "max_distance_error": 1.0828786023431292e-07
+  },
+  "bounded_native_binary_gpu": {
+    "runs": [
+      {
+        "probes": 64,
+        "corpus_rows_scanned": 32768,
+        "corpus_fp32_payload_bytes": 100663296,
+        "peak_tile_rows": 2048,
+        "client_pack_ms": 54.017725989979226,
+        "tiles": 16,
+        "tile_rows_limit": 2048,
+        "probe_fetch_and_setup_ms": 410.7213089992001,
+        "scan_reduce_ms": 2278.745447001711,
+        "mapped_search_ms": 151.45673800361692,
+        "total_ms": 2689.466756000911,
+        "matched_pairs": 640,
+        "max_error": 1.1920928955078125e-07
+      },
+      {
+        "probes": 64,
+        "corpus_rows_scanned": 32768,
+        "corpus_fp32_payload_bytes": 100663296,
+        "peak_tile_rows": 2048,
+        "client_pack_ms": 59.84141899170936,
+        "tiles": 16,
+        "tile_rows_limit": 2048,
+        "probe_fetch_and_setup_ms": 84.61578100104816,
+        "scan_reduce_ms": 2301.7305729990767,
+        "mapped_search_ms": 110.93007900490193,
+        "total_ms": 2386.346354000125,
+        "matched_pairs": 640,
+        "max_error": 1.1920928955078125e-07
+      },
+      {
+        "probes": 64,
+        "corpus_rows_scanned": 32768,
+        "corpus_fp32_payload_bytes": 100663296,
+        "peak_tile_rows": 2048,
+        "client_pack_ms": 68.67802100168774,
+        "tiles": 16,
+        "tile_rows_limit": 2048,
+        "probe_fetch_and_setup_ms": 85.69855500172707,
+        "scan_reduce_ms": 2389.570277999155,
+        "mapped_search_ms": 123.6727229988901,
+        "total_ms": 2475.2688330008823,
+        "matched_pairs": 640,
+        "max_error": 1.1920928955078125e-07
+      },
+      {
+        "probes": 64,
+        "corpus_rows_scanned": 32768,
+        "corpus_fp32_payload_bytes": 100663296,
+        "peak_tile_rows": 2048,
+        "client_pack_ms": 53.37935400893912,
+        "tiles": 16,
+        "tile_rows_limit": 2048,
+        "probe_fetch_and_setup_ms": 96.40986699741916,
+        "scan_reduce_ms": 2332.0643920014845,
+        "mapped_search_ms": 109.36929000308737,
+        "total_ms": 2428.4742589989037,
+        "matched_pairs": 640,
+        "max_error": 1.1920928955078125e-07
+      }
+    ],
+    "warm_median_ms": 2428.4742589989037,
+    "dims": 768,
+    "k": 10,
+    "source": "native OceanSeek 4.6.3.0"
+  },
+  "kernel_transfer_control": {
+    "scope": "Separate Nsight run using the same host bridge on the raw fixture",
+    "corpus_rows": 32768,
+    "dim": 768,
+    "probes": 64,
+    "k": 10,
+    "tile_rows": 1024,
+    "registrations": 32,
+    "unregistrations": 32,
+    "host_to_device_explicit_copies": 1,
+    "host_to_device_explicit_bytes": 196608,
+    "device_to_host_explicit_copies": 64,
+    "device_to_host_explicit_bytes": 245760,
+    "corpus_bytes_read_via_mapped_host_memory": 100663296
+  }
+}

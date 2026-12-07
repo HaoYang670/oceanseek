@@ -2,6 +2,36 @@
 
 This experiment evaluates an explicit batch of independent searches over one eligible set of documents. For 64 probes and top-10 retrieval, the result contains up to 640 triples of probe ID, document ID and distance. Each probe gets its own ranking.
 
+## Executing against one authoritative corpus
+
+**Native OceanSeek tables.** `native_in_place.py` runs exact SQL on the observer and sends only probe keys, winning document keys and distances over MySQL. Four connections read both tables at the same explicit SCN. With 64 probes already in a table, the median of three warm requests was **614 ms**, including discovering the probe IDs and fetching all 640 hits. This CPU path is available in the stock 4.6.3.0 server. It needs signed, unique document and probe keys and requires permission to read the tables at the chosen snapshot. [Measurement](native-data-path-results.json)
+
+```sh
+python native_in_place.py --host 127.0.0.1 --port 32891 --user 'root@cpu_bench' \
+  --database bench --corpus-table corpus --probe-table probes --workers 4 --k 10
+```
+
+**Corpus already in immutable Parquet.** OceanSeek can expose a Parquet dataset as an external table while Sirius directly scans the same file on the GPU. The comparison used read-only bind mounts, verified by matching device, inode, file size and SHA-256. Both engines returned the expected 640 pairs for each of eight batches. Sirius took **96.78 ms** warm, including scanning, decoding, computing and fetching; the measured native external-table SQL plan took **3,046.62 ms** at degree one. The GPU query uses an in-memory catalog view, a relational probe scan and `build_source => 'scan'`. It creates no second persistent corpus and has no corpus pin or checkpoint. Sirius still reads the file and materializes execution batches in its memory manager. The input file must already represent the complete eligible corpus for this request. An ordinary native table has a different storage format. [DDL, SQL, timings and source identity](shared_source_results.json)
+
+Apply `sirius-parquet-vectors.diff` to the pinned Sirius checkout before building the extension. The branch's original cast from Parquet `FLOAT[]` to `FLOAT[D]` failed on the GPU. The patch checks the minimum and maximum row lengths on device, then forwards the existing FP32 list column. A ragged 767/769-dimensional test was rejected for target width 768. The benchmark expects finite, nonzero, non-null fixed-width vectors, and stable unique signed integer IDs in columns `v` and `id`. Run with the same Sirius environment as below:
+
+```sh
+python shared_parquet.py --extension /path/to/sirius.duckdb_extension \
+  --corpus /data/corpus.parquet --probes /data/requests.parquet --dims 768 --k 10
+```
+
+**Diagnostic for native-table GPU offload over MySQL.** `native_stream.py` uses prepared binary SQL, packs bounded FP32 tiles, and maps those host pages for the actual Sirius brute-force cosine primitive. It never builds a corpus table in DuckDB. On the stock server, a 2,048-row tile used **6 MiB** of packed host vectors and the 64-probe run took **2.43 s** warm with all expected IDs. The client still received the full **96 MiB** of coordinates on each scan, plus protocol framing. Native CPU was faster here. A separate CUDA trace of the same bridge showed the probe matrix upload, mapped reads of the corpus and downloads of tile-local top-k results. Mapping pages avoids an explicit corpus upload to device memory; the GPU still reads the host data over PCIe. [Measured native streaming and transfer control](native-data-path-results.json)
+
+```sh
+./build_sirius_host_batch.sh "$SIRIUS_SOURCE_DIR" /tmp/libsirius_host_batch.so
+# Use NumPy and mysql-connector-python==26.10.0 (the binary row decoder is version-specific).
+LD_LIBRARY_PATH="$P/lib:$P/targets/x86_64-linux/lib" python native_stream.py \
+  --library /tmp/libsirius_host_batch.so --user 'root@cpu_bench' --database bench \
+  --host 127.0.0.1 --port 32891 --dims 768 --probes 64 --tile-rows 2048
+```
+
+The mapped bridge consumes a contiguous FP32 tile until its CUDA stream synchronizes. The caller can then reuse the host storage. The GPU returns up to k neighbors per probe per tile; the host merges those small lists. At the kth boundary, either equidistant document is a valid neighbor. The RTX 8000 requires writable-backed pages for registration even though the kernel only reads them. Registration failure is returned to the caller.
+
 ## Result on the RTX 8000
 
 **One 64-probe Sirius SQL join took 2.27 ms warm. The same 64 probes submitted individually to the same join operator took 133.69 ms, a 59× difference.** Both searched 32,768 resident 768-dimensional FP32 vectors using exact cosine top-10. All 640 neighbor IDs matched DuckDB's exact CPU SQL reference. The largest absolute distance error across those two SQL variants was 2.4e-7. Timings include fetching every result and use the median of five alternating warm runs. An independent run of the paired control measured 2.54 ms versus 136.75 ms.

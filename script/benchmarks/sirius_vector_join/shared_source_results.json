@@ -1,0 +1,81 @@
+{
+  "workload": {
+    "search": "Exact per-probe cosine distance on dense FP32 vectors",
+    "dimensions": 768,
+    "k": 10,
+    "probes_per_request": 64,
+    "probe_id_ranges_half_open": [
+      [0, 64],
+      [64, 128],
+      [128, 192],
+      [192, 256],
+      [0, 64],
+      [64, 128],
+      [128, 192],
+      [192, 256]
+    ],
+    "source_schema": "id INT64, v fixed_size_list<float32>[768]",
+    "sources": {
+      "corpus.parquet": {
+        "rows": 32768,
+        "bytes": 101780538,
+        "sha256": "1dd30bda6c2641104d624e8974a9df76dfcfcb4f92d859297d1cebc3a5a60688",
+        "observer_bind_target": "{shared_root}/corpus/part.parquet",
+        "host_and_observer_stat_device_inode_matched": true,
+        "read_only_bind": true,
+        "row_groups": 1
+      },
+      "queries.parquet": {
+        "rows": 256,
+        "bytes": 1232611,
+        "sha256": "8536df1321d2e6f012b19c58503ba93c9765d79d14629a4854f650091c2bf50b",
+        "observer_bind_target": "{shared_root}/probes/part.parquet",
+        "host_and_observer_stat_device_inode_matched": true,
+        "read_only_bind": true,
+        "row_groups": 1
+      },
+      "reference.parquet": {
+        "rows": 2560,
+        "bytes": 30722,
+        "sha256": "83ea6ec548b6f7312d97743c2daa0edd3cdb2bf12420cb8e4064e3e0796f4055"
+      }
+    }
+  },
+  "method": {
+    "timed_interval": "Execute one batch query and fetch all rows, on one open connection per engine. The warm median uses requests 2 through 8.",
+    "identity_check": "Observer bind targets and their Sirius host source files yielded the same device and inode under stat and the same SHA-256.",
+    "validation": "Each request returned exactly 640 unique (probe ID, document ID) pairs matching reference.parquet. Distances were compared against its float32 distance column after fetching results."
+  },
+  "oceanseek": {
+    "version": "5.7.25-OceanSeek-v4.6.3.0",
+    "cpu": "Intel Core i7-10700K",
+    "tenant_cpu_units": 4,
+    "plan_degree_of_parallelism": 1,
+    "external_table_ddl": [
+      "CREATE EXTERNAL TABLE ext_shared_parquet_corpus (id BIGINT, v ARRAY(FLOAT)) LOCATION='file://{shared_root}/corpus' FORMAT=(TYPE='PARQUET') PATTERN='part[.]parquet'",
+      "CREATE EXTERNAL TABLE ext_shared_parquet_probes (id BIGINT, v ARRAY(FLOAT)) LOCATION='file://{shared_root}/probes' FORMAT=(TYPE='PARQUET') PATTERN='part[.]parquet'"
+    ],
+    "local_file_access": "Use a dedicated absolute observer directory for {shared_root}. The measured tenant scoped secure_file_priv to that directory through the observer Unix socket before opening the query connection.",
+    "sql_pymysql": "SELECT qid,id,dist FROM (SELECT x.qid,x.id,x.dist,ROW_NUMBER() OVER(PARTITION BY x.qid ORDER BY x.dist,x.id) AS seq FROM (SELECT /*+ NO_MERGE */ p.id AS qid,d.id AS id,cosine_distance(d.v,p.v) AS dist FROM ext_shared_parquet_probes p CROSS JOIN ext_shared_parquet_corpus d WHERE p.id>=%s AND p.id<%s) x) ranked WHERE seq<=10",
+    "plan": "Two EXTERNAL TABLE SCAN operators feed a nested-loop join. The NO_MERGE projection passes probe ID, document ID and cosine distance to the PARTITION TOP-N SORT.",
+    "search_fetch_ms": [3196.049184000003, 3053.3146010020573, 2996.7392310027208, 3050.3091830032645, 2985.653015002754, 3019.947963002778, 3086.1492269978044, 3046.620453002106],
+    "warm_median_ms": 3046.620453002106,
+    "max_abs_distance_error": 1.2665987014770508e-07
+  },
+  "sirius": {
+    "revision": "946eb4093b19b542d67366152732fb690fe74de1",
+    "patches": [
+      "cudf-a335.patch",
+      "sirius-parquet-vectors.diff"
+    ],
+    "gpu": "NVIDIA Quadro RTX 8000",
+    "driver_script": "shared_parquet.py",
+    "call_sequence": "open_session(extension, corpus_file, 768) once, then search(connection, probes_file, 768, 10, id_range) for each listed range.",
+    "search_source": "DuckDB catalog view over corpus read_parquet and a probe read_parquet relation. The GPU join uses build_source=scan and per-row exact search.",
+    "session_setup_ms": 657.9814109991275,
+    "search_fetch_ms": [242.4694109995471, 92.38677800021833, 96.77573699991626, 87.83214699906239, 86.87447800002701, 98.55358000095293, 110.15489099918341, 104.04007999932219],
+    "warm_median_ms": 96.77573699991626,
+    "max_abs_distance_error": 1.7881393432617188e-07
+  },
+  "warm_median_oceanseek_over_sirius": 31.481242586710987
+}
