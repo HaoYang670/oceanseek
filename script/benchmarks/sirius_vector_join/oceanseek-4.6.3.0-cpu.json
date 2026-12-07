@@ -1,0 +1,371 @@
+{
+  "database": "oceanseek_bench_6124187590e3",
+  "version": "5.7.25-OceanSeek-v4.6.3.0",
+  "rows": 32768,
+  "probes": 64,
+  "dims": 768,
+  "k": 10,
+  "fixture_sha256": "26f1aaf03aad1e24e07c00bdc21728f1ce3c66b8b7e7f4a40e3ef23d7250c86a",
+  "fixture_load_s": 75.41485727899999,
+  "hnsw_build_s": 134.64904864599885,
+  "table_ddl": "CREATE TABLE `corpus` (\n  `id` bigint(20) NOT NULL,\n  `v` VECTOR(768) NOT NULL,\n  PRIMARY KEY (`id`),\n  VECTOR KEY `corpus_hnsw` (`v`) WITH (DISTANCE=COSINE, TYPE=HNSW, M=16, EF_CONSTRUCTION=200, LIB=VSAG, EF_SEARCH=64) BLOCK_SIZE 16384\n) ORGANIZATION INDEX DEFAULT CHARSET = utf8mb4 ROW_FORMAT = DYNAMIC COMPRESSION = 'zstd_1.3.8' REPLICA_NUM = 1 BLOCK_SIZE = 16384 USE_BLOOM_FILTER = FALSE ENABLE_MACRO_BLOCK_BLOOM_FILTER = FALSE TABLET_SIZE = 134217728 PCTFREE = 0",
+  "concurrent_clients": 4,
+  "client_threads_env": {
+    "OPENBLAS_NUM_THREADS": "4",
+    "OMP_NUM_THREADS": "4"
+  },
+  "tenant_units": [
+    {
+      "min_cpu": 4.0,
+      "max_cpu": 4.0,
+      "memory_bytes": 4294967296
+    }
+  ],
+  "exact_plan": "=============================\n|ID|OPERATOR         |NAME  |\n-----------------------------\n|0 |TOP-N SORT       |      |\n|1 |└─TABLE FULL SCAN|corpus|\n=============================\nOutputs & filters:\n-------------------------------------\n  0 - output([corpus.id], [COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1)))]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1))), ASC], [corpus.id,\n       ASC]), topn(10)\n  1 - output([corpus.id], [corpus.v]), filter(nil), rowset=256\n      access([corpus.id], [corpus.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([corpus.id]), range(MIN ; MAX)always true",
+  "exact_serial": {
+    "first_ms": 2385.3335269996023,
+    "warm_ms": [
+      2473.0409620005958,
+      1566.2841249995836,
+      1548.2374059993163,
+      1605.3913020004984,
+      1558.9276179998706
+    ],
+    "warm_median_ms": 1566.2841249995836,
+    "recall_at_k": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "worst_probe_recall": 1.0,
+    "min_returned": 640,
+    "max_abs_error": 1.2299928120462766e-07,
+    "single_request_median_ms": 22.666369000035047,
+    "single_request_p95_ms": 38.570359750156065
+  },
+  "exact_concurrent": {
+    "first_ms": 376.7735069995979,
+    "warm_ms": [
+      365.33002000032866,
+      363.13818500093475,
+      383.1697000005079,
+      357.95225800029584,
+      415.1213879995339
+    ],
+    "warm_median_ms": 365.33002000032866,
+    "recall_at_k": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "worst_probe_recall": 1.0,
+    "min_returned": 640,
+    "max_abs_error": 1.2299928120462766e-07,
+    "single_request_median_ms": 22.573002500394068,
+    "single_request_p95_ms": 27.14580004958408
+  },
+  "exact_batch_shape": "lateral",
+  "exact_batch_plan": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |├─TABLE RANGE SCAN               |p   |\n|2 |└─SUBPLAN SCAN                   |n   |\n|3 |  └─TOP-N SORT                   |    |\n|4 |    └─DISTRIBUTED TABLE FULL SCAN|c   |\n===========================================\nOutputs & filters:\n-------------------------------------\n  0 - output([p.id], [n.id], [n.dist]), filter(nil), rowset=256\n      conds(nil), nl_params_([p.v(:0)]), use_batch=false\n  1 - output([p.id], [p.v]), filter(nil), rowset=256\n      access([p.id], [p.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([p.id]), range(NULL ; 64), \n      range_cond([p.id < 64])\n  2 - output([n.id], [n.dist]), filter(nil), rowset=256\n      access([n.id], [n.dist])\n  3 - output([c.id], [COSINE_DISTANCE(c.v, :0)]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(c.v, :0), ASC], [c.id, ASC]), topn(10)\n  4 - output([c.id], [c.v]), filter(nil), rowset=256\n      access([c.id], [c.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([c.id]), range(MIN ; MAX)always true",
+  "exact_batch": {
+    "first_ms": 1566.8444790007925,
+    "warm_ms": [
+      1493.910892999338,
+      1520.3360340001382,
+      1548.3990209995682,
+      1575.5580690001807,
+      1516.3230709986237
+    ],
+    "warm_median_ms": 1520.3360340001382,
+    "recall_at_k": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "worst_probe_recall": 1.0,
+    "min_returned": 640,
+    "max_abs_error": 1.2299928120462766e-07
+  },
+  "hnsw": [
+    {
+      "ef_search": 64,
+      "plan": "==========================================\n|ID|OPERATOR         |NAME               |\n------------------------------------------\n|0 |VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n==========================================\nOutputs & filters:\n-------------------------------------\n  0 - output([corpus.id], [COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1)))]), filter(nil), rowset=16\n      access([corpus.id], [corpus.v]), partitions(p0)\n      is_index_back=true, is_global_index=false, \n      range_key([corpus.__vid_1796635770601633], [corpus.__type_17_1796635772849228]), range(MIN,MIN ; MAX,MAX)always true",
+      "first_ms": 135.86576199850242,
+      "warm_ms": [
+        81.38642199992319,
+        81.13115699961782,
+        83.82628899926203,
+        78.16958399962459,
+        82.23620700118772
+      ],
+      "warm_median_ms": 81.38642199992319,
+      "recall_at_k": [
+        0.11875,
+        0.11875,
+        0.11875,
+        0.11875,
+        0.11875
+      ],
+      "worst_probe_recall": 0.0,
+      "min_returned": 640,
+      "max_abs_error": 1.1920928955078125e-07,
+      "single_request_median_ms": 1.2042734988426673,
+      "single_request_p95_ms": 1.7953052987650155,
+      "concurrent": {
+        "first_ms": 49.432444999183645,
+        "warm_ms": [
+          45.820450999599416,
+          49.63724300068861,
+          43.99948199898063,
+          56.69331399985822,
+          48.26374900039809
+        ],
+        "warm_median_ms": 48.26374900039809,
+        "recall_at_k": [
+          0.11875,
+          0.11875,
+          0.11875,
+          0.11875,
+          0.11875
+        ],
+        "worst_probe_recall": 0.0,
+        "min_returned": 640,
+        "max_abs_error": 1.1920928955078125e-07,
+        "single_request_median_ms": 2.7442914997664047,
+        "single_request_p95_ms": 4.4499633998384525
+      }
+    },
+    {
+      "ef_search": 256,
+      "plan": "==========================================\n|ID|OPERATOR         |NAME               |\n------------------------------------------\n|0 |VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n==========================================\nOutputs & filters:\n-------------------------------------\n  0 - output([corpus.id], [COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1)))]), filter(nil), rowset=16\n      access([corpus.id], [corpus.v]), partitions(p0)\n      is_index_back=true, is_global_index=false, \n      range_key([corpus.__vid_1796635770601633], [corpus.__type_17_1796635772849228]), range(MIN,MIN ; MAX,MAX)always true",
+      "first_ms": 219.93495900096605,
+      "warm_ms": [
+        225.98831100003736,
+        214.56738599954406,
+        219.07862400075828,
+        201.32082999953127,
+        224.551737001093
+      ],
+      "warm_median_ms": 219.07862400075828,
+      "recall_at_k": [
+        0.3390625,
+        0.3390625,
+        0.3390625,
+        0.3390625,
+        0.3390625
+      ],
+      "worst_probe_recall": 0.0,
+      "min_returned": 640,
+      "max_abs_error": 1.1920928955078125e-07,
+      "single_request_median_ms": 3.191911999238073,
+      "single_request_p95_ms": 4.719627099257196,
+      "concurrent": {
+        "first_ms": 214.2079940003896,
+        "warm_ms": [
+          154.56649600128003,
+          137.29464400057623,
+          144.2999080009031,
+          156.74239399959333,
+          139.83211499908066
+        ],
+        "warm_median_ms": 144.2999080009031,
+        "recall_at_k": [
+          0.3390625,
+          0.3390625,
+          0.3390625,
+          0.3390625,
+          0.3390625
+        ],
+        "worst_probe_recall": 0.0,
+        "min_returned": 640,
+        "max_abs_error": 1.1920928955078125e-07,
+        "single_request_median_ms": 8.569354499741166,
+        "single_request_p95_ms": 12.174410250645451
+      },
+      "union_batch": {
+        "plan": "============================================\n|ID|OPERATOR           |NAME               |\n--------------------------------------------\n|0 |UNION ALL          |                   |\n|1 |├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|2 |├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|3 |├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|4 |├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|5 |├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|6 |├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|7 |├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|8 |├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|9 |├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|10|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|11|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|12|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|13|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|14|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|15|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|16|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|17|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|18|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|19|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|20|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|21|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|22|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|23|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|24|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|25|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|26|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|27|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|28|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|29|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|30|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|31|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|32|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|33|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|34|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|35|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|36|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|37|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|38|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|39|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|40|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|41|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|42|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|43|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|44|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|45|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|46|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|47|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|48|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|49|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|50|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|51|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|52|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|53|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|54|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|55|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|56|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|57|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|58|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|59|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|60|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|61|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|62|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|63|├─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n|64|└─VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n============================================",
+        "first_ms": 247.94330099939543,
+        "warm_ms": [
+          183.6293280011887,
+          178.26915200021176,
+          190.2164940001967,
+          231.93786999945587,
+          212.02831500158936
+        ],
+        "warm_median_ms": 190.2164940001967,
+        "recall_at_k": [
+          0.3390625,
+          0.3390625,
+          0.3390625,
+          0.3390625,
+          0.3390625
+        ],
+        "worst_probe_recall": 0.0,
+        "min_returned": 640,
+        "max_abs_error": 1.1920928955078125e-07
+      }
+    },
+    {
+      "ef_search": 1024,
+      "plan": "==========================================\n|ID|OPERATOR         |NAME               |\n------------------------------------------\n|0 |VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n==========================================\nOutputs & filters:\n-------------------------------------\n  0 - output([corpus.id], [COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1)))]), filter(nil), rowset=16\n      access([corpus.id], [corpus.v]), partitions(p0)\n      is_index_back=true, is_global_index=false, \n      range_key([corpus.__vid_1796635770601633], [corpus.__type_17_1796635772849228]), range(MIN,MIN ; MAX,MAX)always true",
+      "first_ms": 558.413404998646,
+      "warm_ms": [
+        593.1724750007561,
+        598.6771940006292,
+        598.6051079999015,
+        609.4075470009557,
+        580.3316820001783
+      ],
+      "warm_median_ms": 598.6051079999015,
+      "recall_at_k": [
+        0.775,
+        0.775,
+        0.775,
+        0.775,
+        0.775
+      ],
+      "worst_probe_recall": 0.5,
+      "min_returned": 640,
+      "max_abs_error": 1.1920928955078125e-07,
+      "single_request_median_ms": 8.924865500375745,
+      "single_request_p95_ms": 12.239897849849516,
+      "concurrent": {
+        "first_ms": 372.6512270004605,
+        "warm_ms": [
+          333.34709300106624,
+          369.67070999889984,
+          355.6559789994935,
+          336.3939440005197,
+          365.2283270002954
+        ],
+        "warm_median_ms": 355.6559789994935,
+        "recall_at_k": [
+          0.775,
+          0.775,
+          0.775,
+          0.775,
+          0.775
+        ],
+        "worst_probe_recall": 0.5,
+        "min_returned": 640,
+        "max_abs_error": 1.1920928955078125e-07,
+        "single_request_median_ms": 20.835730999351654,
+        "single_request_p95_ms": 28.335138549664407
+      }
+    },
+    {
+      "ef_search": 16384,
+      "plan": "==========================================\n|ID|OPERATOR         |NAME               |\n------------------------------------------\n|0 |VECTOR INDEX SCAN|corpus(corpus_hnsw)|\n==========================================\nOutputs & filters:\n-------------------------------------\n  0 - output([corpus.id], [COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1)))]), filter(nil), rowset=16\n      access([corpus.id], [corpus.v]), partitions(p0)\n      is_index_back=true, is_global_index=false, \n      range_key([corpus.__vid_1796635770601633], [corpus.__type_17_1796635772849228]), range(MIN,MIN ; MAX,MAX)always true",
+      "first_ms": 637.0705869994708,
+      "warm_ms": [
+        680.2066470008867,
+        653.3023840001988,
+        706.6819619994931,
+        604.1505800003506,
+        562.2561119998863
+      ],
+      "warm_median_ms": 653.3023840001988,
+      "recall_at_k": [
+        0.775,
+        0.775,
+        0.775,
+        0.775,
+        0.775
+      ],
+      "worst_probe_recall": 0.5,
+      "min_returned": 640,
+      "max_abs_error": 1.1920928955078125e-07,
+      "single_request_median_ms": 9.601313499842945,
+      "single_request_p95_ms": 13.30109479968087,
+      "concurrent": {
+        "first_ms": 356.84233299980406,
+        "warm_ms": [
+          376.19833900134836,
+          342.33969100023387,
+          329.84189100170624,
+          327.6317410000047,
+          339.1551969998545
+        ],
+        "warm_median_ms": 339.1551969998545,
+        "recall_at_k": [
+          0.775,
+          0.775,
+          0.775,
+          0.775,
+          0.775
+        ],
+        "worst_probe_recall": 0.5,
+        "min_returned": 640,
+        "max_abs_error": 1.1920928955078125e-07,
+        "single_request_median_ms": 20.30819350056845,
+        "single_request_p95_ms": 27.22944855049718
+      }
+    }
+  ],
+  "high_ef_probe": {
+    "single_run_sweep": [
+      {
+        "ef_search": 2048,
+        "elapsed_ms": 640.1513520013395,
+        "returned": 640,
+        "recall_at_k": 0.775,
+        "worst_probe_recall": 0.5,
+        "max_abs_error": 1.1920928955078125e-07
+      },
+      {
+        "ef_search": 4096,
+        "elapsed_ms": 529.9595479991694,
+        "returned": 640,
+        "recall_at_k": 0.775,
+        "worst_probe_recall": 0.5,
+        "max_abs_error": 1.1920928955078125e-07
+      },
+      {
+        "ef_search": 8192,
+        "elapsed_ms": 684.6672000010585,
+        "returned": 640,
+        "recall_at_k": 0.775,
+        "worst_probe_recall": 0.5,
+        "max_abs_error": 1.1920928955078125e-07
+      },
+      {
+        "ef_search": 16384,
+        "elapsed_ms": 637.0705869994708,
+        "returned": 640,
+        "recall_at_k": 0.775,
+        "worst_probe_recall": 0.5,
+        "max_abs_error": 1.1920928955078125e-07
+      }
+    ],
+    "observed_tenant_hnsw_max_scan_vectors": 1000,
+    "same_neighbor_sets_at_ef1000_and_ef16384": true
+  },
+  "exact_parallel_lateral": {
+    "degree": 4,
+    "plan": "===================================================\n|ID|OPERATOR                             |NAME    |\n---------------------------------------------------\n|0 |PX COORDINATOR                       |        |\n|1 |└─EXCHANGE OUT DISTR                 |:EX10000|\n|2 |  └─NESTED-LOOP JOIN                 |        |\n|3 |    ├─PX BLOCK ITERATOR              |        |\n|4 |    │ └─TABLE RANGE SCAN             |p       |\n|5 |    └─SUBPLAN SCAN                   |n       |\n|6 |      └─TOP-N SORT                   |        |\n|7 |        └─DISTRIBUTED TABLE FULL SCAN|c       |\n===================================================\nOutputs & filters:\n-------------------------------------\n  0 - output([INTERNAL_FUNCTION(p.id, n.id, n.dist)]), filter(nil), rowset=256\n  1 - output([INTERNAL_FUNCTION(p.id, n.id, n.dist)]), filter(nil), rowset=256\n      dop=4\n  2 - output([p.id], [n.id], [n.dist]), filter(nil), rowset=256\n      conds(nil), nl_params_([p.v(:0)]), use_batch=false\n  3 - output([p.id], [p.v]), filter(nil), rowset=256\n  4 - output([p.id], [p.v]), filter(nil), rowset=256\n      access([p.id], [p.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([p.id]), range(NULL ; 64), \n      range_cond([p.id < 64])\n  5 - output([n.id], [n.dist]), filter(nil), rowset=256\n      access([n.id], [n.dist])\n  6 - output([c.id], [COSINE_DISTANCE(c.v, :0)]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(c.v, :0), ASC], [c.id, ASC]), topn(10)\n  7 - output([c.id], [c.v]), filter(nil), rowset=256\n      access([c.id], [c.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([c.id]), range(MIN ; MAX)always true",
+    "first_ms": 1484.4775990004564,
+    "warm_ms": [
+      1404.3732299996918,
+      1432.8879219992814,
+      1465.3589600002306,
+      1414.3891559997428,
+      1468.7067190006928
+    ],
+    "warm_median_ms": 1432.8879219992814,
+    "recall_at_k": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "worst_probe_recall": 1.0,
+    "min_returned": 640,
+    "max_abs_error": 1.2299928120462766e-07
+  }
+}

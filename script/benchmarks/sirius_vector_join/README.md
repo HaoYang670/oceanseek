@@ -8,7 +8,7 @@ This experiment evaluates an explicit batch of independent searches over one eli
 
 The first 64-probe join took 58.57 ms after pinning. Reading the binary fixture, creating DuckDB tables and checkpointing took 1.59 s. Loading the extension took 407 ms, pinning the corpus took 59.31 ms and pinning the 64-probe table took 2.49 ms. This favors a long-lived worker that reuses an eligible corpus across batches. A separate test of 64 parameterized `sirius_knn_search` calls took 3.90 s and includes a different executor path and Python binding of each 768-component vector. [Recorded SQL output](rtx8000-sql.json)
 
-OceanSeek end-to-end speedup is open. Its documented Compose deployment calls for 32 GiB of available RAM; the test host had about 21 GiB available when checked. We exercised the comparison runner's staging, GPU join and result validation with a simulated source and non-contiguous application IDs. The live OceanSeek query, native index plan, recall and complete hybrid-request latency still need measurement. [OceanSeek deployment guide](https://docs.oceanbase.com/oceanseek/V4.6.3-get-started-with-oceanseek)
+**Native OceanSeek 4.6.3.0 CPU baseline:** the same 64 exact cosine queries took **365.33 ms** on four concurrent connections, **1,520.34 ms** in one correlated SQL statement, and **1,566.28 ms** sequentially on one connection. Every exact run matched all 640 expected neighbors. The single-statement plan performed a nested-loop join with a top-k full scan per probe. These are client-observed wall times with results fetched, measured as medians of five warm batches. [Native CPU timings and plans](oceanseek-4.6.3.0-cpu.json)
 
 ## Where it fits in OceanSeek
 
@@ -72,6 +72,40 @@ pixi run -e cuda12 python "$BENCH_DIR/sirius_sql.py" --fixture /tmp/sirius-vecto
 
 ## Comparing the databases
 
+### Native OceanSeek CPU benchmark
+
+`oceanseek_cpu.py` loads the same binary fixture as the Sirius SQL benchmark into a fresh OceanSeek database. It uses the first 64 probes, validates neighbors and distances against an independent exact cosine reference, and records the server version, execution plans, initial runs, warm medians, and HNSW recall@10. Each point-query timing includes sending the SQL and fetching its results. The batch timing covers all 64 probes. Fixture creation, HNSW construction and correctness checks are outside the timed searches.
+
+Run from this benchmark directory with NumPy and PyMySQL, using a MySQL-mode user permitted to create a database. The fixture must have been created with `cuvs_batch --write-fixture`. Supply the password through `OB_PASSWORD`.
+
+```sh
+OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 python oceanseek_cpu.py \
+  --fixture /tmp/sirius-vectors --host 127.0.0.1 --port 32891 --user 'root@cpu_bench' \
+  --probes 64 --runs 5 --clients 4 --parallel-degree 4 \
+  --ef-search 64 256 1024 16384 --ann-batch-ef 256
+```
+
+The server for the release run was the official x86-64 OceanSeek 4.6.3.0 image, build `482026112114-1f4bc9a0`, on an Intel Core i7-10700K. The single observer used six CPU units and a 9 GiB memory limit. The isolated resource unit received four CPU units and 5 GiB, including 1 GiB for its metadata tenant. The deployment used three LogServices and MinIO. It ran the `observer-bootstrap` target of the [official Compose file](https://mirrors.aliyun.com/oceanbase/docker/oceanseek/compose.yaml), with monitoring registration disabled. The observer's local cache was increased to 24 GiB for the additional tenant. The fork at `55843803` identifies itself as 4.6.3.1. The release measurement identifies the binary actually served by OceanSeek.
+
+The HNSW index used cosine distance, M=16 and ef_construction=200. EXPLAIN showed a vector index scan for every approximate case. Recall is the proportion of the 640 exact neighbor IDs recovered. Synthetic normalized random vectors make this quality measurement specific to the fixture.
+
+| Native CPU retrieval for 64 probes | One connection | Four connections | Recall@10 |
+| --- | ---: | ---: | ---: |
+| Exact point queries | 1,566.28 ms | 365.33 ms | 100% |
+| HNSW, ef_search=64 | 81.39 ms | 48.26 ms | 11.875% |
+| HNSW, ef_search=256 | 219.08 ms | 144.30 ms | 33.906% |
+| HNSW, ef_search=1024 | 598.61 ms | 355.66 ms | 77.5% |
+
+At ef_search=256, combining the 64 approximate searches into one `UNION ALL` statement took 190.22 ms with the same 33.906% recall. Increasing the requested ef_search up to 16,384 still yielded 77.5% recall on this fixture. At 1,000 and 16,384 the index returned identical IDs for every probe.
+
+An explicit `PARALLEL(4)` hint on the exact `LATERAL` query produced a PX coordinator and a degree-four plan. It took 1,432.89 ms, with all 640 neighbors correct. Four independent clients provided the fastest measured exact native result. Loading the fixture took 75.41 s and creating the native HNSW index took 134.65 s. Both costs are outside the warm retrieval measurements. [Full results and physical plans](oceanseek-4.6.3.0-cpu.json)
+
+### OceanSeek-to-Sirius snapshot comparison
+
+On the live 4.6.3.0 tenant, exporting and staging the same 32,768 corpus rows took **32.45 s**, staging the 64 probes took **101.20 ms**, and the DuckDB checkpoint took **1.72 s**. Including pinning and the first join, the measured stages totaled **34.55 s** for the first batch. After both tables were pinned, the median of four repeat joins was **4.24 ms**. Each run matched the 640 document IDs and distances from exact OceanSeek SQL on the same read snapshot. The warm joins reused the **same pinned probes** as well as the corpus. The 34.55 s sum excludes connection and extension startup. A new batch would also pay for staging its probes. [Measured live snapshot run](oceanseek-to-sirius.json)
+
+The native four-client exact baseline finished the full batch in 365 ms. For this corpus, exporting a fresh SQL snapshot for each batch costs far more than the retrieval time saved. A long-lived device copy, a cheaper export path, and a measured cost for fresh probe batches matter before extrapolating to a service. All of these experiments measure the vector arm. Text search, score fusion, and request queueing still need an application-level workload.
+
 `compare.py` is a client-side experiment. It opens one read-only repeatable-read OceanSeek transaction, stages eligible vectors and application IDs in a temporary DuckDB database, checkpoints, pins both tables, and calls `sirius_knn_join`. It compares every returned ID and distance with an exact OceanSeek SQL query per probe from the same transaction. With `--ann` it also times `ORDER BY distance APPROXIMATE LIMIT k`, computes recall@k and prints the plan for the first probe. Inspect the plan to confirm the intended vector index is used.
 
 Use a MySQL-mode OceanSeek connection and two tables or views named `sirius_bench_corpus` and `sirius_bench_probes`. Each exposes a unique signed integer `id` and dense `VECTOR(D)` column `vec`. For example, a benchmark schema could expose these views over existing tables:
@@ -93,4 +127,4 @@ python compare.py --database bench --user 'bench@tenant' --host 127.0.0.1 --port
   --extension /path/to/sirius.duckdb_extension
 ```
 
-The output separates export/staging/checkpoint, pinning, first-batch cost and each query time. Native timings include sequential client round trips. Repeat with the application's actual concurrency, shared-filter selectivity, index settings, query distribution and batch arrival rate before choosing a routing threshold. Compare latency at the required recall. Record queueing, result lookup, and fusion when evaluating the full hybrid request.
+The output separates export/staging/checkpoint, pinning, first-batch cost and each query time. The runner sets the per-statement OceanSeek timeout to 600 s by default because the fixture export exceeded the release's 10 s session default. Adjust it with `--query-timeout-seconds`. Native timings include sequential client round trips. Repeat with the application's actual concurrency, shared-filter selectivity, index settings, query distribution and batch arrival rate before choosing a routing threshold. Compare latency at the required recall. Record queueing, result lookup, and fusion when evaluating the full hybrid request.

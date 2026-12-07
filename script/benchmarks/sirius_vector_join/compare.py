@@ -84,6 +84,7 @@ def run(args, source, dest):
     dest.execute(f"LOAD '{extension}'")
     dest.execute('SET gpu_execution = false')
     with source.cursor() as cur:
+        cur.execute('SET SESSION ob_query_timeout=%s', (args.query_timeout_seconds * 1_000_000,))
         cur.execute('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ')
         cur.execute('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY')
     start = perf_counter()
@@ -155,12 +156,14 @@ def main():
     parser.add_argument('--dims', type=int, required=True)
     parser.add_argument('--k', type=int, default=10)
     parser.add_argument('--runs', type=int, default=5)
+    parser.add_argument('--query-timeout-seconds', type=int, default=600,
+                        help='OceanSeek session timeout per statement, including full snapshot export')
     parser.add_argument('--metric', choices=('cosine', 'l2'), default='cosine')
     parser.add_argument('--ann', action='store_true',
                         help='Also time APPROXIMATE LIMIT and report recall and the OceanSeek plan')
     args = parser.parse_args()
-    if min(args.dims, args.k, args.runs) < 1:
-        parser.error('dims, k and runs must be positive')
+    if min(args.dims, args.k, args.runs, args.query_timeout_seconds) < 1:
+        parser.error('dims, k, runs and query timeout must be positive')
     with tempfile.TemporaryDirectory() as tmp, pymysql.connect(
         host=args.host, port=args.port, user=args.user, password=os.environ.get('OB_PASSWORD', ''),
         database=args.database,
