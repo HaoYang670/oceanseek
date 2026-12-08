@@ -3,11 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "src/logservice/libpalf/libpalf_kv_instance.h"
 #include "storage/incremental/sslog/ob_sslog_kv_id_service.h"
 #include "share/config/ob_server_config.h"
 
-using namespace oceanbase::libpalf;
 namespace oceanbase
 {
 namespace sslog

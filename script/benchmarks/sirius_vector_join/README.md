@@ -17,6 +17,21 @@ The arguments name two tables in the current database. Each needs a signed BIGIN
 
 To enable it in a source build, build the bridge with `build_sirius_host_batch.sh` and pass the resulting absolute path as `-DOB_SIRIUS_HOST_BATCH_LIBRARY=/path/to/libsirius_host_batch.so` at configure time. The GPU and its compatible runtime libraries must be available to the resulting observer process. Default builds do not link GPU libraries. `check_observer_topk.py` exercises the SQL entry on an enabled server, compares its returned IDs and distances with native SQL, and can verify denial of access for a restricted user.
 
+#### Building with local storage and local PALF
+
+For a single-machine SQL integration test, the fork can use its in-tree PALF implementation for logging and local SSTables for the data. The build keeps the public storage declarations enabled and omits the optional external LogService transport. In this configuration the observer rejects shared-storage startup and `enable_logservice=true`. The normal shared-storage build retains its existing external SDK requirement.
+
+Start in a dedicated checkout with the platform's C++ build prerequisites, `wget`, `rpm2cpio`, `cpio`, `m4`, and a working `python` command for the package generator. From the repository root:
+
+```sh
+bash script/benchmarks/sirius_vector_join/bootstrap_local_palf.sh
+bash build.sh release -DOB_BUILD_SHARED_STORAGE=ON -DOB_BUILD_SHARED_LOG_SERVICE=OFF \
+  -DOB_SIRIUS_HOST_BATCH_LIBRARY=/absolute/path/to/libsirius_host_batch.so
+cmake --build build_release --target observer --parallel 6
+```
+
+The bootstrap helper derives a separate dependency profile and cache key. It omits the external PALF SDK and the separately loaded Paimon plug-in. Use the `release` build type and start the observer in `normal` mode with `enable_logservice=false`. The `rpm` build type disables shared-nothing mode. An EL9 x86-64 dependency check found public downloads for all 54 retained pins. This local configuration validates the native scan on one node; testing distributed shared storage still requires the SDK.
+
 **Why batch lifetime matters.** Using exactly the same mixed-alignment, permuted row addresses and signed document IDs on the RTX 8000, the native GPU bridge and C++ merge took **92.91 ms** warm for a 64-probe batch over 32,768 × 768 FP32 vectors. Submitting the same corpus one row at a time took **7,385.72 ms**. Each method returned all 640 expected neighbors in rank order. This is a GPU bridge and merge control using synthetic executor memory layout. It excludes all OceanSeek SQL and storage execution.
 
 At a 1,000-row submission limit the last submission contained 768 rows. A separate Nsight trace counted 33 batch scoring kernels, 66 cuVS top-k selection kernels, and 34 stream synchronizations including probe setup. The control uploaded 196,608 bytes of probes and 262,144 bytes of row pointers. All 96 MiB of corpus values stayed in host memory; the GPU read them through mapped pages. It downloaded 253,440 bytes of tile-local IDs and distances. Physical PCIe traffic was not measured. Concurrency, malformed vectors, short tails and overlapping registrations are covered by the GPU checks. [Control timings and copy counters](native-data-path-results.json)

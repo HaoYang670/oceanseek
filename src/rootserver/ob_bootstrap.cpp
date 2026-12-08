@@ -330,6 +330,9 @@ int ObPreBootstrap::check_and_notify_logservice_access_point()
  */
 int ObPreBootstrap::check_and_notify_shared_storage_info()
 {
+#ifndef OB_BUILD_SHARED_LOG_SERVICE
+  return GCTX.is_shared_storage_mode() ? OB_NOT_SUPPORTED : OB_SUCCESS;
+#else
   int ret = OB_SUCCESS;
   if (!GCTX.is_shared_storage_mode()) {
     // do nothing in shared_nothing mode
@@ -377,10 +380,14 @@ int ObPreBootstrap::check_and_notify_shared_storage_info()
   }
   BOOTSTRAP_CHECK_SUCCESS();
   return ret;
+#endif
 }
 
 int ObPreBootstrap::wirte_ss_format_and_cluster_info_(const ObBackupDest &storage_dest)
 {
+#ifndef OB_BUILD_SHARED_LOG_SERVICE
+  return OB_NOT_SUPPORTED;
+#else
   int ret = OB_SUCCESS;
   // Check and write the ss-format file to prevent from write conflict with another cluster
   // in same shared-storage directory
@@ -421,6 +428,7 @@ int ObPreBootstrap::wirte_ss_format_and_cluster_info_(const ObBackupDest &storag
   }
   FLOG_INFO("write ss_cluster_info", KR(ret), K(ss_cluster_info), K(ss_format));
   return ret;
+#endif
 }
 #endif
 

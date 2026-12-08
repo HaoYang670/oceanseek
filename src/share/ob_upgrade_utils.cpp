@@ -2369,7 +2369,7 @@ int ObUpgradeFor4410Processor::post_upgrade_for_replace_tenant_()
 int ObUpgradeFor4410Processor::post_upgrade_for_upload_cluster_info_()
 {
   int ret = OB_SUCCESS;
-#ifdef OB_BUILD_SHARED_STORAGE
+#if defined(OB_BUILD_SHARED_STORAGE) && defined(OB_BUILD_SHARED_LOG_SERVICE)
   bool file_exist = false;
   ObSSClusterInfo ss_cluster_info;
   share::ObBackupDest storage_dest;
@@ -2397,6 +2397,8 @@ int ObUpgradeFor4410Processor::post_upgrade_for_upload_cluster_info_()
     LOG_WARN("fail to write ss_cluster_info file", KR(ret), K(storage_dest));
   }
   FLOG_INFO("post upgrade for upload cluster info finished", KR(ret), K(file_exist), K(region_array), K(ss_cluster_info));
+#elif defined(OB_BUILD_SHARED_STORAGE)
+  ret = OB_NOT_SUPPORTED;
 #endif
   return ret;
 }

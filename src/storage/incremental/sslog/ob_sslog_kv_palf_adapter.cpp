@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#ifdef OB_BUILD_SHARED_LOG_SERVICE
 #include "src/logservice/libpalf/libpalf_kv_instance.h"
+#endif
 #include "ob_sslog_kv_palf_adapter.h"
 #include "lib/ob_errno.h"
 #include "lib/oblog/ob_log_module.h"
@@ -16,6 +18,7 @@ namespace oceanbase
 namespace sslog
 {
 
+#ifdef OB_BUILD_SHARED_LOG_SERVICE
 using namespace libpalf;
 
 int ObSSLogKVPalfAdapter::init(const uint64_t cluster_id, const uint64_t tenant_id)
@@ -390,6 +393,89 @@ int ObPalfKVGcVersionIterator::inner_get_next_kv_(ObString &key_buf, ObString &v
   }
   return ret;
 }
+
+#else
+// Shared-storage declarations are also used by the local observer build.
+// Reject remote metadata access at init and every entry point in that build.
+int ObSSLogKVPalfAdapter::init(uint64_t, uint64_t)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::get(const common::ObString &, common::ObString &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::get(const common::ObString &, common::ObStringBuffer &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::get_decrypted(const common::ObString &, common::ObStringBuffer &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::put_encrypted(const common::ObString &, const common::ObString &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::put(const common::ObString &, const common::ObString &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::set(const common::ObString &, const common::ObString &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::cas(const common::ObString &,
+                              const common::ObString &,
+                              const common::ObString &,
+                              bool &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::watch_cas(const common::ObString &,
+                                    const common::ObString &,
+                                    const common::ObString &,
+                                    const common::ObString &,
+                                    bool &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::delete_kv(const common::ObString &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::list(const common::ObString &,
+                               int32_t,
+                               ObSSLogKVTempCache &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObSSLogKVPalfAdapter::get_gts(share::SCN &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObPalfKVFirstVersionIterator::inner_get_next_kv_(ObString &, ObString &)
+{
+  return OB_NOT_SUPPORTED;
+}
+
+int ObPalfKVGcVersionIterator::inner_get_next_kv_(ObString &, ObString &)
+{
+  return OB_NOT_SUPPORTED;
+}
+#endif
 
 int ObPalfKVGcTask::make_palf_kv_gc_task(const uint64_t tenant_id, ObPalfKVGcTask *&gc_task)
 {

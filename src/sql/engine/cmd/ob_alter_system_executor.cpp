@@ -1962,7 +1962,7 @@ int ObMigrateUnitExecutor::execute(ObExecContext &ctx, ObMigrateUnitStmt &stmt)
 int ObReplaceTenantExecutor::execute(ObExecContext &ctx, ObReplaceTenantStmt &stmt) 
 {
   int ret = OB_SUCCESS;
-#ifdef OB_BUILD_SHARED_STORAGE
+#if defined(OB_BUILD_SHARED_STORAGE) && defined(OB_BUILD_SHARED_LOG_SERVICE)
   ObDRReplaceTenant replace_tenant;
   if (OB_UNLIKELY(!stmt.is_valid())) {
     ret = OB_INVALID_ARGUMENT;
@@ -1972,6 +1972,9 @@ int ObReplaceTenantExecutor::execute(ObExecContext &ctx, ObReplaceTenantStmt &st
   } else if (OB_FAIL(replace_tenant.do_replace_tenant())) {
     LOG_WARN("failed to replace tenant", KR(ret));
   }
+#else
+  ret = OB_NOT_SUPPORTED;
+  LOG_USER_ERROR(OB_NOT_SUPPORTED, "REPLACE TENANT without shared storage and shared log service");
 #endif
   return ret;
 }

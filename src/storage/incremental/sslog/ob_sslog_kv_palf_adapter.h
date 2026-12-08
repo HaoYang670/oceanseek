@@ -7,7 +7,11 @@
 #define OCEANBASE_SHARED_STORAGE_STORAGE_INCREMENTAL_SSLOG_SSLOG_KV_PALF_ADAPTER
 
 #include "ob_sslog_kv_define.h"
+#ifdef OB_BUILD_SHARED_LOG_SERVICE
 #include "src/logservice/libpalf/libpalf_kv_instance.h"
+#else
+namespace oceanbase { namespace libpalf { class LibPalfKVIteraotr; } }
+#endif
 #include "src/storage/tx/ob_trans_define.h"
 
 namespace oceanbase
@@ -112,10 +116,12 @@ public:
 
   virtual void reset() 
   {
-    if(palf_iter_ != nullptr) {
-    palf_iter_->~LibPalfKVIteraotr();
-    allocator_.free(palf_iter_);
+#ifdef OB_BUILD_SHARED_LOG_SERVICE
+    if (palf_iter_ != nullptr) {
+      palf_iter_->~LibPalfKVIteraotr();
+      allocator_.free(palf_iter_);
     }
+#endif
     palf_iter_ = nullptr;
     key_str_buf_.reset();
     val_str_buf_.reset();
@@ -151,10 +157,12 @@ public:
 
   virtual void reset()
   {
-    if(palf_iter_ != nullptr) {
-    palf_iter_->~LibPalfKVIteraotr();
-    allocator_.free(palf_iter_);
+#ifdef OB_BUILD_SHARED_LOG_SERVICE
+    if (palf_iter_ != nullptr) {
+      palf_iter_->~LibPalfKVIteraotr();
+      allocator_.free(palf_iter_);
     }
+#endif
     palf_iter_ = nullptr;
     key_str_buf_.reset();
     val_str_buf_.reset();

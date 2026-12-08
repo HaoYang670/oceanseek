@@ -2165,6 +2165,11 @@ int ObServer::init_config()
   } else if (config_.enable_logservice && is_arbitration_mode()) {
     ret = OB_NOT_SUPPORTED;
     LOG_ERROR("arbitration and shared log service is not compatible", KR(ret));
+#else
+  } else if (gctx_.is_shared_storage_mode() || config_.enable_logservice
+             || 0 == STRCASECMP(config_.ob_startup_mode, SHARED_STORAGE_MODE_STR)) {
+    ret = OB_NOT_SUPPORTED;
+    LOG_ERROR("This observer build supports local PALF only", KR(ret));
 #endif
   } else if (!is_arbitration_mode() && OB_FAIL(config_.strict_check_special())) {
     LOG_ERROR("some config setting is not valid", KR(ret));

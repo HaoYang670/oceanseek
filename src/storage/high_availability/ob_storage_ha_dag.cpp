@@ -614,6 +614,9 @@ int ObStorageHADagUtils::check_self_is_valid_member_with_log_service(
     const share::ObLSID &ls_id,
     bool &is_valid_member)
 {
+#ifndef OB_BUILD_SHARED_LOG_SERVICE
+  return OB_NOT_SUPPORTED;
+#else
   int ret = OB_SUCCESS;
   const uint64_t tenant_id = MTL_ID();
 
@@ -639,6 +642,7 @@ int ObStorageHADagUtils::check_self_is_valid_member_with_log_service(
   }
 
   return ret;
+#endif
 }
 
 int ObStorageHADagUtils::inc_config_version_with_log_service(

@@ -230,7 +230,15 @@ def run(args):
         cur.execute('SELECT VERSION()')
         report = dict(database=database, version=cur.fetchone()[0], rows=len(corpus), probes=len(probes),
                       dims=DIMS, k=K, fixture_sha256=sha, **setup_stats)
-        build_s = ensure_index(cur)
+        if args.sirius:
+            def search_native_gpu():
+                cur.execute("SELECT DBMS_VECTOR.SIRIUS_TOPK('probes','id','v','corpus','id','v',%s,%s)",
+                            (len(probes), K))
+                return json.loads(cur.fetchone()[0]), []
+
+            report['sirius_native_sql'] = measure(search_native_gpu, args.runs, distances, truth, True)
+            print('Native GPU SQL batch verified', file=sys.stderr, flush=True)
+        build_s = ensure_index(cur) if args.ef_search else None
         if build_s is not None:
             report['hnsw_build_s'] = build_s
         report['table_ddl'] = execute(cur, 'SHOW CREATE TABLE corpus')[0][1]
@@ -315,12 +323,17 @@ def main():
     parser.add_argument('--parallel-degree', type=int, help='Also time a LATERAL batch with this parallel hint')
     parser.add_argument('--probes', type=int, default=64)
     parser.add_argument('--ann-batch-ef', type=int, help='Also measure one UNION ALL of indexed searches at this ef')
-    parser.add_argument('--ef-search', type=int, nargs='+', default=[64, 256, 1024])
+    parser.add_argument('--ef-search', type=int, nargs='*', default=[64, 256, 1024],
+                        help='HNSW settings; pass without values for an exact-only run')
+    parser.add_argument('--sirius', action='store_true',
+                        help='Also measure default, strict GPU SQL on a Sirius-enabled observer')
     args = parser.parse_args()
     if not 1 <= args.probes <= QUERY_ROWS or args.runs < 1 or not all(K <= ef <= 160000 for ef in args.ef_search):
         parser.error('probes must be 1..256, runs must be positive, and ef_search must be 10..160000')
     if not 1 <= args.clients <= args.probes:
         parser.error('clients must be between 1 and the number of probes')
+    if args.sirius and (args.probes > 128 or args.probes * K > 960):
+        parser.error('SIRIUS_TOPK supports up to 128 probes and 960 returned pairs')
     if args.parallel_degree is not None and args.parallel_degree < 2:
         parser.error('parallel-degree must be at least 2')
     if args.ann_batch_ef is not None and args.ann_batch_ef not in args.ef_search:
