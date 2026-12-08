@@ -215,6 +215,11 @@ int get_scan_snapshot(ObExecContext &exec, share::SCN &scn)
   auto &session = *exec.get_my_session();
   auto *tx = session.get_tx_desc();
   const auto &snapshot = exec.get_das_ctx().get_snapshot();
+  // MySQL PL temporarily switches autocommit off while running a function.
+  // Consult its saved state when the outer scalar SELECT has no read snapshot.
+  const auto *pl = exec.get_pl_stack_ctx();
+  const bool caller_autocommit = session.get_local_autocommit() ||
+      (pl != nullptr && pl->get_reset_autocommit());
   if (tx != nullptr && tx->is_in_tx() && !tx->is_all_parts_clean()) {
     ret = OB_NOT_SUPPORTED;
     LOG_USER_ERROR(OB_NOT_SUPPORTED, "SIRIUS_TOPK flashback reads in a transaction with uncommitted writes");
@@ -225,7 +230,7 @@ int get_scan_snapshot(ObExecContext &exec, share::SCN &scn)
     } else {
       scn = snapshot.version();
     }
-  } else if (!session.get_local_autocommit() || session.has_explicit_start_trans()) {
+  } else if (!caller_autocommit || session.has_explicit_start_trans()) {
     ret = OB_NOT_SUPPORTED;
     LOG_USER_ERROR(OB_NOT_SUPPORTED, "SIRIUS_TOPK requires an established snapshot in a caller-managed transaction");
   } else {
