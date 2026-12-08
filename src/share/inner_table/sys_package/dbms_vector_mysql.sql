@@ -84,6 +84,11 @@ CREATE OR REPLACE PACKAGE dbms_vector AUTHID CURRENT_USER
   FUNCTION sirius_search_batch (IN corpus_handle BIGINT, IN request LONGBLOB, IN top_k INT)
   RETURN VARCHAR(65535);
 
+  FUNCTION sirius_search_table (
+    IN corpus_handle BIGINT, IN table_name VARCHAR(256), IN id_column VARCHAR(256), IN vector_column VARCHAR(256),
+    IN snapshot_scn BIGINT, IN probe_count INT, IN top_k INT, IN allow_newer_probes INT DEFAULT 0)
+  RETURN VARCHAR(65535);
+
   FUNCTION sirius_unpin (IN relation_handle BIGINT)
   RETURN BIGINT;
 

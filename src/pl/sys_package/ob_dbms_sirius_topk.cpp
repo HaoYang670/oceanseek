@@ -393,6 +393,79 @@ int check_resident_columns(share::schema::ObSchemaGetterGuard &guard,
   return ret;
 }
 
+// Pin and one-shot native probes share the same source and flashback eligibility.
+template <typename CheckPrivilege>
+int resolve_snapshot_source(ObExecContext &exec, const ParamStore &params, int64_t first,
+                            CheckPrivilege check, ScanColumns &columns, ResidentRelation &source,
+                            const share::schema::ObTableSchema *&table)
+{
+  int ret = OB_SUCCESS;
+  for (int64_t i = first; i < first + 3; ++i) {
+    if (!params.at(i).is_varchar() || params.at(i).get_varchar().empty()
+        || params.at(i).get_varchar().length() > OB_MAX_TABLE_NAME_LENGTH) {
+      return invalid_argument("Sirius requires valid table and column names");
+    }
+  }
+  const ObObj &snapshot = params.at(first + 3);
+  if (!snapshot.is_int() || snapshot.get_int() <= 0) {
+    return invalid_argument("Sirius requires a positive BIGINT snapshot SCN");
+  }
+  columns = {params.at(first).get_varchar(), params.at(first + 1).get_varchar(), params.at(first + 2).get_varchar()};
+  auto &session = *exec.get_my_session();
+  const ObString db = session.get_database_name();
+  auto *guard = exec.get_virtual_table_ctx().schema_guard_;
+  share::SCN latest;
+  if (!guard) {
+    ret = OB_ERR_UNEXPECTED;
+  } else if (db.empty() || db.length() > OB_MAX_TABLE_NAME_LENGTH) {
+    ret = invalid_argument("Sirius requires a current database");
+  } else if (OB_FAIL(check(&session, *guard, db, columns.table_))
+             || OB_FAIL(columns.check_type(*guard, session.get_effective_tenant_id(), db, source.dims_, &table))) {
+    LOG_WARN("Sirius snapshot source check failed", K(ret));
+  } else if (!table || !resident_table_eligible(*table)) {
+    ret = invalid_argument("Sirius requires a base table without row security policies");
+  } else if (OB_FAIL(source.scn_.convert_for_sql(snapshot.get_int())) || OB_FAIL(get_scan_snapshot(exec, latest))) {
+    LOG_WARN("unable to acquire Sirius source snapshot", K(ret));
+  } else if (!source.scn_.is_valid_and_not_min() || source.scn_.is_max() || source.scn_ > latest) {
+    ret = invalid_argument("Sirius requires a valid visible snapshot SCN");
+  } else {
+    source.id_column_ = table->get_column_schema(columns.id_)->get_column_id();
+    source.vector_column_ = table->get_column_schema(columns.vector_)->get_column_id();
+    OZ(check_resident_columns(*guard, *table, source.id_column_, source.vector_column_));
+  }
+  return ret;
+}
+
+template <typename Read>
+int with_snapshot_connection(ObExecContext &exec, Read read)
+{
+  auto *proxy = exec.get_sql_proxy();
+  if (!proxy || !proxy->get_pool() || proxy->get_pool()->get_type() != sqlclient::INNER_POOL) {
+    return OB_ERR_UNEXPECTED;
+  }
+  int ret = OB_SUCCESS;
+  auto &session = *exec.get_my_session();
+  const int64_t start = session.get_query_start_time();
+  auto *pool = static_cast<observer::ObInnerSQLConnectionPool *>(proxy->get_pool());
+  observer::ObInnerSQLConnection *conn = nullptr;
+  if (OB_FAIL(pool->acquire_spi_conn(&session, conn))) {
+    LOG_WARN("failed to acquire Sirius snapshot scan connection", K(ret));
+  } else if (!conn) {
+    ret = OB_ERR_UNEXPECTED;
+  } else {
+    const bool saved = conn->is_check_priv();
+    conn->set_check_priv(true);
+    ret = read(*conn);
+    conn->set_check_priv(saved);
+  }
+  if (conn != nullptr) {
+    const int close_ret = proxy->close(conn, ret);
+    if (ret == OB_SUCCESS) { ret = close_ret; }
+  }
+  session.set_query_start_time(start);
+  return ret;
+}
+
 template <typename CheckPrivilege>
 int authorize_resident(ObExecContext &exec, const ResidentRelation &r, CheckPrivilege check)
 {
@@ -470,6 +543,58 @@ uint32_t read_little_u32(const char *bytes)
   return le32toh(value);
 }
 
+int join_host_probes(ObPLExecCtx &ctx, const ResidentRelation &corpus, const int64_t *probe_ids,
+                     const float *vectors, int64_t nq, int64_t k, ObObj &result)
+{
+  return execute_resident_join(ctx, nq, std::min(k, corpus.rows_),
+      [&](int64_t *out_qids, int64_t *ids, float *distances) {
+    return sirius_resident_join_host(corpus.gpu_, probe_ids, vectors, nq, k, out_qids, ids, distances);
+  }, result);
+}
+
+template <typename CheckPrivilege>
+int join_table_probes(ObPLExecCtx &ctx, const ParamStore &params, const ResidentRelation &corpus,
+                      int64_t k, CheckPrivilege check, ObObj &result)
+{
+  if (!params.at(5).is_int32() || !params.at(7).is_int32()) {
+    return invalid_argument("SIRIUS_SEARCH_TABLE expects an integer probe_count and allow_newer_probes");
+  }
+  const int64_t limit = params.at(5).get_int32();
+  const int32_t newer = params.at(7).get_int32();
+  if (limit < 1 || limit > MAX_PROBES || limit * k > MAX_PAIRS || (newer != 0 && newer != 1)) {
+    return invalid_argument("SIRIUS_SEARCH_TABLE requires 1..128 probes, up to 960 pairs and allow_newer_probes 0 or 1");
+  }
+  auto &exec = *ctx.exec_ctx_;
+  ResidentRelation source;
+  ScanColumns columns;
+  const share::schema::ObTableSchema *table = nullptr;
+  int ret = resolve_snapshot_source(exec, params, 1, check, columns, source, table);
+  if (ret != OB_SUCCESS) { return ret; }
+  if (source.dims_ != corpus.dims_) {
+    return invalid_argument("SIRIUS_SEARCH_TABLE requires matching vector dimensions");
+  } else if (source.scn_ < corpus.scn_ || (!newer && source.scn_ != corpus.scn_)) {
+    return invalid_argument("SIRIUS_SEARCH_TABLE requires matching SCNs unless newer probes are explicitly allowed");
+  } else {
+    ObArenaAllocator mem("SiriusProbes", OB_MALLOC_NORMAL_BLOCK_SIZE, MTL_ID());
+    auto *ids = static_cast<int64_t *>(mem.alloc(limit * sizeof(int64_t)));
+    auto *vectors = static_cast<float *>(mem.alloc(limit * source.dims_ * sizeof(float)));
+    if (!ids || !vectors) { return OB_ALLOCATE_MEMORY_FAILED; }
+    const ObString db = exec.get_my_session()->get_database_name();
+    int64_t nq = 0;
+    OZ(with_snapshot_connection(exec, [&](observer::ObInnerSQLConnection &conn) {
+      return columns.scan(conn, exec, db, source.scn_, source.dims_, limit, nullptr,
+          [&](int64_t id, const ObString &bytes, bool, bool) -> int {
+        if (nq >= limit) { return OB_ERR_UNEXPECTED; }
+        MEMCPY(vectors + nq * source.dims_, bytes.ptr(), bytes.length());
+        ids[nq++] = id;
+        return OB_SUCCESS;
+      });
+    }));
+    OZ(join_host_probes(ctx, corpus, ids, vectors, nq, k, result));
+  }
+  return ret;
+}
+
 int join_client_probes(ObPLExecCtx &ctx, const ObObj &request, const ResidentRelation &corpus,
                        int64_t k, ObObj &result)
 {
@@ -514,10 +639,7 @@ int join_client_probes(ObPLExecCtx &ctx, const ObObj &request, const ResidentRel
 #endif
       record += dims * sizeof(float);
     }
-    ret = execute_resident_join(ctx, nq, std::min(k, corpus.rows_),
-        [&](int64_t *out_qids, int64_t *ids, float *distances) {
-      return sirius_resident_join_host(corpus.gpu_, qids, vectors, nq, k, out_qids, ids, distances);
-    }, result);
+    ret = join_host_probes(ctx, corpus, qids, vectors, nq, k, result);
   }
   return ret;
 }
@@ -596,11 +718,8 @@ int pin_relation(ObPLExecCtx &ctx, const ObString &db, const ScanColumns &column
 {
   int ret = OB_SUCCESS;
   auto &session = *ctx.exec_ctx_->get_my_session();
-  auto *proxy = ctx.exec_ctx_->get_sql_proxy();
   std::shared_ptr<ResidentRelations> registry;
-  if (proxy == nullptr || proxy->get_pool() == nullptr || proxy->get_pool()->get_type() != sqlclient::INNER_POOL) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (OB_FAIL(get_or_attach_relations(session, registry))) {
+  if (OB_FAIL(get_or_attach_relations(session, registry))) {
     LOG_WARN("failed to acquire session Sirius device state", K(ret));
   } else {
     std::lock_guard<std::mutex> lock(registry->mutex_);
@@ -621,15 +740,8 @@ int pin_relation(ObPLExecCtx &ctx, const ObString &db, const ScanColumns &column
         remaining -= slot.bytes_;
       }
     }
-    auto *pool = static_cast<observer::ObInnerSQLConnectionPool *>(proxy->get_pool());
-    observer::ObInnerSQLConnection *conn = nullptr;
-    const int64_t start = session.get_query_start_time();
     if (!empty_slot) {
       ret = invalid_argument("SIRIUS_PIN supports up to four pinned relations per session");
-    } else if (OB_FAIL(pool->acquire_spi_conn(&session, conn))) {
-      LOG_WARN("failed to acquire Sirius snapshot scan connection", K(ret));
-    } else if (!conn) {
-      ret = OB_ERR_UNEXPECTED;
     } else {
       staged.tenant_ = session.get_effective_tenant_id();
       staged.user_ = session.get_user_id();
@@ -638,16 +750,10 @@ int pin_relation(ObPLExecCtx &ctx, const ObString &db, const ScanColumns &column
       staged.schema_version_ = table.get_schema_version();
       MEMCPY(staged.db_, db.ptr(), db.length());
       MEMCPY(staged.table_, columns.table_.ptr(), columns.table_.length());
-      const bool saved = conn->is_check_priv();
-      conn->set_check_priv(true);
-      ret = build_resident_snapshot(*conn, *ctx.exec_ctx_, db, columns, remaining, staged);
-      conn->set_check_priv(saved);
+      OZ(with_snapshot_connection(*ctx.exec_ctx_, [&](observer::ObInnerSQLConnection &conn) {
+        return build_resident_snapshot(conn, *ctx.exec_ctx_, db, columns, remaining, staged);
+      }));
     }
-    if (conn != nullptr) {
-      const int close_ret = proxy->close(conn, ret);
-      if (ret == OB_SUCCESS) { ret = close_ret; }
-    }
-    session.set_query_start_time(start);
     if (OB_SUCC(ret)) {
       // Unique across sessions, including recycled session objects. The token
       // only selects entries owned by this connection and effective principal.
@@ -878,41 +984,12 @@ int ObDBMSVectorMySql::sirius_pin(ObPLExecCtx &ctx, ParamStore &params, ObObj &r
 #else
   int ret = OB_SUCCESS;
   if (!ctx.exec_ctx_ || !ctx.exec_ctx_->get_my_session()) { return OB_ERR_UNEXPECTED; }
-  if (params.count() != 4 || !params.at(3).is_int() || params.at(3).get_int() <= 0) {
-    return invalid_argument("SIRIUS_PIN requires three names and a positive BIGINT snapshot SCN");
-  }
-  for (int64_t i = 0; i < 3; ++i) {
-    if (!params.at(i).is_varchar() || params.at(i).get_varchar().empty()
-        || params.at(i).get_varchar().length() > OB_MAX_TABLE_NAME_LENGTH) {
-      return invalid_argument("SIRIUS_PIN requires valid table and column names");
-    }
-  }
-  auto &session = *ctx.exec_ctx_->get_my_session();
-  auto *guard = ctx.exec_ctx_->get_virtual_table_ctx().schema_guard_;
-  const ScanColumns columns{params.at(0).get_varchar(), params.at(1).get_varchar(), params.at(2).get_varchar()};
-  const ObString db = session.get_database_name();
-  const share::schema::ObTableSchema *table = nullptr;
-  share::SCN latest;
+  if (params.count() != 4) { return invalid_argument("SIRIUS_PIN requires three names and a snapshot SCN"); }
+  ScanColumns columns;
   ResidentRelation staged;
-  if (!guard) {
-    ret = OB_ERR_UNEXPECTED;
-  } else if (db.empty() || db.length() > OB_MAX_TABLE_NAME_LENGTH) {
-    ret = invalid_argument("SIRIUS_PIN requires a current database");
-  } else if (OB_FAIL(check_table_select_privilege(&session, *guard, db, columns.table_))
-             || OB_FAIL(columns.check_type(*guard, session.get_effective_tenant_id(), db, staged.dims_, &table))) {
-    LOG_WARN("Sirius pin source check failed", K(ret));
-  } else if (!table || !resident_table_eligible(*table)) {
-    ret = invalid_argument("SIRIUS_PIN requires a base table without row security policies");
-  } else if (OB_FAIL(staged.scn_.convert_for_sql(params.at(3).get_int())) || OB_FAIL(get_scan_snapshot(*ctx.exec_ctx_, latest))) {
-    LOG_WARN("unable to acquire Sirius pin snapshot", K(ret));
-  } else if (!staged.scn_.is_valid_and_not_min() || staged.scn_.is_max() || staged.scn_ > latest) {
-    ret = invalid_argument("SIRIUS_PIN requires a valid visible snapshot SCN");
-  } else {
-    staged.id_column_ = table->get_column_schema(columns.id_)->get_column_id();
-    staged.vector_column_ = table->get_column_schema(columns.vector_)->get_column_id();
-    OZ(check_resident_columns(*guard, *table, staged.id_column_, staged.vector_column_));
-    OZ(pin_relation(ctx, db, columns, *table, staged, result));
-  }
+  const share::schema::ObTableSchema *table = nullptr;
+  OZ(resolve_snapshot_source(*ctx.exec_ctx_, params, 0, check_table_select_privilege, columns, staged, table));
+  OZ(pin_relation(ctx, ctx.exec_ctx_->get_my_session()->get_database_name(), columns, *table, staged, result));
   return ret;
 #endif
 }
@@ -967,17 +1044,25 @@ int ObDBMSVectorMySql::sirius_search_batch(ObPLExecCtx &ctx, ParamStore &params,
 {
 #ifndef OB_SIRIUS_HOST_BATCH
   UNUSED(ctx); UNUSED(params); UNUSED(result);
-  LOG_USER_ERROR(OB_NOT_SUPPORTED, "SIRIUS_SEARCH_BATCH requires a GPU-enabled observer");
+  LOG_USER_ERROR(OB_NOT_SUPPORTED, "Sirius host-probe search requires a GPU-enabled observer");
   return OB_NOT_SUPPORTED;
 #else
   int ret = OB_SUCCESS;
   if (!ctx.exec_ctx_ || !ctx.allocator_ || !ctx.exec_ctx_->get_my_session()) { return OB_ERR_UNEXPECTED; }
-  if (params.count() != 3 || !params.at(0).is_int() || !params.at(1).is_lob_storage()
-      || params.at(1).get_collation_type() != CS_TYPE_BINARY || !params.at(2).is_int32()) {
-    return invalid_argument("SIRIUS_SEARCH_BATCH requires a corpus handle, SVQ1 binary request and top_k");
+  // The two SQL declarations share the host-probe bridge. PL supplies all
+  // declared arguments, including defaults, so their arities are unambiguous.
+  const bool table_probes = params.count() == 8;
+  if ((!table_probes && params.count() != 3) || !params.at(0).is_int()) {
+    return invalid_argument("Sirius host-probe search requires a corpus handle");
   }
-  const int64_t k = params.at(2).get_int32();
-  if (k < 1 || k > MAX_K) { return invalid_argument("SIRIUS_SEARCH_BATCH expects top_k in 1..64"); }
+  if (!table_probes && (!params.at(1).is_lob_storage() || params.at(1).get_collation_type() != CS_TYPE_BINARY)) {
+    return invalid_argument("SIRIUS_SEARCH_BATCH requires an SVQ1 binary request");
+  }
+  const ObObj &top_k = params.at(table_probes ? 6 : 2);
+  if (!top_k.is_int32() || top_k.get_int32() < 1 || top_k.get_int32() > MAX_K) {
+    return invalid_argument("Sirius host-probe search expects top_k in 1..64");
+  }
+  const int64_t k = top_k.get_int32();
   auto &session = *ctx.exec_ctx_->get_my_session();
   auto registry = std::static_pointer_cast<ResidentRelations>(ObSiriusSessionState::get(session));
   if (!registry) { return invalid_argument("unknown Sirius device snapshot handle"); }
@@ -985,7 +1070,10 @@ int ObDBMSVectorMySql::sirius_search_batch(ObPLExecCtx &ctx, ParamStore &params,
   auto *corpus = registry->find(session, params.at(0).get_int());
   if (!corpus) { return invalid_argument("unknown Sirius device snapshot handle"); }
   OZ(authorize_resident(*ctx.exec_ctx_, *corpus, check_table_select_privilege));
-  OZ(join_client_probes(ctx, params.at(1), *corpus, k, result));
+  if (OB_SUCC(ret)) {
+    ret = table_probes ? join_table_probes(ctx, params, *corpus, k, check_table_select_privilege, result)
+                       : join_client_probes(ctx, params.at(1), *corpus, k, result);
+  }
   return ret;
 #endif
 }
