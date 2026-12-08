@@ -1,0 +1,699 @@
+{
+  "server": "5.7.25-OceanSeek-v4.6.3.1",
+  "cpu": "Intel Core i7-10700K, 4 CPU units assigned to test tenant",
+  "gpu": "Quadro RTX 8000",
+  "observer_mode": "normal / shared-nothing",
+  "log_backend": "in-tree local PALF",
+  "build_type": "RelWithDebInfo, -O1 -g0 -DNDEBUG",
+  "fixture_sha256": "26f1aaf03aad1e24e07c00bdc21728f1ce3c66b8b7e7f4a40e3ef23d7250c86a",
+  "corpus_rows": 32768,
+  "probe_count": 64,
+  "dimensions": 768,
+  "k": 10,
+  "metric": "exact cosine",
+  "runs": "one initial call and five warm repetitions on a single retained fixture per storage state",
+  "gpu_json_result_decoding": "included",
+  "data_movement": "No corpus SQL export, host packing by the integration, or explicit corpus H2D upload. Native blocks can be decoded into executor buffers, and GPU reads traverse PCIe.",
+  "bridge_sha256": "a7b7d19967c0e05836302effc4324a069200b88a7727e52a7f1220a8a17add3f",
+  "prior_batched_control": {
+    "implementation": "Batched strict GPU before cursor-owned registration reuse",
+    "cpu_unit": [
+      {
+        "min_cpu": 4.0,
+        "max_cpu": 4.0,
+        "memory_bytes": 4294967296
+      }
+    ],
+    "memtable": {
+      "sirius_native_sql": {
+        "first_ms": 2649.8706709971884,
+        "warm_ms": [
+          2663.963617000263,
+          2628.0191490077414,
+          2613.028366002254,
+          2640.5267259979155,
+          2639.6059960097773
+        ],
+        "warm_median_ms": 2639.6059960097773,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.1910095210065919e-07
+      },
+      "exact_serial": {
+        "first_ms": 2301.664022001205,
+        "warm_ms": [
+          2280.841710002278,
+          2288.2329790008953,
+          2281.3502460048767,
+          2281.2194639991503,
+          2318.6084919871064
+        ],
+        "warm_median_ms": 2281.3502460048767,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07,
+        "single_request_median_ms": 35.578116003307514,
+        "single_request_p95_ms": 36.817220395460026
+      },
+      "exact_concurrent": {
+        "first_ms": 647.6638839958468,
+        "warm_ms": [
+          706.2457149877446,
+          665.5182520044036,
+          667.3048460070277,
+          648.0650239973329,
+          717.3557790083578
+        ],
+        "warm_median_ms": 667.3048460070277,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07,
+        "single_request_median_ms": 40.839655506715644,
+        "single_request_p95_ms": 48.81697895252728
+      },
+      "exact_batch": {
+        "first_ms": 2327.5791110063437,
+        "warm_ms": [
+          2316.905718995258,
+          2323.11697100522,
+          2321.802516002208,
+          2309.592806996079,
+          2353.065699993749
+        ],
+        "warm_median_ms": 2321.802516002208,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07
+      },
+      "exact_parallel_lateral": {
+        "degree": 4,
+        "plan": "===================================================\n|ID|OPERATOR                             |NAME    |\n---------------------------------------------------\n|0 |PX COORDINATOR                       |        |\n|1 |└─EXCHANGE OUT DISTR                 |:EX10000|\n|2 |  └─NESTED-LOOP JOIN                 |        |\n|3 |    ├─PX BLOCK ITERATOR              |        |\n|4 |    │ └─TABLE RANGE SCAN             |p       |\n|5 |    └─SUBPLAN SCAN                   |n       |\n|6 |      └─TOP-N SORT                   |        |\n|7 |        └─DISTRIBUTED TABLE FULL SCAN|c       |\n===================================================\nOutputs & filters:\n-------------------------------------\n  0 - output([INTERNAL_FUNCTION(p.id, n.id, n.dist)]), filter(nil), rowset=256\n  1 - output([INTERNAL_FUNCTION(p.id, n.id, n.dist)]), filter(nil), rowset=256\n      dop=4\n  2 - output([p.id], [n.id], [n.dist]), filter(nil), rowset=256\n      conds(nil), nl_params_([p.v(:0)]), use_batch=false\n  3 - output([p.id], [p.v]), filter(nil), rowset=256\n  4 - output([p.id], [p.v]), filter(nil), rowset=256\n      access([p.id], [p.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([p.id]), range(NULL ; 64), \n      range_cond([p.id < 64])\n  5 - output([n.id], [n.dist]), filter(nil), rowset=256\n      access([n.id], [n.dist])\n  6 - output([c.id], [COSINE_DISTANCE(c.v, :0)]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(c.v, :0), ASC], [c.id, ASC]), topn(10)\n  7 - output([c.id], [c.v]), filter(nil), rowset=256\n      access([c.id], [c.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([c.id]), range(MIN ; MAX)always true",
+        "first_ms": 2412.225687003229,
+        "warm_ms": [
+          2331.120536007802,
+          2322.2884269926,
+          2313.846751989331,
+          2317.2915629984345,
+          2327.891784007079
+        ],
+        "warm_median_ms": 2322.2884269926,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07
+      },
+      "memtable_trace_before_registration_reuse": {
+        "physical_tables": [
+          [
+            "MAJOR",
+            0,
+            "NO"
+          ],
+          [
+            "MEMTABLE",
+            117440512,
+            "YES"
+          ]
+        ],
+        "diagnostic_sql_ms": 2641.3563909882214,
+        "gpu_counters": {
+          "batches": 32,
+          "registrations": 32768,
+          "registered_bytes": 134217728,
+          "lock_wait_ns": 12588,
+          "map_ns": 1515820627,
+          "compute_sync_ns": 51157286,
+          "unmap_ns": 999270255,
+          "gap_1_page": 32608,
+          "gap_2_pages": 0,
+          "gap_3_4_pages": 0,
+          "gap_5_plus_pages": 128
+        }
+      },
+      "local_controls": {
+        "0": {
+          "times_ms": [
+            2632.9337200004375,
+            2593.1629099941347,
+            2594.101320995833
+          ],
+          "warm_median_ms": 2593.6321154949837
+        },
+        "1365": {
+          "times_ms": [
+            200.2445389953209,
+            170.3400340047665,
+            173.11032400175463
+          ],
+          "warm_median_ms": 171.72517900326056
+        }
+      }
+    },
+    "sstable": {
+      "sirius_native_sql": {
+        "first_ms": 600.6736020062817,
+        "warm_ms": [
+          538.2006940053543,
+          537.7672280010302,
+          533.874996996019,
+          533.0961479921825,
+          545.1313240046147
+        ],
+        "warm_median_ms": 537.7672280010302,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.1910095210065919e-07
+      },
+      "exact_serial": {
+        "first_ms": 1236.2877449922962,
+        "warm_ms": [
+          1148.6105479998514,
+          1156.653143989388,
+          1161.4883989968803,
+          1162.8071750019444,
+          1182.6170109998202
+        ],
+        "warm_median_ms": 1161.4883989968803,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07,
+        "single_request_median_ms": 17.955782503122464,
+        "single_request_p95_ms": 19.357809749635635
+      },
+      "exact_concurrent": {
+        "first_ms": 301.4620139874751,
+        "warm_ms": [
+          388.0613840010483,
+          324.9929909943603,
+          343.95736298756674,
+          327.57034098904114,
+          421.52763401099946
+        ],
+        "warm_median_ms": 343.95736298756674,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07,
+        "single_request_median_ms": 20.78841649927199,
+        "single_request_p95_ms": 33.12890289307689
+      },
+      "exact_batch": {
+        "first_ms": 1223.2568259933032,
+        "warm_ms": [
+          1187.0883020019392,
+          1239.009597004042,
+          1214.1510219953489,
+          1241.321417997824,
+          1228.1349139957456
+        ],
+        "warm_median_ms": 1228.1349139957456,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07
+      },
+      "exact_batch_shape": "lateral",
+      "tenant_units": [
+        {
+          "min_cpu": 4.0,
+          "max_cpu": 4.0,
+          "memory_bytes": 4294967296
+        }
+      ],
+      "diagnostic": {
+        "physical_tables": [
+          [
+            "MAJOR",
+            0,
+            "NO"
+          ],
+          [
+            "MAJOR",
+            93735518,
+            "NO"
+          ],
+          [
+            "MINI",
+            101698951,
+            "NO"
+          ]
+        ],
+        "diagnostic_sql_ms": 626.8227920081699,
+        "gpu_counters": {
+          "batches": 2185,
+          "registrations": 2185,
+          "registered_bytes": 109580288,
+          "lock_wait_ns": 263552,
+          "map_ns": 136926627,
+          "compute_sync_ns": 322886998,
+          "unmap_ns": 81628716,
+          "gap_1_page": 0,
+          "gap_2_pages": 0,
+          "gap_3_4_pages": 0,
+          "gap_5_plus_pages": 0
+        }
+      },
+      "compaction": "Native major compaction of the same fixture, followed by tenant IDLE and no nonempty memtable before timing."
+    }
+  },
+  "final": {
+    "memtable": {
+      "sirius_native_sql": {
+        "first_ms": 196.01310000871308,
+        "warm_ms": [
+          178.97786499815993,
+          181.39952400815673,
+          176.98483700223733,
+          175.15497999556828,
+          176.80970999936108
+        ],
+        "warm_median_ms": 176.98483700223733,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.1910095210065919e-07
+      },
+      "exact_serial": {
+        "first_ms": 2331.0486099944683,
+        "warm_ms": [
+          2370.5097130005015,
+          2353.3353759994498,
+          2388.620013007312,
+          2378.339239003253,
+          2348.776735991123
+        ],
+        "warm_median_ms": 2370.5097130005015,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07,
+        "single_request_median_ms": 36.628816997108515,
+        "single_request_p95_ms": 38.699769655795535
+      },
+      "exact_concurrent": {
+        "first_ms": 641.4010059961583,
+        "warm_ms": [
+          658.0687020032201,
+          658.671219003736,
+          650.6669800000964,
+          663.219462003326,
+          686.0284680005861
+        ],
+        "warm_median_ms": 658.671219003736,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07,
+        "single_request_median_ms": 40.26831599912839,
+        "single_request_p95_ms": 47.500754400971346
+      },
+      "exact_batch": {
+        "first_ms": 2343.845610987046,
+        "warm_ms": [
+          2361.9692670035874,
+          2383.004153991351,
+          2423.406867994345,
+          2377.2509779955726,
+          2378.1721179984743
+        ],
+        "warm_median_ms": 2378.1721179984743,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07
+      },
+      "exact_parallel_lateral": {
+        "degree": 4,
+        "plan": "===================================================\n|ID|OPERATOR                             |NAME    |\n---------------------------------------------------\n|0 |PX COORDINATOR                       |        |\n|1 |└─EXCHANGE OUT DISTR                 |:EX10000|\n|2 |  └─NESTED-LOOP JOIN                 |        |\n|3 |    ├─PX BLOCK ITERATOR              |        |\n|4 |    │ └─TABLE RANGE SCAN             |p       |\n|5 |    └─SUBPLAN SCAN                   |n       |\n|6 |      └─TOP-N SORT                   |        |\n|7 |        └─DISTRIBUTED TABLE FULL SCAN|c       |\n===================================================\nOutputs & filters:\n-------------------------------------\n  0 - output([INTERNAL_FUNCTION(p.id, n.id, n.dist)]), filter(nil), rowset=256\n  1 - output([INTERNAL_FUNCTION(p.id, n.id, n.dist)]), filter(nil), rowset=256\n      dop=4\n  2 - output([p.id], [n.id], [n.dist]), filter(nil), rowset=256\n      conds(nil), nl_params_([p.v(:0)]), use_batch=false\n  3 - output([p.id], [p.v]), filter(nil), rowset=256\n  4 - output([p.id], [p.v]), filter(nil), rowset=256\n      access([p.id], [p.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([p.id]), range(NULL ; 64), \n      range_cond([p.id < 64])\n  5 - output([n.id], [n.dist]), filter(nil), rowset=256\n      access([n.id], [n.dist])\n  6 - output([c.id], [COSINE_DISTANCE(c.v, :0)]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(c.v, :0), ASC], [c.id, ASC]), topn(10)\n  7 - output([c.id], [c.v]), filter(nil), rowset=256\n      access([c.id], [c.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([c.id]), range(MIN ; MAX)always true",
+        "first_ms": 2363.7419040023815,
+        "warm_ms": [
+          2326.8471530027455,
+          2360.8853180048754,
+          2372.3467829986475,
+          2390.6570929975715,
+          2343.504832999315
+        ],
+        "warm_median_ms": 2360.8853180048754,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07
+      },
+      "tenant_units": [
+        {
+          "min_cpu": 4.0,
+          "max_cpu": 4.0,
+          "memory_bytes": 4294967296
+        }
+      ],
+      "exact_batch_shape": "lateral",
+      "exact_plan": "=============================\n|ID|OPERATOR         |NAME  |\n-----------------------------\n|0 |TOP-N SORT       |      |\n|1 |└─TABLE FULL SCAN|corpus|\n=============================\nOutputs & filters:\n-------------------------------------\n  0 - output([corpus.id], [COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1)))]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1))), ASC], [corpus.id,\n       ASC]), topn(10)\n  1 - output([corpus.id], [corpus.v]), filter(nil), rowset=256\n      access([corpus.id], [corpus.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([corpus.id]), range(MIN ; MAX)always true",
+      "exact_batch_plan": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |├─TABLE RANGE SCAN               |p   |\n|2 |└─SUBPLAN SCAN                   |n   |\n|3 |  └─TOP-N SORT                   |    |\n|4 |    └─DISTRIBUTED TABLE FULL SCAN|c   |\n===========================================\nOutputs & filters:\n-------------------------------------\n  0 - output([p.id], [n.id], [n.dist]), filter(nil), rowset=256\n      conds(nil), nl_params_([p.v(:0)]), use_batch=false\n  1 - output([p.id], [p.v]), filter(nil), rowset=256\n      access([p.id], [p.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([p.id]), range(NULL ; 64), \n      range_cond([p.id < 64])\n  2 - output([n.id], [n.dist]), filter(nil), rowset=256\n      access([n.id], [n.dist])\n  3 - output([c.id], [COSINE_DISTANCE(c.v, :0)]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(c.v, :0), ASC], [c.id, ASC]), topn(10)\n  4 - output([c.id], [c.v]), filter(nil), rowset=256\n      access([c.id], [c.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([c.id]), range(MIN ; MAX)always true",
+      "fastest_cpu_over_gpu": 3.7216251412283956,
+      "separate_traced_query": {
+        "physical_tables": [
+          [
+            "MAJOR",
+            0,
+            "NO"
+          ],
+          [
+            "MEMTABLE",
+            119537664,
+            "YES"
+          ]
+        ],
+        "diagnostic_sql_ms": 181.38325899781194,
+        "stats": {
+          "cursor slot backing": {
+            "frame_rows": 0,
+            "dynamic_rows": 32768
+          },
+          "cursor page leases": {
+            "leases.retained_new": 1024,
+            "leases.reused_ranges": 31744,
+            "leases.evicted": 0,
+            "leases.released": 1024,
+            "leases.active_bytes": 0,
+            "leases.peak_bytes": 4194304,
+            "leases.release_ns": 32510666
+          },
+          "mapped batch totals": {
+            "counters.batches": 32,
+            "counters.registrations": 1024,
+            "counters.registered_bytes": 4194304,
+            "counters.lock_wait_ns": 5734,
+            "counters.map_ns": 50673242,
+            "counters.compute_sync_ns": 49034456,
+            "counters.unmap_ns": 81700,
+            "counters.gap_1_page": 32608,
+            "counters.gap_2_pages": 0,
+            "counters.gap_3_4_pages": 0,
+            "counters.gap_5_plus_pages": 128
+          },
+          "corpus scan": {
+            "ret": 0,
+            "pack_rows": 0,
+            "corpus_rows": 32768,
+            "cursor_owned_rows": 32768,
+            "gpu_submissions": 32,
+            "max_rows_per_submission": 1024
+          }
+        }
+      }
+    },
+    "sstable": {
+      "sirius_native_sql": {
+        "first_ms": 601.7222789960215,
+        "warm_ms": [
+          541.0392799967667,
+          529.6798820054391,
+          525.3925129945856,
+          528.4633740084246,
+          527.1381200000178
+        ],
+        "warm_median_ms": 528.4633740084246,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.1910095210065919e-07
+      },
+      "exact_serial": {
+        "first_ms": 1222.523653996177,
+        "warm_ms": [
+          1130.9344609908294,
+          1115.9716130059678,
+          1113.8059249933576,
+          1107.5005440070527,
+          1132.394390006084
+        ],
+        "warm_median_ms": 1115.9716130059678,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07,
+        "single_request_median_ms": 17.360038007609546,
+        "single_request_p95_ms": 18.748008248076076
+      },
+      "exact_concurrent": {
+        "first_ms": 378.32767199142836,
+        "warm_ms": [
+          353.24259399203584,
+          335.59975599928293,
+          306.46418800461106,
+          335.63985499495175,
+          350.22014899004716
+        ],
+        "warm_median_ms": 335.63985499495175,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07,
+        "single_request_median_ms": 18.73339500161819,
+        "single_request_p95_ms": 29.638030158821497
+      },
+      "exact_batch": {
+        "first_ms": 1159.8267810040852,
+        "warm_ms": [
+          1159.197918997961,
+          1153.7383499962743,
+          1151.9669650006108,
+          1143.5485069960123,
+          1164.476828998886
+        ],
+        "warm_median_ms": 1153.7383499962743,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07
+      },
+      "exact_parallel_lateral": {
+        "degree": 4,
+        "plan": "===================================================\n|ID|OPERATOR                             |NAME    |\n---------------------------------------------------\n|0 |PX COORDINATOR                       |        |\n|1 |└─EXCHANGE OUT DISTR                 |:EX10000|\n|2 |  └─NESTED-LOOP JOIN                 |        |\n|3 |    ├─PX BLOCK ITERATOR              |        |\n|4 |    │ └─TABLE RANGE SCAN             |p       |\n|5 |    └─SUBPLAN SCAN                   |n       |\n|6 |      └─TOP-N SORT                   |        |\n|7 |        └─DISTRIBUTED TABLE FULL SCAN|c       |\n===================================================\nOutputs & filters:\n-------------------------------------\n  0 - output([INTERNAL_FUNCTION(p.id, n.id, n.dist)]), filter(nil), rowset=256\n  1 - output([INTERNAL_FUNCTION(p.id, n.id, n.dist)]), filter(nil), rowset=256\n      dop=4\n  2 - output([p.id], [n.id], [n.dist]), filter(nil), rowset=256\n      conds(nil), nl_params_([p.v(:0)]), use_batch=false\n  3 - output([p.id], [p.v]), filter(nil), rowset=256\n  4 - output([p.id], [p.v]), filter(nil), rowset=256\n      access([p.id], [p.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([p.id]), range(NULL ; 64), \n      range_cond([p.id < 64])\n  5 - output([n.id], [n.dist]), filter(nil), rowset=256\n      access([n.id], [n.dist])\n  6 - output([c.id], [COSINE_DISTANCE(c.v, :0)]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(c.v, :0), ASC], [c.id, ASC]), topn(10)\n  7 - output([c.id], [c.v]), filter(nil), rowset=256\n      access([c.id], [c.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([c.id]), range(MIN ; MAX)always true",
+        "first_ms": 1142.1961279993411,
+        "warm_ms": [
+          1158.9370370056713,
+          1158.0835259956075,
+          1145.2402819995768,
+          1136.5116990054958,
+          1153.2758559915237
+        ],
+        "warm_median_ms": 1153.2758559915237,
+        "recall_at_k": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "worst_probe_recall": 1.0,
+        "min_returned": 640,
+        "max_abs_error": 1.2299928120462766e-07
+      },
+      "tenant_units": [
+        {
+          "min_cpu": 4.0,
+          "max_cpu": 4.0,
+          "memory_bytes": 4294967296
+        }
+      ],
+      "exact_batch_shape": "lateral",
+      "exact_plan": "=============================\n|ID|OPERATOR         |NAME  |\n-----------------------------\n|0 |TOP-N SORT       |      |\n|1 |└─TABLE FULL SCAN|corpus|\n=============================\nOutputs & filters:\n-------------------------------------\n  0 - output([corpus.id], [COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1)))]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(corpus.v, cast('<FP32 vector>', ARRAY(18, -1))), ASC], [corpus.id,\n       ASC]), topn(10)\n  1 - output([corpus.id], [corpus.v]), filter(nil), rowset=256\n      access([corpus.id], [corpus.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([corpus.id]), range(MIN ; MAX)always true",
+      "exact_batch_plan": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |├─TABLE RANGE SCAN               |p   |\n|2 |└─SUBPLAN SCAN                   |n   |\n|3 |  └─TOP-N SORT                   |    |\n|4 |    └─DISTRIBUTED TABLE FULL SCAN|c   |\n===========================================\nOutputs & filters:\n-------------------------------------\n  0 - output([p.id], [n.id], [n.dist]), filter(nil), rowset=256\n      conds(nil), nl_params_([p.v(:0)]), use_batch=false\n  1 - output([p.id], [p.v]), filter(nil), rowset=256\n      access([p.id], [p.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([p.id]), range(NULL ; 64), \n      range_cond([p.id < 64])\n  2 - output([n.id], [n.dist]), filter(nil), rowset=256\n      access([n.id], [n.dist])\n  3 - output([c.id], [COSINE_DISTANCE(c.v, :0)]), filter(nil), rowset=256\n      sort_keys([COSINE_DISTANCE(c.v, :0), ASC], [c.id, ASC]), topn(10)\n  4 - output([c.id], [c.v]), filter(nil), rowset=256\n      access([c.id], [c.v]), partitions(p0)\n      is_index_back=false, is_global_index=false, \n      range_key([c.id]), range(MIN ; MAX)always true",
+      "fastest_cpu_over_gpu": 0.6351241571371437,
+      "separate_traced_query": {
+        "physical_tables": [
+          [
+            "MAJOR",
+            0,
+            "NO"
+          ],
+          [
+            "MAJOR",
+            93735518,
+            "NO"
+          ],
+          [
+            "MINI",
+            101698951,
+            "NO"
+          ]
+        ],
+        "diagnostic_sql_ms": 520.4804149980191,
+        "stats": {
+          "cursor slot backing": {
+            "frame_rows": 0,
+            "dynamic_rows": 0
+          },
+          "cursor page leases": {
+            "leases.retained_new": 0,
+            "leases.reused_ranges": 0,
+            "leases.evicted": 0,
+            "leases.released": 0,
+            "leases.active_bytes": 0,
+            "leases.peak_bytes": 0,
+            "leases.release_ns": 155
+          },
+          "mapped batch totals": {
+            "counters.batches": 2185,
+            "counters.registrations": 2185,
+            "counters.registered_bytes": 109658112,
+            "counters.lock_wait_ns": 253031,
+            "counters.map_ns": 129205775,
+            "counters.compute_sync_ns": 263888726,
+            "counters.unmap_ns": 76196831,
+            "counters.gap_1_page": 0,
+            "counters.gap_2_pages": 0,
+            "counters.gap_3_4_pages": 0,
+            "counters.gap_5_plus_pages": 0
+          },
+          "corpus scan": {
+            "ret": 0,
+            "pack_rows": 0,
+            "corpus_rows": 32768,
+            "cursor_owned_rows": 0,
+            "gpu_submissions": 2185,
+            "max_rows_per_submission": 16
+          }
+        }
+      }
+    }
+  },
+  "acceptance": {
+    "native_cursor_tests_passed": 2,
+    "sql_smoke_passed": true,
+    "includes_denied_user": true,
+    "includes_late_error_and_recovery": true,
+    "simultaneous_query_results": [
+      {
+        "probes": 32,
+        "pairs": 320,
+        "max_abs_error": 6.010290531932583e-08
+      },
+      {
+        "probes": 64,
+        "pairs": 640,
+        "max_abs_error": 1.1910095210065919e-07
+      }
+    ]
+  },
+  "integration_source_verification": {
+    "files_compared": 22,
+    "sha256_of_sorted_changed_native_paths_and_digests": "80d2bde36f1e68252446877bcfb8ad9097136948ba04b62b0f35c894c8bacfdf",
+    "matches_sources_in_isolated_build": true
+  }
+}

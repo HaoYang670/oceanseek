@@ -82,6 +82,13 @@ def main():
                 require_error(search)
                 require_error(lambda: search(pack_rows=0))
                 cur.execute(f'DELETE FROM {corpus} WHERE did=-1')
+            # Fail at the far end of the scan after earlier executor batches were
+            # borrowed. A subsequent query must be able to acquire pages again.
+            late = 2**63 - 1
+            cur.execute(f'INSERT INTO {corpus} VALUES (%s,%s)', (late, '[0,0,0]'))
+            require_error(lambda: search(pack_rows=0))
+            cur.execute(f'DELETE FROM {corpus} WHERE did=%s', (late,))
+            assert [(q, i) for q, i, _ in search(pack_rows=0)] == [(q, i) for q, i, _ in actual]
             con.begin()
             try:
                 cur.execute(f"INSERT INTO {corpus} VALUES (-1,'[0,0,1]')")

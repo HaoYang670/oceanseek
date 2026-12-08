@@ -4,6 +4,7 @@
  */
 #include <gtest/gtest.h>
 #include "sql/engine/ob_exec_context.h"
+#include "pl/sys_package/ob_sirius_cursor_slots.h"
 #include "sql/executor/ob_execute_result.h"
 
 namespace oceanbase
@@ -92,6 +93,82 @@ TEST(BorrowedBatchRows, prefetched_row_skip_bitmap_and_short_tail)
   EXPECT_EQ(2, root.fetches_);
   EXPECT_EQ(OB_ITER_END, result.get_next_row(ctx, row));
   EXPECT_EQ(0, result.rows_in_current_batch(3));
+}
+
+TEST(BorrowedBatchRows, certify_only_current_datum_frame_or_dynamic_slot)
+{
+  struct Frame {
+    ObDatum datums_[8];
+    ObDatum keys_[8];
+    int64_t ids_[8] = {};
+    ObDynReserveBuf dynamic_[8] = {};
+    char bytes_[8][16] = {};
+  } frame;
+  ObArenaAllocator alloc;
+  ObExecContext ctx(alloc);
+  char *frames[] = {reinterpret_cast<char *>(&frame)};
+  ctx.set_frames(frames);
+  ctx.set_frame_cnt(1);
+  ObPhysicalPlan plan;
+  auto &datum_frames = plan.get_expr_frame_info().datum_frame_;
+  ASSERT_EQ(OB_SUCCESS, datum_frames.init(1));
+  ASSERT_EQ(OB_SUCCESS, datum_frames.push_back(ObFrameInfo(1, 0, sizeof(frame), 0, 0, false)));
+  ObOpSpec spec(alloc, PHY_TABLE_SCAN);
+  spec.plan_ = &plan;
+  spec.max_batch_size_ = 8;
+  ObExpr vec;
+  vec.type_ = T_REF_COLUMN;
+  vec.frame_idx_ = 0;
+  vec.datum_off_ = offsetof(Frame, datums_);
+  vec.dyn_buf_header_offset_ = offsetof(Frame, dynamic_);
+  vec.res_buf_off_ = offsetof(Frame, bytes_);
+  vec.res_buf_len_ = sizeof(frame.bytes_[0]);
+  vec.batch_result_ = true;
+  vec.batch_idx_mask_ = UINT64_MAX;
+  vec.datum_meta_.type_ = ObCollectionSQLType;
+  vec.obj_meta_.set_collection(1);
+  vec.obj_datum_map_ = OBJ_DATUM_STRING;
+  ObExpr key;
+  key.frame_idx_ = 0;
+  key.datum_off_ = offsetof(Frame, keys_);
+  key.batch_result_ = true;
+  key.datum_meta_.type_ = ObIntType;
+  key.obj_meta_.set_int();
+  key.obj_datum_map_ = OBJ_DATUM_8BYTE_DATA;
+  for (int i = 0; i < 8; ++i) {
+    frame.ids_[i] = i;
+    frame.keys_[i].set_string(reinterpret_cast<char *>(&frame.ids_[i]), sizeof(int64_t));
+  }
+  ASSERT_EQ(OB_SUCCESS, spec.output_.init(2));
+  ASSERT_EQ(OB_SUCCESS, spec.output_.push_back(&key));
+  ASSERT_EQ(OB_SUCCESS, spec.output_.push_back(&vec));
+  ReusingBatchOperator root(ctx, spec, frame.datums_);
+  pl::ObSiriusCursorSlots slots;
+  auto owned = [&](int64_t id, const ObString &slice) {
+    slots.begin(&root);
+    return slots.owns(id, frame.datums_[id].get_string(), slice);
+  };
+  ObExecuteResult result;
+  result.set_static_engine_root(&root);
+  const ObNewRow *row = nullptr;
+  ASSERT_EQ(OB_SUCCESS, result.get_next_row(ctx, row)); // slot 1, slot 0 is filtered
+  EXPECT_FALSE(owned(1, row->cells_[1].get_string())); // operator scratch
+  frame.datums_[0].set_string(frame.bytes_[0], 16);
+  EXPECT_FALSE(owned(0, ObString(16, frame.bytes_[0]))); // filtered
+  frame.datums_[1].set_string(frame.bytes_[1], 16);
+  EXPECT_TRUE(owned(1, ObString(15, frame.bytes_[1] + 1)));
+  char *slot = vec.get_str_res_mem(root.get_eval_ctx(), 64, 1);
+  ASSERT_NE(nullptr, slot);
+  frame.datums_[1].set_string(slot, 64);
+  EXPECT_TRUE(owned(1, ObString(63, slot + 1)));
+  EXPECT_FALSE(owned(1, ObString(64, slot + 1)));
+  frame.datums_[1].set_string(slot, 65);
+  EXPECT_FALSE(owned(1, ObString(64, slot + 1))); // outside allocation
+  ASSERT_EQ(OB_SUCCESS, result.get_next_row(ctx, row)); // slot 3, slot 2 is filtered
+  EXPECT_EQ(1, slots.frame_rows());
+  EXPECT_EQ(1, slots.dynamic_rows());
+  frame.datums_[3].set_string(slot, 64); // aliases a different slot
+  EXPECT_FALSE(owned(3, ObString(64, slot)));
 }
 } // namespace sql
 } // namespace oceanbase

@@ -13,6 +13,8 @@ SELECT DBMS_VECTOR.SIRIUS_TOPK(
     'probes', 'id', 'v', 'corpus', 'id', 'v', 64, 10);
 ```
 
+The integration keeps CUDA page registrations between batches only when the executor proves that the current row bytes are in the open cursor's own result slots. Each search reads the current coordinates. Retention is capped at 16 MiB per cursor, and all retained registrations are released before cursor teardown, including on query error. Other eligible rows stay mapped for a single batch. Gaps between unrelated ranges are left unregistered.
+
 The arguments name two tables in the current database. Each needs a signed BIGINT primary key and a finite, nonzero dense FP32 VECTOR of the same dimension. The probe limit selects rows in key order. The function checks read privileges on both tables, bounds its result, and returns JSON triples. Strict mode requires a local vectorized cursor with visible inline corpus payloads that can be registered for GPU reads. Unsupported scan shapes and out-of-row or unmappable payloads return an error. For workloads that permit one bounded host copy, an optional positive ninth argument, `pack_tile_rows`, opts into batching (1–4,096 rows, additionally capped at **4 MiB**). The native cursor then fills a reusable host tile and Sirius searches all its rows together. Neither mode keeps a replica across requests. This experimental entry point operates on whole base tables; per-request filters and hybrid scoring require further integration.
 
 To enable it in a source build, build the bridge with `build_sirius_host_batch.sh` and pass the resulting absolute path as `-DOB_SIRIUS_HOST_BATCH_LIBRARY=/path/to/libsirius_host_batch.so` at configure time. The GPU and its compatible runtime libraries must be available to the resulting observer process. Default builds do not link GPU libraries. `check_observer_topk.py` exercises the SQL entry on an enabled server, compares its returned IDs and distances with native SQL, and can verify denial of access for a restricted user.
@@ -35,6 +37,21 @@ The bootstrap helper derives a separate dependency profile and cache key. It omi
 **Why batch lifetime matters.** Using exactly the same mixed-alignment, permuted row addresses and signed document IDs on the RTX 8000, the native GPU bridge and C++ merge took **92.91 ms** warm for a 64-probe batch over 32,768 × 768 FP32 vectors. Submitting the same corpus one row at a time took **7,385.72 ms**. Each method returned all 640 expected neighbors in rank order. This is a GPU bridge and merge control using synthetic executor memory layout. It excludes all OceanSeek SQL and storage execution.
 
 The strict backend adds a CUDA cosine kernel that reads an array of row addresses and uses cuVS for top-k selection. The opt-in packed backend uses the Sirius branch's existing `brute_force_knn` primitive on a dense matrix. At a 1,000-row submission limit the final strict submission contained 768 rows. A separate Nsight trace counted 33 batch scoring launches, 66 cuVS selection kernels and 34 explicit stream synchronizations including probe setup. The control uploaded 196,608 bytes of probes and 262,144 bytes of row pointers. The GPU read the 96 MiB corpus through mapped host pages. It downloaded 253,440 bytes of tile-local IDs and distances. Physical PCIe traffic was not measured. Concurrency, malformed vectors, short tails and overlapping registrations are covered by the GPU checks. [Control timings and copy counters](native-data-path-results.json)
+
+#### Live native-table SQL on the custom observer
+
+The 4.6.3.1 local-PALF observer linked without the external SDK, bootstrapped and ran the package on an RTX 8000. Both native executor regressions passed against the linked server libraries. SQL acceptance covered strict and packed modes, short/empty inputs, NULL/zero rejection, recovery from a late scan error, caller transaction handling and SELECT denial. Two simultaneous GPU SQL sessions returned the expected results. To measure matched exact SQL paths, run `oceanseek_cpu.py` with `--sirius --clients 4 --parallel-degree 4 --ef-search`. The empty ef-search list skips index construction.
+
+**Results depend on native storage layout.** For 32,768 × 768 FP32 vectors, 64 probes, and cosine top-10, the times below are medians of five warm calls including SQL execution, fetch and result decoding. Every exact run matched all 640 expected neighbors.
+
+| Native storage | Strict GPU SQL | CPU, four clients | CPU, one LATERAL statement | GPU submissions |
+| --- | ---: | ---: | ---: | ---: |
+| Active memtable | 176.98 ms | 658.67 ms | 2,378.17 ms | 32 |
+| Compacted SSTable | 528.46 ms | 335.64 ms | 1,153.74 ms | 2,185 |
+
+On the memtable GPU SQL was **3.72× faster** than the fastest measured exact native CPU path. The scan reused 1,024 cursor-owned result slots for 32,768 rows. Per-query page retention reduced registrations from 32,768 to 1,024 with 31,744 reuses. Peak retained host memory was 4 MiB, and all pages were released before cursor teardown. Without this reuse, registration took about 1.52 s and unregistration 1.00 s for a traced request. GPU compute through result synchronization took about 51 ms.
+
+The compacted SSTable exposed at most 16 visible rows at a time and its row payloads were outside the cursor-owned slots. The GPU borrowed them for their current batch only. Four-client CPU search was faster on this layout. The custom build used four CPU units, 4 GiB of user-tenant memory and `-O1 -g0`. Its CPU measurements are distinct from the published 4.6.3.0 results below. A separate request traced the ownership and page counts. Use `SET SESSION ob_log_level='ALL.*:WDIAG;PL.*:TRACE'` for these diagnostics. [Live SQL times, plans, traces and correctness](observer-local-palf-results.json)
 
 To reproduce the matched controls separately from SQL, run these commands from the repository root after building the bridge. The check verifies the returned IDs and distances against a separate FP64 reference and exercises error and concurrency cases.
 

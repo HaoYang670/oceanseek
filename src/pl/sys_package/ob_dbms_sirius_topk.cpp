@@ -13,6 +13,7 @@
 #include "observer/ob_inner_sql_connection_pool.h"
 #include "observer/ob_inner_sql_result.h"
 #include "pl/sys_package/ob_sirius_topk_merge.h"
+#include "pl/sys_package/ob_sirius_cursor_slots.h"
 #include "share/vector_index/ob_plugin_vector_index_utils.h"
 #include "share/vector_type/ob_sirius_host_batch.h"
 #include "sql/engine/expr/ob_expr_lob_utils.h"
@@ -47,6 +48,21 @@ int gpu_error(const char *message)
   LOG_USER_ERROR(OB_ERR_UNEXPECTED, message);
   return ret;
 }
+
+// Unregister cursor-owned pages while the ObInnerSQLReadContext still owns
+// its execution frames. This guard is scoped inside MySQLResult's lifetime.
+struct CursorPageGuard
+{
+  void *gpu_;
+  int &ret_;
+  ~CursorPageGuard()
+  {
+    if (gpu_ && sirius_host_release_pages(gpu_) != 0) {
+      const int cleanup = gpu_error("SIRIUS_TOPK could not release cursor-owned pages");
+      if (ret_ == OB_SUCCESS) { ret_ = cleanup; }
+    }
+  }
+};
 
 // Only whole identifiers enter the fixed SELECT template. Doubling the delimiter
 // also permits spaces and quoted names without interpreting names as SQL.
@@ -104,9 +120,10 @@ struct ScanColumns
 
   template <typename Visit>
   int scan(observer::ObInnerSQLConnection &conn, ObExecContext &exec, const ObString &db,
-           const share::SCN &scn, int64_t dims, int64_t limit, bool borrow_only, Visit visit) const
+           const share::SCN &scn, int64_t dims, int64_t limit, void *borrow_gpu, Visit visit) const
   {
     int ret = OB_SUCCESS;
+    const bool borrow_only = borrow_gpu != nullptr;
     ObSqlString query;
     if (borrow_only) {
       // The general-purpose LOB estimate can produce tiny batches even for a
@@ -138,7 +155,9 @@ struct ScanColumns
       } else if (OB_ISNULL(rows = static_cast<observer::ObInnerSQLResult *>(result.get_result()))) {
         ret = OB_ERR_UNEXPECTED;
       } else {
+        CursorPageGuard page_guard{borrow_gpu, ret};
         ObArenaAllocator row_mem("SiriusVecRow", OB_MALLOC_NORMAL_BLOCK_SIZE, MTL_ID());
+        ObSiriusCursorSlots slots;
         int64_t borrowed_rows_left = 0;
         while (OB_SUCC(ret) && OB_SUCC(rows->next())) {
           ObObj id, vec;
@@ -153,6 +172,8 @@ struct ScanColumns
             if (borrowed_rows_left == 0) {
               ret = OB_NOT_SUPPORTED;
               LOG_USER_ERROR(OB_NOT_SUPPORTED, "SIRIUS_TOPK strict borrowing requires a local vectorized cursor");
+            } else {
+              slots.begin(set->get_exec_context().get_task_exec_ctx().get_execute_result().get_static_engine_root());
             }
           }
           if (OB_FAIL(ret)) {
@@ -179,11 +200,16 @@ struct ScanColumns
               ret = invalid_argument("unexpected SIRIUS_TOPK vector dimension");
             } else {
               const bool last_borrowed_row = borrow_only && --borrowed_rows_left == 0;
-              ret = visit(id.get_int(), bytes, last_borrowed_row);
+              const bool cursor_owned = borrow_only && slots.owns(id.get_int(), vec.get_string(), bytes);
+              ret = visit(id.get_int(), bytes, last_borrowed_row, cursor_owned);
             }
           }
         }
         if (OB_ITER_END == ret) { ret = OB_SUCCESS; }
+        if (borrow_only) {
+          LOG_TRACE("SIRIUS_TOPK cursor slot backing",
+                    "frame_rows", slots.frame_rows(), "dynamic_rows", slots.dynamic_rows());
+        }
       }
     }
     return ret;
@@ -260,6 +286,7 @@ int search_tables(observer::ObInnerSQLConnection &conn, ObPLExecCtx &ctx, const 
       static_cast<float *>(std::align(page, rounded, tile_storage, tile_space));
   const void **borrowed = capacity == 0
       ? static_cast<const void **>(mem.alloc(MAX_BORROWED_ROWS * sizeof(*borrowed))) : nullptr;
+  uint8_t *retainable = capacity == 0 ? static_cast<uint8_t *>(mem.alloc(MAX_BORROWED_ROWS)) : nullptr;
   const int64_t id_capacity = capacity == 0 ? MAX_BORROWED_ROWS : capacity;
   int64_t *ids = static_cast<int64_t *>(mem.alloc(id_capacity * sizeof(int64_t)));
   int64_t *indices = static_cast<int64_t *>(mem.alloc(limit * k * sizeof(int64_t)));
@@ -268,13 +295,14 @@ int search_tables(observer::ObInnerSQLConnection &conn, ObPLExecCtx &ctx, const 
   share::SCN scn;
   void *gpu = nullptr;
   int64_t nq = 0, used = 0, kept = 0;
-  int64_t corpus_rows = 0, gpu_submissions = 0, max_rows_per_submission = 0;
-  if (!probe_values || !probe_ids || !ids || (capacity == 0 ? !borrowed : !tile) || !indices || !distances || !best) {
+  int64_t corpus_rows = 0, cursor_owned_rows = 0, gpu_submissions = 0, max_rows_per_submission = 0;
+  if (!probe_values || !probe_ids || !ids || (capacity == 0 ? !borrowed || !retainable : !tile)
+      || !indices || !distances || !best) {
     ret = OB_ALLOCATE_MEMORY_FAILED;
   } else if (OB_FAIL(get_scan_snapshot(*ctx.exec_ctx_, scn))) {
     LOG_WARN("failed to acquire Sirius read snapshot", K(ret));
   } else {
-    ret = probes.scan(conn, *ctx.exec_ctx_, db, scn, dims, limit, false, [&](int64_t id, const ObString &bytes, bool) {
+    ret = probes.scan(conn, *ctx.exec_ctx_, db, scn, dims, limit, nullptr, [&](int64_t id, const ObString &bytes, bool, bool) {
       if (nq >= limit) { return OB_ERR_UNEXPECTED; }
       probe_ids[nq] = id;
       return pack_vector(bytes, dims, probe_values + nq++ * dims);
@@ -286,8 +314,9 @@ int search_tables(observer::ObInnerSQLConnection &conn, ObPLExecCtx &ctx, const 
     if (OB_SUCCESS != status) { return status; }
     ++gpu_submissions;
     max_rows_per_submission = std::max(max_rows_per_submission, rows);
-    const int gpu_status = capacity == 0 ? sirius_host_search_rows(gpu, borrowed, ids, rows, indices, distances) :
-        sirius_host_search(gpu, tile, rows, indices, distances);
+    const int gpu_status = capacity == 0
+        ? sirius_host_search_leased_rows(gpu, borrowed, ids, retainable, rows, indices, distances)
+        : sirius_host_search(gpu, tile, rows, indices, distances);
     if (gpu_status == SIRIUS_HOST_INVALID_VECTOR) {
       return invalid_argument("SIRIUS_TOPK cosine distance requires finite nonzero vectors");
     }
@@ -304,12 +333,14 @@ int search_tables(observer::ObInnerSQLConnection &conn, ObPLExecCtx &ctx, const 
     if (sirius_host_create(probe_values, nq, dims, k, &gpu) != 0) {
       ret = gpu_error("SIRIUS_TOPK could not initialize the Sirius GPU search");
     } else {
-      ret = corpus.scan(conn, *ctx.exec_ctx_, db, scn, dims, 0, capacity == 0,
-          [&](int64_t id, const ObString &bytes, bool last_borrowed_row) -> int {
+      ret = corpus.scan(conn, *ctx.exec_ctx_, db, scn, dims, 0, capacity == 0 ? gpu : nullptr,
+          [&](int64_t id, const ObString &bytes, bool last_borrowed_row, bool cursor_owned) -> int {
         int status = OB_SUCCESS;
         ++corpus_rows;
         if (capacity == 0) {
           borrowed[used] = bytes.ptr();
+          retainable[used] = cursor_owned;
+          cursor_owned_rows += cursor_owned;
         } else {
           status = pack_vector(bytes, dims, tile + used * dims);
         }
@@ -326,8 +357,23 @@ int search_tables(observer::ObInnerSQLConnection &conn, ObPLExecCtx &ctx, const 
       if (capacity > 0 && used > 0) { OZ(reduce_tile(used)); }
     }
   }
-  if (gpu != nullptr) { sirius_host_destroy(gpu); }
-  LOG_TRACE("SIRIUS_TOPK corpus scan", K(ret), K(pack_rows), K(corpus_rows),
+  if (gpu != nullptr) {
+    SiriusHostBatchStats counters{};
+    SiriusHostLeaseStats leases{};
+    if (capacity == 0 && sirius_host_lease_stats(gpu, &leases) == 0) {
+      LOG_TRACE("SIRIUS_TOPK cursor page leases", K(leases.retained_new), K(leases.reused_ranges),
+                K(leases.evicted), K(leases.released), K(leases.active_bytes), K(leases.peak_bytes),
+                K(leases.release_ns));
+    }
+    if (capacity == 0 && sirius_host_batch_stats(gpu, &counters) == 0) {
+      LOG_TRACE("SIRIUS_TOPK mapped batch totals", K(counters.batches), K(counters.registrations),
+                K(counters.registered_bytes), K(counters.lock_wait_ns), K(counters.map_ns),
+                K(counters.compute_sync_ns), K(counters.unmap_ns), K(counters.gap_1_page),
+                K(counters.gap_2_pages), K(counters.gap_3_4_pages), K(counters.gap_5_plus_pages));
+    }
+    sirius_host_destroy(gpu);
+  }
+  LOG_TRACE("SIRIUS_TOPK corpus scan", K(ret), K(pack_rows), K(corpus_rows), K(cursor_owned_rows),
             K(gpu_submissions), K(max_rows_per_submission));
   if (OB_SUCC(ret)) {
     ObSqlString json;
