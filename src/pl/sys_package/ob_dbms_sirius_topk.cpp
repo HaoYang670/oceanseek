@@ -108,7 +108,14 @@ struct ScanColumns
   {
     int ret = OB_SUCCESS;
     ObSqlString query;
-    OZ(query.append("SELECT "));
+    if (borrow_only) {
+      // The general-purpose LOB estimate can produce tiny batches even for a
+      // known fixed-width inline VECTOR. Only this two-column scan is tuned.
+      const int64_t batch_rows = std::min<int64_t>(1024, TILE_BYTES / (dims * sizeof(float)));
+      OZ(query.append_fmt("SELECT /*+ OPT_PARAM('ROWSETS_MAX_ROWS', %ld) */ ", batch_rows));
+    } else {
+      OZ(query.append("SELECT "));
+    }
     OZ(append_identifier(query, id_));
     OZ(query.append(","));
     OZ(append_identifier(query, vector_));
