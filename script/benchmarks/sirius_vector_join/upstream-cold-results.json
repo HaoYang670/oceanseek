@@ -1,0 +1,492 @@
+{
+  "workload": "Upstream TestVectorIndexFreeze.with_base, read-only phase: 1,000 18-dimensional documents, 1,000 independent cosine Top-1 queries. The post-update experiment extends that static fixture with committed edits.",
+  "source_revision": "55843803438a7d4fbf7a77fd038aab21ac2c3b4c",
+  "seed": 1804289383,
+  "corpus_f32_sha256": "73ffefc3a41bdf5df20a59814f0884faa351ad70321ffd9889316cdeedc28dcb",
+  "probes_f32_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+  "environment": {
+    "host_cpu": "Intel Core i7-10700K",
+    "gpu": "Quadro RTX 8000, 49152 MiB, SM 7.5",
+    "driver": "580.196.07",
+    "sirius_revision": "946eb4093b19b542d67366152732fb690fe74de1",
+    "sirius_extension_sha256": "0fe4da1e98a171e89a94610bd1f3f12498ad477d3986e8df051bd91b9842bc3c",
+    "sirius_patches": [
+      "cudf-a335.patch",
+      "sirius-parquet-vectors.diff"
+    ]
+  },
+  "build": {
+    "observer_sha256": "c2ae84a30636f0c77562a277ca0ea2f3d78e4e934b568cbd4403ac929b7dbf14",
+    "bridge_sha256": "1caa715685325610d0c6244f2a636b6a078172e28dd81bc78ffdd8dccee51ac8"
+  },
+  "protocol": {
+    "arms": {
+      "point-exact": "1,000 sequential native exact SQL searches on one connection",
+      "point-ann": "1,000 sequential HNSW_SQ Top-1 SQL searches on one connection",
+      "lateral": "One native exact CPU SQL statement; query vectors already in a native table",
+      "gpu": "SCN lookup, full 1,000-document GPU pin, one exact GPU batch SQL and full decode"
+    },
+    "process_cold": "Each timed first request followed a separate standard docker restart (--time 10) of the single dedicated observer, same persisted tenant/tables/index. The tenant passed SELECT 1, followed by a fixed two-second delay. No benchmark reads, EXPLAIN, or GPU pin/search before the timer. Three independent process starts per arm. Connections, binary query formatting, data generation, index creation and service boot/recovery time excluded. OS page cache and device/driver state were not reset. Normal background database recovery may warm storage. For the 1,000-statement CPU loop only the start of the loop is process-cold.",
+    "excluded_preflight": "An initial pilot using a different shutdown signal was excluded. All 12 samples in the table use the standard container restart.",
+    "order": [
+      "gpu",
+      "point-exact",
+      "lateral",
+      "point-ann",
+      "point-ann",
+      "lateral",
+      "point-exact",
+      "gpu",
+      "lateral",
+      "gpu",
+      "point-ann",
+      "point-exact"
+    ],
+    "next_warm": "One immediate second complete sweep per process. GPU reuses its new handle. Proof of correctness and EXPLAIN performed outside the timers.",
+    "refresh": "Separate warm-runtime test after all process restarts. A transaction updates two winners in both source copies. Readers use the committed version. Input preparation and write/commit are outside the read latency. Existing and newly pinned GPU snapshots are both validated."
+  },
+  "summary": {
+    "point-exact": {
+      "independent_process_samples": 3,
+      "median_first_request_ms": 672.899244,
+      "min_first_request_ms": 661.068827,
+      "max_first_request_ms": 699.970442,
+      "median_next_sweep_ms": 634.012744,
+      "median_components_ms": {
+        "search_ms": 672.892559
+      }
+    },
+    "point-ann": {
+      "independent_process_samples": 3,
+      "median_first_request_ms": 247.924952,
+      "min_first_request_ms": 240.024558,
+      "max_first_request_ms": 250.000663,
+      "median_next_sweep_ms": 203.210995,
+      "median_components_ms": {
+        "search_ms": 247.918516
+      }
+    },
+    "lateral": {
+      "independent_process_samples": 3,
+      "median_first_request_ms": 571.207477,
+      "min_first_request_ms": 552.853869,
+      "max_first_request_ms": 588.865097,
+      "median_next_sweep_ms": 511.838781,
+      "median_components_ms": {
+        "search_ms": 571.202521
+      }
+    },
+    "gpu": {
+      "independent_process_samples": 3,
+      "median_first_request_ms": 391.427503,
+      "min_first_request_ms": 378.829744,
+      "max_first_request_ms": 400.278211,
+      "median_next_sweep_ms": 1.190133,
+      "median_components_ms": {
+        "get_scn_ms": 1.010089,
+        "pin_ms": 354.337074,
+        "search_ms": 35.240806
+      }
+    }
+  },
+  "restart_samples": {
+    "point-exact": [
+      {
+        "round": 1,
+        "observer_started_utc": "2026-12-08T09:06:52.791200929Z",
+        "restart_through_readiness_seconds_excluded": 33.276,
+        "first_request_ms": 699.970442,
+        "components_ms": {
+          "search_ms": 699.963858
+        },
+        "next_warm_sweep_ms": 666.814041,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          }
+        ],
+        "plan_checked_after_timing": "=================================================\n|ID|OPERATOR         |NAME                      |\n-------------------------------------------------\n|0 |TOP-N SORT       |                          |\n|1 |\u2514\u2500TABLE FULL SCAN|docs|\n================================================="
+      },
+      {
+        "round": 2,
+        "observer_started_utc": "2026-12-08T09:09:48.12440704Z",
+        "restart_through_readiness_seconds_excluded": 33.244,
+        "first_request_ms": 661.068827,
+        "components_ms": {
+          "search_ms": 661.06309
+        },
+        "next_warm_sweep_ms": 634.012744,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          }
+        ],
+        "plan_checked_after_timing": "=================================================\n|ID|OPERATOR         |NAME                      |\n-------------------------------------------------\n|0 |TOP-N SORT       |                          |\n|1 |\u2514\u2500TABLE FULL SCAN|docs|\n================================================="
+      },
+      {
+        "round": 3,
+        "observer_started_utc": "2026-12-08T09:12:45.237119618Z",
+        "restart_through_readiness_seconds_excluded": 33.197,
+        "first_request_ms": 672.899244,
+        "components_ms": {
+          "search_ms": 672.892559
+        },
+        "next_warm_sweep_ms": 633.940885,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          }
+        ],
+        "plan_checked_after_timing": "=================================================\n|ID|OPERATOR         |NAME                      |\n-------------------------------------------------\n|0 |TOP-N SORT       |                          |\n|1 |\u2514\u2500TABLE FULL SCAN|docs|\n================================================="
+      }
+    ],
+    "point-ann": [
+      {
+        "round": 1,
+        "observer_started_utc": "2026-12-08T09:08:03.694389362Z",
+        "restart_through_readiness_seconds_excluded": 33.178,
+        "first_request_ms": 247.924952,
+        "components_ms": {
+          "search_ms": 247.918516
+        },
+        "next_warm_sweep_ms": 218.740521,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          }
+        ],
+        "plan_checked_after_timing": "===========================================================\n|ID|OPERATOR         |NAME                                |\n-----------------------------------------------------------\n|0 |VECTOR INDEX SCAN|docs(vec_idx1)|\n==========================================================="
+      },
+      {
+        "round": 2,
+        "observer_started_utc": "2026-12-08T09:08:38.290625557Z",
+        "restart_through_readiness_seconds_excluded": 33.21,
+        "first_request_ms": 240.024558,
+        "components_ms": {
+          "search_ms": 240.019389
+        },
+        "next_warm_sweep_ms": 203.210995,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          }
+        ],
+        "plan_checked_after_timing": "===========================================================\n|ID|OPERATOR         |NAME                                |\n-----------------------------------------------------------\n|0 |VECTOR INDEX SCAN|docs(vec_idx1)|\n==========================================================="
+      },
+      {
+        "round": 3,
+        "observer_started_utc": "2026-12-08T09:12:10.65604694Z",
+        "restart_through_readiness_seconds_excluded": 33.288,
+        "first_request_ms": 250.000663,
+        "components_ms": {
+          "search_ms": 249.99463
+        },
+        "next_warm_sweep_ms": 202.806343,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          }
+        ],
+        "plan_checked_after_timing": "===========================================================\n|ID|OPERATOR         |NAME                                |\n-----------------------------------------------------------\n|0 |VECTOR INDEX SCAN|docs(vec_idx1)|\n==========================================================="
+      }
+    ],
+    "lateral": [
+      {
+        "round": 1,
+        "observer_started_utc": "2026-12-08T09:07:28.42670558Z",
+        "restart_through_readiness_seconds_excluded": 33.309,
+        "first_request_ms": 588.865097,
+        "components_ms": {
+          "search_ms": 588.860216
+        },
+        "next_warm_sweep_ms": 570.848607,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.7506166005709645e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.7506166005709645e-07
+          }
+        ],
+        "plan_checked_after_timing": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |\u251c\u2500TABLE FULL SCAN                |p   |\n|2 |\u2514\u2500SUBPLAN SCAN                   |n   |\n|3 |  \u2514\u2500TOP-N SORT                   |    |\n|4 |    \u2514\u2500DISTRIBUTED TABLE FULL SCAN|c   |\n==========================================="
+      },
+      {
+        "round": 2,
+        "observer_started_utc": "2026-12-08T09:09:12.903536579Z",
+        "restart_through_readiness_seconds_excluded": 33.27,
+        "first_request_ms": 552.853869,
+        "components_ms": {
+          "search_ms": 552.848918
+        },
+        "next_warm_sweep_ms": 511.838781,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.7506166005709645e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.7506166005709645e-07
+          }
+        ],
+        "plan_checked_after_timing": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |\u251c\u2500TABLE FULL SCAN                |p   |\n|2 |\u2514\u2500SUBPLAN SCAN                   |n   |\n|3 |  \u2514\u2500TOP-N SORT                   |    |\n|4 |    \u2514\u2500DISTRIBUTED TABLE FULL SCAN|c   |\n==========================================="
+      },
+      {
+        "round": 3,
+        "observer_started_utc": "2026-12-08T09:10:59.276398304Z",
+        "restart_through_readiness_seconds_excluded": 34.416,
+        "first_request_ms": 571.207477,
+        "components_ms": {
+          "search_ms": 571.202521
+        },
+        "next_warm_sweep_ms": 509.649928,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.7506166005709645e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.7506166005709645e-07
+          }
+        ],
+        "plan_checked_after_timing": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |\u251c\u2500TABLE FULL SCAN                |p   |\n|2 |\u2514\u2500SUBPLAN SCAN                   |n   |\n|3 |  \u2514\u2500TOP-N SORT                   |    |\n|4 |    \u2514\u2500DISTRIBUTED TABLE FULL SCAN|c   |\n==========================================="
+      }
+    ],
+    "gpu": [
+      {
+        "round": 1,
+        "observer_started_utc": "2026-12-08T09:06:18.157292287Z",
+        "restart_through_readiness_seconds_excluded": 33.156,
+        "first_request_ms": 378.829744,
+        "components_ms": {
+          "get_scn_ms": 1.010431,
+          "pin_ms": 342.711353,
+          "search_ms": 35.093408
+        },
+        "next_warm_sweep_ms": 1.190133,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 3.19958280967092e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 3.19958280967092e-07
+          }
+        ]
+      },
+      {
+        "round": 2,
+        "observer_started_utc": "2026-12-08T09:10:23.615611758Z",
+        "restart_through_readiness_seconds_excluded": 34.239,
+        "first_request_ms": 391.427503,
+        "components_ms": {
+          "get_scn_ms": 0.958597,
+          "pin_ms": 354.337074,
+          "search_ms": 36.117763
+        },
+        "next_warm_sweep_ms": 1.340971,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 3.19958280967092e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 3.19958280967092e-07
+          }
+        ]
+      },
+      {
+        "round": 3,
+        "observer_started_utc": "2026-12-08T09:11:36.016042342Z",
+        "restart_through_readiness_seconds_excluded": 33.181,
+        "first_request_ms": 400.278211,
+        "components_ms": {
+          "get_scn_ms": 1.010089,
+          "pin_ms": 364.010277,
+          "search_ms": 35.240806
+        },
+        "next_warm_sweep_ms": 1.105362,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 3.19958280967092e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 3.19958280967092e-07
+          }
+        ]
+      }
+    ]
+  },
+  "post_update": {
+    "query_seed": 1804289383,
+    "corpus_rows": 1000,
+    "probes": 1000,
+    "dimension": 18,
+    "k": 1,
+    "corpus_f32_sha256": "73ffefc3a41bdf5df20a59814f0884faa351ad70321ffd9889316cdeedc28dcb",
+    "probes_f32_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+    "swapped_document_ids": [
+      274,
+      763
+    ],
+    "queries_changing_winner": 15,
+    "warmup_searches_per_path": 1,
+    "trials": [
+      {
+        "order": "GPU,CPU",
+        "swapped": true,
+        "scn_ms": 0.187502,
+        "pin_ms": 1.656151,
+        "search_ms": 1.212691,
+        "gpu_total_ms": 3.0563439999999997,
+        "cpu_total_ms": 521.604108,
+        "old_handle_max_error": 3.19958280967092e-07,
+        "gpu_max_error": 3.19958280967092e-07,
+        "cpu_max_error": 1.7506166005709645e-07
+      },
+      {
+        "order": "CPU,GPU",
+        "swapped": false,
+        "scn_ms": 0.240534,
+        "pin_ms": 1.727682,
+        "search_ms": 1.168066,
+        "gpu_total_ms": 3.136282,
+        "cpu_total_ms": 529.308218,
+        "old_handle_max_error": 3.19958280967092e-07,
+        "gpu_max_error": 3.19958280967092e-07,
+        "cpu_max_error": 1.7506166005709645e-07
+      },
+      {
+        "order": "CPU,GPU",
+        "swapped": true,
+        "scn_ms": 0.21739499999999998,
+        "pin_ms": 2.564213,
+        "search_ms": 1.445427,
+        "gpu_total_ms": 4.227035,
+        "cpu_total_ms": 521.560668,
+        "old_handle_max_error": 3.19958280967092e-07,
+        "gpu_max_error": 3.19958280967092e-07,
+        "cpu_max_error": 1.7506166005709645e-07
+      },
+      {
+        "order": "GPU,CPU",
+        "swapped": false,
+        "scn_ms": 0.201335,
+        "pin_ms": 1.7022659999999998,
+        "search_ms": 1.142785,
+        "gpu_total_ms": 3.046386,
+        "cpu_total_ms": 518.241877,
+        "old_handle_max_error": 3.19958280967092e-07,
+        "gpu_max_error": 3.19958280967092e-07,
+        "cpu_max_error": 1.7506166005709645e-07
+      },
+      {
+        "order": "GPU,CPU",
+        "swapped": true,
+        "scn_ms": 0.254527,
+        "pin_ms": 2.680233,
+        "search_ms": 1.6973,
+        "gpu_total_ms": 4.63206,
+        "cpu_total_ms": 524.402254,
+        "old_handle_max_error": 3.19958280967092e-07,
+        "gpu_max_error": 3.19958280967092e-07,
+        "cpu_max_error": 1.7506166005709645e-07
+      },
+      {
+        "order": "CPU,GPU",
+        "swapped": false,
+        "scn_ms": 0.22562,
+        "pin_ms": 1.6519359999999998,
+        "search_ms": 1.4142949999999999,
+        "gpu_total_ms": 3.291851,
+        "cpu_total_ms": 534.027708,
+        "old_handle_max_error": 3.19958280967092e-07,
+        "gpu_max_error": 3.19958280967092e-07,
+        "cpu_max_error": 1.7506166005709645e-07
+      }
+    ],
+    "timing": "Warm server. Two winning documents exchange vectors atomically in the native INT table and its ID-preserving BIGINT GPU mirror before each trial. GPU timer covers obtaining an SCN, rebuilding the complete native snapshot, one search and fetch/decode. CPU timer covers one native exact LATERAL search and fetch using the preloaded query table. Input formatting, mutation/commit, stale-handle checks, oracle and unpin are outside both timers.",
+    "source_pair_restored": true,
+    "medians_ms": {
+      "scn_ms": 0.22150749999999997,
+      "pin_ms": 1.7149739999999998,
+      "search_ms": 1.3134929999999998,
+      "gpu_total_ms": 3.2140665,
+      "cpu_total_ms": 523.003181
+    },
+    "verified_queries_per_path_per_trial": 1000
+  }
+}

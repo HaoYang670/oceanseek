@@ -18,6 +18,32 @@ For single-SQL-call controls, direct Sirius took **7.50 ms** median reading one 
 
 To reproduce, use the environment and connection arguments below and replace `--batch 64 --runs 5` with `--sweep-batches 64 128 1000 --runs 48 --cpu-lateral`. Keep `--sirius-extension` for the one-call direct Sirius control.
 
+### First request after a restart, and first request after a document update
+
+For the full 1,000-query workload, median **first-request** latency across three independent observer restarts per path was **672.90 ms** for the 1,000 native exact statements, **247.92 ms** for the 1,000 HNSW_SQ statements, **571.21 ms** for one native exact `LATERAL` statement, and **391.43 ms** for obtaining an SCN, fully pinning the corpus, and running one exact GPU search. The GPU first-request range was **378.83–400.28 ms**. Its immediately following search on the same handle took **1.19 ms** median. The indexed CPU loop was fastest on the first request in this fixture. All four paths matched all 1,000 expected IDs after each restart.
+
+After an update on an already-running server, **GPU full refresh plus search took 3.21 ms** median, versus **523.00 ms** for native exact `LATERAL` over six paired trials. Every commit swapped two document vectors and changed 15 queries' winning IDs. The GPU loaded all 1,000 document vectors on each new pin. This small, already-accessed corpus has 72,000 bytes of FP32 coordinates. [Raw restart, next-request and post-update samples](upstream-cold-results.json)
+
+The [cold-run driver](upstream_cold_search.py) prepares the same upstream documents, queries, native HNSW_SQ index, and BIGINT-keyed GPU source table once. It verifies all three tables against the FP32 fixture before any restarts. Each independent first-use measurement starts after a standard container restart of the dedicated observer (`docker restart --time 10`), with its data and index preserved. The host remains up, its filesystem page cache is retained, and readiness is checked with `SELECT 1`. No benchmark query, plan inspection, or GPU pin is issued before timing that arm. Connection setup, service restart/recovery, input generation and encoding are excluded.
+
+The GPU first-use total starts before fetching the SCN and ends after fetching and decoding all 1,000 results. It includes the full corpus scan, upload, index construction and first search. The exact CPU `LATERAL` arm starts with the query vectors in a native table. For the original CPU point loops, the clock covers 1,000 successive queries on one connection starting from a newly restarted server; later queries in the loop can reuse work from earlier queries. The driver verifies the answers and checks the CPU plans after timing.
+
+Set the same connection variables as for the warm replay, plus a unique lowercase fixture tag and a fresh local manifest path. Run in a disposable database on a dedicated test instance:
+
+```sh
+common=(--host "$OB_HOST" --port "$OB_PORT" --user "$OB_USER" --database "$OB_DB")
+fixture=(--tag "$FIXTURE_TAG" --manifest "$MANIFEST")
+python upstream_cold_search.py prepare "${common[@]}" "${fixture[@]}"
+# Restart the test observer, wait until the tenant accepts SELECT 1, then wait two seconds.
+# Run just ONE arm per independent restart: gpu, lateral, point-exact, or point-ann.
+python upstream_cold_search.py measure "${common[@]}" "${fixture[@]}" --arm gpu --warm-runs 1
+# After the restart trials, keep the process running for the post-update experiment.
+python upstream_snapshot_refresh.py "${common[@]}" --manifest "$MANIFEST" --runs 6
+python upstream_cold_search.py cleanup "${common[@]}" "${fixture[@]}"
+```
+
+The [post-update driver](upstream_snapshot_refresh.py) warms both readers, then swaps the vectors of two winning documents at their existing IDs in one transaction across both document tables. It measures a native exact CPU `LATERAL` search against the updated rows and a GPU SCN lookup, full re-pin, and first search. The write and commit are outside both read timers. It checks that the old GPU handle still returns the previous version and that the new handle and the CPU both see the new winners. It restores the original document values before exiting.
+
 ### Earlier 16-call replay and indexed CPU controls
 
 On a Quadro RTX 8000 and an i7-10700K host, the integrated SQL path took **5.78 ms** for the **whole 1,000-query sweep**, compared with **630.77 ms** for sequential native exact SQL and **211.80 ms** for sequential indexed HNSW_SQ. With the same 16 SQL requests as the GPU path, native exact `UNION ALL` took **529.63 ms** and native indexed `UNION ALL` took **120.89 ms**. The latter used an index scan for every subquery and returned the same 1,000 nearest neighbors on this dataset. Standalone Sirius SQL took **81.18 ms** through 16 prewritten Parquet query batches; its timer includes reading the files. These are medians of five warm sweeps of the same query stream, with fetch included. Corpus pinning, input formatting and file creation were outside timing. The literal upstream `MINUS` check took **775.38 ms** and returned zero mismatches; it executes both search arms, so its time is not a single-search baseline. [All samples, plans and correctness checks](upstream-loop-results.json)
