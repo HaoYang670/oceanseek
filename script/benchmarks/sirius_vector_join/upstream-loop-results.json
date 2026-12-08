@@ -1,0 +1,248 @@
+{
+  "scope": "Local SQL adaptation of the read-only search phase; the upstream OceanSeek project publishes the test source. Measurements here were made on the integration build.",
+  "sources": {
+    "setup": "https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_freeze.cpp#L890-L947",
+    "iterations": "https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_freeze.cpp#L161",
+    "loop": "https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_utils.cpp#L73-L130",
+    "secondary": "https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/unittest/storage/blocksstable/vector_index/test_disk_bbq_searcher.cpp#L1888-L1955"
+  },
+  "host": {
+    "host_cpu": "Intel Core i7-10700K",
+    "gpu": "Quadro RTX 8000, 49152 MiB, SM 7.5",
+    "driver": "580.196.07",
+    "sirius_revision": "946eb4093b19b542d67366152732fb690fe74de1",
+    "sirius_extension_sha256": "0fe4da1e98a171e89a94610bd1f3f12498ad477d3986e8df051bd91b9842bc3c",
+    "sirius_patches": [
+      "cudf-a335.patch",
+      "sirius-parquet-vectors.diff"
+    ],
+    "observer_binary_sha256": "4f235e182bcd4ab19f38fdb7900fc6bbaf1f81c7ff57214fe9710804498bd5bb",
+    "bridge_sha256": "b669eb017800e5a8c1f6c8b6af4974a8826e2f702d4d94dccd318960d7549bc3"
+  },
+  "test_scope": "Static rows before the concurrent writers, no error injection or background freeze orchestration. Preparation, index construction, GPU pin and FP64 checks outside the warm timers. Five repetitions of the same source-derived query stream on a single connection per engine; all fetches included.",
+  "sql_replay": {
+    "upstream": "55843803438a7d4fbf7a77fd038aab21ac2c3b4c",
+    "test": "TestVectorIndexFreeze.with_base (static preload phase)",
+    "query_seed": 1804289383,
+    "corpus_rows": 1000,
+    "probe_rows": 1000,
+    "dimension": 18,
+    "k": 1,
+    "batch": 64,
+    "warmup_loops": 1,
+    "timed_loops": 5,
+    "corpus_f32_sha256": "73ffefc3a41bdf5df20a59814f0884faa351ad70321ffd9889316cdeedc28dcb",
+    "probes_f32_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+    "timing": "Wall time to issue one full loop and fetch the results, including decoding GPU triples. Data generation, formatting all input requests, input verification and pinning are separate.",
+    "server": "5.7.25-OceanSeek-v4.6.3.1",
+    "replica_verified_fp32": true,
+    "snapshot_scn": 1796716516289856000,
+    "pin_ms": 44.51041,
+    "exact_plan": "===============================================\n|ID|OPERATOR         |NAME                    |\n-----------------------------------------------\n|0 |TOP-N SORT       |                        |\n|1 |\u2514\u2500TABLE FULL SCAN|upstream_t1_b70cd0264148|\n===============================================",
+    "ann_plan": "=========================================================\n|ID|OPERATOR         |NAME                              |\n---------------------------------------------------------\n|0 |VECTOR INDEX SCAN|upstream_t1_b70cd0264148(vec_idx1)|\n=========================================================",
+    "grouped_ann_index_scan_counts": [
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      64,
+      40
+    ],
+    "batch_sql_calls_per_loop": 16,
+    "direct_sirius_setup": {
+      "operator": "sirius_knn_join_rel, exact cosine top-1",
+      "duckdb_version": "1.5.6",
+      "pyarrow_version": "24.0.0",
+      "corpus_pin_ms": 59.695442,
+      "probe_parquet_prepare_ms": 5.368159,
+      "query_files_per_loop": 16,
+      "timing": "From prepared inputs: read one uncompressed Parquet file per batch, run direct GPU SQL, fetch all triples and restore original query order. Corpus staging and pinning, probe file creation and SQL string construction are excluded."
+    },
+    "checks_per_loop": [
+      {
+        "native_exact_recall_at_1": 1.0,
+        "native_ann_recall_at_1": 1.0,
+        "native_exact_union_all_recall_at_1": 1.0,
+        "native_ann_union_all_recall_at_1": 1.0,
+        "gpu_exact_join_recall_at_1": 1.0,
+        "gpu_exact_join_max_abs_distance_error": 3.19958280967092e-07,
+        "gpu_exact_join_ids_matching_native_exact": 1000,
+        "direct_sirius_exact_join_recall_at_1": 1.0,
+        "direct_sirius_exact_join_max_abs_distance_error": 3.1998749849826424e-07,
+        "direct_sirius_exact_join_ids_matching_native_exact": 1000,
+        "minus_mismatch_count": 0,
+        "exact_vs_ann_id_disagreements": 0
+      },
+      {
+        "native_exact_recall_at_1": 1.0,
+        "native_ann_recall_at_1": 1.0,
+        "native_exact_union_all_recall_at_1": 1.0,
+        "native_ann_union_all_recall_at_1": 1.0,
+        "gpu_exact_join_recall_at_1": 1.0,
+        "gpu_exact_join_max_abs_distance_error": 3.19958280967092e-07,
+        "gpu_exact_join_ids_matching_native_exact": 1000,
+        "direct_sirius_exact_join_recall_at_1": 1.0,
+        "direct_sirius_exact_join_max_abs_distance_error": 3.1998749849826424e-07,
+        "direct_sirius_exact_join_ids_matching_native_exact": 1000,
+        "minus_mismatch_count": 0,
+        "exact_vs_ann_id_disagreements": 0
+      },
+      {
+        "native_exact_recall_at_1": 1.0,
+        "native_ann_recall_at_1": 1.0,
+        "native_exact_union_all_recall_at_1": 1.0,
+        "native_ann_union_all_recall_at_1": 1.0,
+        "gpu_exact_join_recall_at_1": 1.0,
+        "gpu_exact_join_max_abs_distance_error": 3.19958280967092e-07,
+        "gpu_exact_join_ids_matching_native_exact": 1000,
+        "direct_sirius_exact_join_recall_at_1": 1.0,
+        "direct_sirius_exact_join_max_abs_distance_error": 3.1998749849826424e-07,
+        "direct_sirius_exact_join_ids_matching_native_exact": 1000,
+        "minus_mismatch_count": 0,
+        "exact_vs_ann_id_disagreements": 0
+      },
+      {
+        "native_exact_recall_at_1": 1.0,
+        "native_ann_recall_at_1": 1.0,
+        "native_exact_union_all_recall_at_1": 1.0,
+        "native_ann_union_all_recall_at_1": 1.0,
+        "gpu_exact_join_recall_at_1": 1.0,
+        "gpu_exact_join_max_abs_distance_error": 3.19958280967092e-07,
+        "gpu_exact_join_ids_matching_native_exact": 1000,
+        "direct_sirius_exact_join_recall_at_1": 1.0,
+        "direct_sirius_exact_join_max_abs_distance_error": 3.1998749849826424e-07,
+        "direct_sirius_exact_join_ids_matching_native_exact": 1000,
+        "minus_mismatch_count": 0,
+        "exact_vs_ann_id_disagreements": 0
+      },
+      {
+        "native_exact_recall_at_1": 1.0,
+        "native_ann_recall_at_1": 1.0,
+        "native_exact_union_all_recall_at_1": 1.0,
+        "native_ann_union_all_recall_at_1": 1.0,
+        "gpu_exact_join_recall_at_1": 1.0,
+        "gpu_exact_join_max_abs_distance_error": 3.19958280967092e-07,
+        "gpu_exact_join_ids_matching_native_exact": 1000,
+        "direct_sirius_exact_join_recall_at_1": 1.0,
+        "direct_sirius_exact_join_max_abs_distance_error": 3.1998749849826424e-07,
+        "direct_sirius_exact_join_ids_matching_native_exact": 1000,
+        "minus_mismatch_count": 0,
+        "exact_vs_ann_id_disagreements": 0
+      },
+      {
+        "native_exact_recall_at_1": 1.0,
+        "native_ann_recall_at_1": 1.0,
+        "native_exact_union_all_recall_at_1": 1.0,
+        "native_ann_union_all_recall_at_1": 1.0,
+        "gpu_exact_join_recall_at_1": 1.0,
+        "gpu_exact_join_max_abs_distance_error": 3.19958280967092e-07,
+        "gpu_exact_join_ids_matching_native_exact": 1000,
+        "direct_sirius_exact_join_recall_at_1": 1.0,
+        "direct_sirius_exact_join_max_abs_distance_error": 3.1998749849826424e-07,
+        "direct_sirius_exact_join_ids_matching_native_exact": 1000,
+        "minus_mismatch_count": 0,
+        "exact_vs_ann_id_disagreements": 0
+      }
+    ],
+    "results": {
+      "upstream_minus": {
+        "whole_loop_ms": [
+          779.844065,
+          783.404129,
+          773.7597,
+          775.383337,
+          774.584878
+        ],
+        "median_ms": 775.383337
+      },
+      "native_exact": {
+        "whole_loop_ms": [
+          638.424873,
+          653.041443,
+          630.769465,
+          614.716502,
+          627.205267
+        ],
+        "median_ms": 630.769465
+      },
+      "native_ann": {
+        "whole_loop_ms": [
+          221.750049,
+          211.222618,
+          211.77067,
+          211.801545,
+          212.729447
+        ],
+        "median_ms": 211.801545
+      },
+      "native_exact_union_all": {
+        "whole_loop_ms": [
+          518.994597,
+          529.632388,
+          523.423481,
+          548.83671,
+          537.813669
+        ],
+        "median_ms": 529.632388
+      },
+      "gpu_exact_join": {
+        "whole_loop_ms": [
+          5.164123,
+          4.849654,
+          7.350958,
+          5.777133,
+          6.461954
+        ],
+        "median_ms": 5.777133
+      },
+      "native_ann_union_all": {
+        "whole_loop_ms": [
+          113.44017,
+          123.456824,
+          132.684235,
+          115.752592,
+          120.886738
+        ],
+        "median_ms": 120.886738
+      },
+      "direct_sirius_exact_join": {
+        "whole_loop_ms": [
+          75.676021,
+          84.038404,
+          81.182279,
+          78.766128,
+          81.324854
+        ],
+        "median_ms": 81.182279
+      }
+    }
+  },
+  "diskbbq_gpu_correctness": {
+    "upstream_commit": "55843803438a7d4fbf7a77fd038aab21ac2c3b4c",
+    "test": "TestIVFSSTableWriter.disk_bbq_sstable_10k_512d_cosine_recall_at_10",
+    "fixture": "Original pinned C++ generator functions compiled unchanged; SQL table uses original vids and FP32 coordinates.",
+    "corpus_sha256": "7468c09d1e968c1b7daa9d0a165e6edf3556b5eac6b3c69b18a93b3b06faf14b",
+    "queries_sha256": "70d252b4ba69c7937e5116891c6d4aeea82fb489991383d34526c971e13ee617",
+    "documents": 10000,
+    "dimensions": 512,
+    "queries": 100,
+    "k": 10,
+    "gpu_batches": [
+      64,
+      36
+    ],
+    "correct_pairs": 1000,
+    "recall_at_10": 1.0,
+    "max_abs_distance_error": 5.7556731777354264e-08
+  }
+}
