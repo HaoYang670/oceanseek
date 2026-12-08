@@ -244,5 +244,24 @@
     "correct_pairs": 1000,
     "recall_at_10": 1.0,
     "max_abs_distance_error": 5.7556731777354264e-08
+  },
+  "diskbbq_native_upstream_test": {
+    "upstream_repository": "https://github.com/oceanbase/oceanseek",
+    "upstream_revision": "55843803438a7d4fbf7a77fd038aab21ac2c3b4c",
+    "source": "unittest/storage/blocksstable/vector_index/test_disk_bbq_searcher.cpp",
+    "gtest": "TestIVFSSTableWriter.disk_bbq_sstable_10k_512d_cosine_recall_at_10",
+    "outcome": "PASS",
+    "average_recall_at_10": 1.0,
+    "recall_threshold": 0.95,
+    "indexed_queries": 100,
+    "returned_neighbors": 1000,
+    "corpus_rows": 10000,
+    "dims": 512,
+    "nprobe": 1,
+    "metric": "cosine",
+    "testcase_wall_ms": 591.0,
+    "timing_scope": "GTest body including local SSTable preparation, writing/building the index, 100 brute-force reference calls and 100 indexed searches, and assertions. No separate query time.",
+    "build": "Unmodified upstream test_disk_bbq_searcher.cpp, test_disk_bbq_common.cpp and header verified byte-for-byte against Git. Relinked against available OceanSeek observer libraries. Local shared-nothing mock tenant in isolated no-network container. Supplied a fail-fast shim for an unshipped object-storage-only test configuration header.",
+    "xml_sha256": "b47c07c7f8e84f6e0d0d5e89dd596dc89d43e8bc1a30545f4372eb520e8575fe"
   }
 }
