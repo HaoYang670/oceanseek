@@ -133,6 +133,9 @@ public:
   /// get the next result row
   /// @return OB_ITER_END when no more data available
   int get_next_row(const common::ObNewRow *&row);
+  // After a successful fetch, count the current row and the following visible
+  // rows whose projected datums share its lifetime. Zero means unsupported.
+  int64_t rows_in_current_batch(int64_t limit);
   /// close the result set after get all the rows
   int close() { return do_close(NULL); }
   // close result set and rewrite the client ret

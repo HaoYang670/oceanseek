@@ -503,6 +503,14 @@ int ObResultSet::get_next_row(const common::ObNewRow *&row)
   return inner_get_next_row(row);
 }
 
+int64_t ObResultSet::rows_in_current_batch(int64_t limit)
+{
+  const ObPhysicalPlan *plan = get_physical_plan();
+  const ObExecuteResult &local = get_exec_context().get_task_exec_ctx().get_execute_result();
+  return OB_SUCCESS == errcode_ && plan != nullptr && plan->is_local_plan() && exec_result_ == &local
+      ? local.rows_in_current_batch(limit) : 0;
+}
+
 OB_INLINE int ObResultSet::inner_get_next_row(const common::ObNewRow *&row)
 {
   int &ret = errcode_;

@@ -50,6 +50,12 @@ public:
   int get_next_row() const;
   int close() const;
   const ObOperator *get_static_engine_root() const { return static_engine_root_; }
+  int64_t rows_in_current_batch(int64_t limit) const
+  {
+    const ObBatchRows *batch = br_it_.get_brs();
+    return static_engine_root_ != nullptr && static_engine_root_->get_spec().is_vectorized()
+        && batch != nullptr ? batch->count_visible_from(br_it_.cur_idx(), limit) : 0;
+  }
   void set_static_engine_root(ObOperator *op)
   {
     static_engine_root_ = op;

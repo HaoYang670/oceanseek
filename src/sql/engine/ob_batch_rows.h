@@ -51,6 +51,19 @@ struct ObBatchRows
     all_rows_active_ = v;
   }
 
+  // The row iterator has already returned first. Count only rows it can
+  // expose without calling the operator's get_next_batch() again.
+  int64_t count_visible_from(int64_t first, int64_t limit) const
+  {
+    int64_t count = 0;
+    if (skip_ != nullptr && first >= 0 && first < size_ && !skip_->at(first)) {
+      for (int64_t i = first; i < size_ && count < limit; ++i) {
+        count += !skip_->at(i);
+      }
+    }
+    return count;
+  }
+
   void apply_filter(const int64_t *filter);
   void merge_skip(const ObBitVector *skip, int size);
 

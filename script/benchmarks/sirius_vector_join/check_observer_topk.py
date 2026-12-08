@@ -67,10 +67,11 @@ def main():
                             f'FROM {corpus} c CROSS JOIN {probes} p WHERE p.qid=%s '
                             'ORDER BY d,c.did LIMIT 2', (qid,))
                 expected.extend((qid, did, dist) for did, dist in cur.fetchall())
-            assert len(actual) == len(expected)
-            for (qid, did, dist), (expq, expd, expdist) in zip(actual, expected):
-                assert (qid, did) == (expq, expd)
-                assert math.isclose(dist, expdist, abs_tol=2e-5)
+            for matches in (actual, search(pack_rows=0)):
+                assert len(matches) == len(expected)
+                for (qid, did, dist), (expq, expd, expdist) in zip(matches, expected):
+                    assert (qid, did) == (expq, expd)
+                    assert math.isclose(dist, expdist, abs_tol=2e-5)
             assert search(nq=1) == actual[:2]
             require_error(lambda: search(nq=0))
             require_error(lambda: search(nq=128, k=64))
@@ -79,6 +80,7 @@ def main():
             for bad in (None, '[0,0,0]'):
                 cur.execute(f'INSERT INTO {corpus} VALUES (-1,%s)', (bad,))
                 require_error(search)
+                require_error(lambda: search(pack_rows=0))
                 cur.execute(f'DELETE FROM {corpus} WHERE did=-1')
             con.begin()
             try:
