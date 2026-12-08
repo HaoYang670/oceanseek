@@ -2117,6 +2117,10 @@ int ObWaitDataReadyTask::change_member_list_with_leader_()
 #ifdef OB_BUILD_SHARED_STORAGE
 int ObWaitDataReadyTask::force_elect_and_wait_become_leader_()
 {
+#ifndef OB_BUILD_SHARED_LOG_SERVICE
+  // Membership-free election exists only with the external LogService.
+  return ctx_->arg_.type_ == ObMigrationOpType::REPLACE_LS_OP ? OB_NOT_SUPPORTED : OB_SUCCESS;
+#else
   int ret = OB_SUCCESS;
   ObLS *ls = nullptr;
   logservice::ObLogHandler *log_handler = nullptr;
@@ -2172,6 +2176,7 @@ int ObWaitDataReadyTask::force_elect_and_wait_become_leader_()
   }
 
   return ret;
+#endif
 }
 
 int ObWaitDataReadyTask::change_member_list_with_log_service_()
