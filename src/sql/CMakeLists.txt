@@ -1843,6 +1843,7 @@ ob_set_subtarget(ob_sql session
   session/ob_basic_session_info.cpp
   session/ob_session_val_map.cpp
   session/ob_sql_session_info.cpp
+  session/ob_sirius_session_state.cpp
   session/ob_sql_session_mgr.cpp
   session/ob_sys_params_mgr.cpp
   session/ob_user_resource_mgr.cpp

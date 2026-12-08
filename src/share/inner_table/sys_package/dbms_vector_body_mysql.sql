@@ -155,6 +155,25 @@ CREATE OR REPLACE PACKAGE BODY dbms_vector
   RETURN VARCHAR(65535);
   PRAGMA INTERFACE(C, DBMS_VECTOR_MYSQL_SIRIUS_TOPK);
 
+  FUNCTION sirius_pin (
+    IN table_name VARCHAR(256), IN id_column VARCHAR(256), IN vector_column VARCHAR(256), IN snapshot_scn BIGINT)
+  RETURN BIGINT;
+  PRAGMA INTERFACE(C, DBMS_VECTOR_MYSQL_SIRIUS_PIN);
+
+  FUNCTION sirius_search (
+    IN probe_handle BIGINT, IN corpus_handle BIGINT, IN probe_offset INT, IN probe_count INT, IN top_k INT,
+    IN allow_newer_probes INT DEFAULT 0)
+  RETURN VARCHAR(65535);
+  PRAGMA INTERFACE(C, DBMS_VECTOR_MYSQL_SIRIUS_SEARCH);
+
+  FUNCTION sirius_search_batch (IN corpus_handle BIGINT, IN request LONGBLOB, IN top_k INT)
+  RETURN VARCHAR(65535);
+  PRAGMA INTERFACE(C, DBMS_VECTOR_MYSQL_SIRIUS_SEARCH_BATCH);
+
+  FUNCTION sirius_unpin (IN relation_handle BIGINT)
+  RETURN BIGINT;
+  PRAGMA INTERFACE(C, DBMS_VECTOR_MYSQL_SIRIUS_UNPIN);
+
   FUNCTION query_recall (
     IN     sql_query         LONGTEXT)
   RETURN FLOAT;

@@ -5,6 +5,7 @@
 
 #define USING_LOG_PREFIX SERVER
 #include "observer/mysql/obmp_reset_connection.h"
+#include "sql/session/ob_sirius_session_state.h"
 #include "sql/ob_sql.h"
 #include "storage/tablelock/ob_table_lock_live_detector.h"
 #include "observer/mysql/obmp_stmt_send_piece_data.h"
@@ -115,6 +116,7 @@ int ObMPResetConnection::process()
 
     // 3. Closes (and drops) all TEMPORARY tables. 
     if (OB_SUCC(ret)) {
+      sql::ObSiriusSessionState::clear(*session);
       if (OB_UNLIKELY(OB_FAIL(session->drop_temp_tables(false, false, true)))) {
         LOG_WARN("fail to drop temp tables", K(ret));
       }

@@ -50,3 +50,29 @@ int sirius_host_lease_stats(void *context, SiriusHostLeaseStats *stats) noexcept
 int sirius_host_batch_stats(void *context, SiriusHostBatchStats *stats) noexcept;
 void sirius_host_destroy(void *context) noexcept;
 }
+
+// Immutable resident relations. The trusted owner serializes create/upload/finalize,
+// publishes only finalized handles, and keeps both handles alive throughout each join.
+// Pinning accepts ascending unique signed IDs and row-major finite, nonzero FP32 vectors.
+// All calls are synchronous. The host input of each upload may be released on return.
+extern "C" {
+const char *sirius_resident_error() noexcept;
+int sirius_resident_create(int64_t nrows, int64_t dims, void **relation) noexcept;
+int sirius_resident_upload(void *relation, int64_t first, int64_t count,
+                           const int64_t *ids, const float *vectors) noexcept;
+int sirius_resident_finalize(void *relation) noexcept;
+// Search nq consecutive probes in primary-key order. Outputs are nq probe IDs and
+// [nq, min(k,corpus_rows)] document IDs and cosine distances. Any document tied at
+// the kth boundary is eligible. All output pointers may be null for an empty join.
+int sirius_resident_join(void *probes, void *corpus, int64_t offset, int64_t nq, int64_t k,
+                         int64_t *probe_ids, int64_t *ids, float *distances) noexcept;
+// Upload one fresh row-major probe batch and search a finalized resident corpus.
+// Input IDs may be in any order and must be distinct. The output retains that order.
+// Duplicate IDs or invalid coordinates return SIRIUS_HOST_INVALID_VECTOR. Empty
+// corpora still validate all inputs and allow null outputs. An empty batch allows
+// null input and output pointers. All host buffers are borrowed for this call.
+int sirius_resident_join_host(void *corpus, const int64_t *probe_ids, const float *probe_vectors,
+                              int64_t nq, int64_t k, int64_t *out_probe_ids,
+                              int64_t *out_doc_ids, float *out_distances) noexcept;
+void sirius_resident_destroy(void *relation) noexcept;
+}

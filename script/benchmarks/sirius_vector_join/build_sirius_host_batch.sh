@@ -28,6 +28,6 @@ search_obj=$object_dir/brute_force_search.cu.o
 "$prefix/bin/g++" -std=c++20 -O2 -fPIC -shared -Wl,-z,defs \
   -I"$source_dir/src" -I"$bench_dir/../../../src" \
   -I"$prefix/include/rapids" -I"$prefix/targets/x86_64-linux/include" \
-  "$bench_dir/sirius_host_batch.cpp" "$search_obj" "$scratch/device_link.o" "$scratch/row_cosine.o" \
+  "$bench_dir/sirius_host_batch.cpp" "$bench_dir/sirius_resident.cpp" "$search_obj" "$scratch/device_link.o" "$scratch/row_cosine.o" \
   -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -Wl,-rpath-link,"$prefix/lib" \
   -lcuvs -lcudf -lrmm -lcudart -lcublas -lcusolver -lcusparse -lrapids_logger -ldl -pthread -o "$2"

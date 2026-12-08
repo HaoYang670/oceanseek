@@ -21,6 +21,7 @@
 #include "sql/plan_cache/ob_ps_cache.h"
 #include "share/stat/ob_opt_stat_manager.h" // for ObOptStatManager
 #include "ob_sess_info_verify.h"
+#include "sql/session/ob_sirius_session_state.h"
 #include "rootserver/ob_tenant_info_loader.h"
 #ifdef OB_BUILD_AUDIT_SECURITY
 #include "sql/audit/ob_audit_log_utils.h"
@@ -285,6 +286,7 @@ int ObSQLSessionInfo::test_init(uint32_t version, uint32_t sessid, uint64_t prox
 
 void ObSQLSessionInfo::reset(bool skip_sys_var)
 {
+  ObSiriusSessionState::clear(*this);
   if (is_inited_) {
     // ObVersionProvider::reset();
     reset_all_package_changed_info();
@@ -3736,6 +3738,7 @@ int ObSQLSessionInfo::on_user_connect(share::schema::ObSessionPrivInfo &priv_inf
 
 int ObSQLSessionInfo::on_user_disconnect()
 {
+  ObSiriusSessionState::clear(*this);
   int ret = OB_SUCCESS;
   ObConnectResourceMgr *conn_res_mgr = GCTX.conn_res_mgr_;
   if (OB_ISNULL(conn_res_mgr)) {

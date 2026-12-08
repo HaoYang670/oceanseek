@@ -72,6 +72,21 @@ CREATE OR REPLACE PACKAGE dbms_vector AUTHID CURRENT_USER
     IN probe_limit INT, IN top_k INT, IN pack_tile_rows INT DEFAULT 0)
   RETURN VARCHAR(65535);
 
+  FUNCTION sirius_pin (
+    IN table_name VARCHAR(256), IN id_column VARCHAR(256), IN vector_column VARCHAR(256), IN snapshot_scn BIGINT)
+  RETURN BIGINT;
+
+  FUNCTION sirius_search (
+    IN probe_handle BIGINT, IN corpus_handle BIGINT, IN probe_offset INT, IN probe_count INT, IN top_k INT,
+    IN allow_newer_probes INT DEFAULT 0)
+  RETURN VARCHAR(65535);
+
+  FUNCTION sirius_search_batch (IN corpus_handle BIGINT, IN request LONGBLOB, IN top_k INT)
+  RETURN VARCHAR(65535);
+
+  FUNCTION sirius_unpin (IN relation_handle BIGINT)
+  RETURN BIGINT;
+
   FUNCTION query_recall (
     IN     sql_query         LONGTEXT)
   RETURN FLOAT;
