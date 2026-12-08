@@ -131,6 +131,16 @@ def main():
         fresh = wire([(2**63 - 1, (0, 1)), (-2**63, (1, 0))])
         check_hits(batch(cur, c, fresh), [(2**63 - 1, 7), (-2**63, -4)])
         assert batch(cur, e, fresh) == []
+        # Exercise the largest fresh request and the result-pair budget separately.
+        ids = [value for i in range(512) for value in (2**63 - 1 - i, -2**63 + i)]
+        many = [(qid, (1, 0) if qid < 0 else (0, 1)) for qid in ids]
+        check_hits(batch(cur, c, wire(many)), [(qid, -4 if qid < 0 else 7) for qid in ids])
+        pairs = batch(cur, c, wire(many[:512]), k=2)
+        expected_pairs = [(qid, doc, dist) for qid in ids[:512]
+                          for doc, dist in ([(-4, 0), (7, 1)] if qid < 0 else [(7, 0), (-4, 1)])]
+        assert [tuple(row) for row in pairs] == expected_pairs
+        denied(lambda: batch(cur, c, wire(many + [(0, (1, 0))])), 1210)
+        denied(lambda: batch(cur, c, wire(many[:513]), k=2), 1210)
         blobs = f"srs_blobs_{tag}"
         cur.execute(f"CREATE TABLE {blobs} (id INT PRIMARY KEY, request LONGBLOB) LOB_INROW_THRESHOLD=0")
         stack.callback(cur.execute, f"DROP TABLE {blobs}")

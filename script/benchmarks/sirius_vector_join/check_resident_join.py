@@ -103,7 +103,6 @@ def check_edges(b):
         np.testing.assert_array_equal(qids, live_ids)
         np.testing.assert_array_equal(hits, np.broadcast_to(ids[[3, 0, 1, 2]], (2, 4)))
         np.testing.assert_allclose(ds, [[0, 1, 1, 1], [1, 2, 2, 2]], atol=1e-6)
-        assert b.lib.sirius_resident_join_host(corpus, None, None, 129, 1, None, None, None) != 0
         with b.relation(np.array([], np.int64), np.empty((0, 2), np.float32)) as empty:
             b.check(b.lib.sirius_resident_join(corpus, empty, 0, 1, 2, None, None, None))
             b.check(b.lib.sirius_resident_join(empty, corpus, 0, 0, 2, None, None, None))
@@ -117,6 +116,35 @@ def check_edges(b):
                 assert join(empty, live_ids.ctypes.data, live.ctypes.data, 2, 1, None, None, None) == 2
     handle = address()
     assert b.lib.sirius_resident_create(2**31-1, 16384, ct.byref(handle)) != 0 and not handle.value
+
+
+def check_probe_count_limit(b):
+    # At the upper bound, each query's unique best match in this fixture is itself.
+    limit = 1024
+    rng = np.random.default_rng(67102)
+    vectors = rng.standard_normal((limit + 1, 18), dtype=np.float32)
+    ids = np.arange(limit + 1, dtype=np.int64) * 137 - 2**60
+    with b.relation(ids, vectors) as corpus:
+        qids, hits, ds = b.search(corpus, corpus, 1, limit, 1, 1)
+        np.testing.assert_array_equal(qids, ids[1:])
+        np.testing.assert_array_equal(hits[:, 0], ids[1:])
+        np.testing.assert_allclose(ds, 0, atol=2e-6)
+        reversed_ids = ids[:limit][::-1].copy()
+        qids, hits, ds = b.search_host(corpus, reversed_ids, vectors[:limit], 1, 1)
+        np.testing.assert_array_equal(qids, reversed_ids)
+        np.testing.assert_array_equal(hits[:, 0], ids[:limit])
+        np.testing.assert_allclose(ds, 0, atol=2e-6)
+        join = b.lib.sirius_resident_join_host
+        reversed_ids[-1] = reversed_ids[0]
+        assert join(corpus, reversed_ids.ctypes.data, vectors.ctypes.data, limit, 1, None, None, None) == 2
+        # All input and output buffers are valid for 1,025 rows: rejection
+        # must come from the documented bound, independently of the pointers.
+        out_qids = np.empty_like(ids)
+        out_ids = np.empty_like(ids)
+        out_distances = np.empty(limit + 1, dtype=np.float32)
+        outputs = (out_qids.ctypes.data, out_ids.ctypes.data, out_distances.ctypes.data)
+        assert join(corpus, ids.ctypes.data, vectors.ctypes.data, limit + 1, 1, *outputs) != 0
+        assert b.lib.sirius_resident_join(corpus, corpus, 0, limit + 1, 1, *outputs) != 0
 
 
 def check_magnitude_limits(b):
@@ -244,6 +272,7 @@ def main():
         parser.error("--cycles must be positive")
     bridge = Bridge(args.library)
     check_edges(bridge)
+    check_probe_count_limit(bridge)
     check_magnitude_limits(bridge)
     result = {"edge_checks": "passed"}
     if args.fixture:

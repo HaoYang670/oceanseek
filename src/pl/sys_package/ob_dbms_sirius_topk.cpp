@@ -36,6 +36,12 @@ namespace
 constexpr int64_t MAX_PROBES = 128;
 constexpr int64_t MAX_K = 64;
 constexpr int64_t MAX_PAIRS = 960; // signed BIGINTs and a round-trip FP32 fit in VARCHAR(65535)
+constexpr int64_t MAX_CLIENT_PAIRS = 1024;
+constexpr int64_t MAX_RESULT_BYTES = 65535; // SQL package return type
+// Two signed BIGINTs (20 characters each), one finite FP32 printed with %.9g
+// (at most 15 characters), and five characters for brackets and commas.
+constexpr int64_t MAX_JSON_PAIR_BYTES = 2 * 20 + 15 + 5;
+static_assert(2 + MAX_CLIENT_PAIRS * MAX_JSON_PAIR_BYTES <= MAX_RESULT_BYTES);
 constexpr int64_t TILE_BYTES = 4 * 1024 * 1024;
 constexpr int64_t MAX_BORROWED_ROWS = 4096;
 
@@ -518,7 +524,7 @@ int execute_resident_join(ObPLExecCtx &ctx, int64_t nq, int64_t hits, Search sea
     }
   }
   ObSqlString json;
-  OZ(json.reserve(n * 64 + 2));
+  OZ(json.reserve(n * MAX_JSON_PAIR_BYTES + 2));
   OZ(json.append("["));
   for (int64_t q = 0; OB_SUCC(ret) && q < nq; ++q) {
     for (int64_t j = 0; OB_SUCC(ret) && j < hits; ++j) {
@@ -527,6 +533,7 @@ int execute_resident_join(ObPLExecCtx &ctx, int64_t nq, int64_t hits, Search sea
     }
   }
   OZ(json.append("]"));
+  if (OB_SUCC(ret) && json.length() > MAX_RESULT_BYTES) { ret = OB_SIZE_OVERFLOW; }
   ObString output;
   OZ(ob_write_string(*ctx.allocator_, json.string(), output));
   if (OB_SUCC(ret)) {
@@ -615,9 +622,9 @@ int join_client_probes(ObPLExecCtx &ctx, const ObObj &request, const ResidentRel
     }
     const int64_t dims = read_little_u32(bytes.ptr() + 4);
     const int64_t nq = read_little_u32(bytes.ptr() + 8);
-    if (dims != corpus.dims_ || nq < 1 || nq > MAX_PROBES || nq * k > MAX_PAIRS
+    if (dims != corpus.dims_ || nq < 1 || nq > SIRIUS_RESIDENT_MAX_PROBES || nq * k > MAX_CLIENT_PAIRS
         || length != 12 + nq * (8 + dims * 4)) {
-      return invalid_argument("invalid Sirius request dimension, probe count or record length");
+      return invalid_argument("invalid Sirius request dimension, probe count, output pair count or record length");
     }
     auto *qids = static_cast<int64_t *>(mem.alloc(nq * sizeof(int64_t)));
     auto *vectors = static_cast<float *>(mem.alloc(nq * dims * sizeof(float)));

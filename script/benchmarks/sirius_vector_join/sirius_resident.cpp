@@ -163,7 +163,7 @@ void upload_vectors(Relation& relation, int64_t first, int64_t count, float cons
 
 int64_t join_width(Relation const& corpus, int64_t nq, int64_t k)
 {
-  if (!corpus.ready || nq < 0 || nq > 128 || k < 1 || k > 64) {
+  if (!corpus.ready || nq < 0 || nq > SIRIUS_RESIDENT_MAX_PROBES || k < 1 || k > 64) {
     throw std::invalid_argument("invalid resident join shape or unfinalized corpus");
   }
   return std::min(k, corpus.size());
@@ -294,11 +294,15 @@ extern "C" int sirius_resident_join_host(void* corpus_handle, int64_t const* pro
     k = join_width(c, nq, k);
     if (!nq) { return; }
     if (!probe_ids || !vectors) { throw std::invalid_argument("null live probe batch"); }
-    int64_t ordered_ids[128];
-    std::copy_n(probe_ids, nq, ordered_ids);
-    std::sort(ordered_ids, ordered_ids + nq);
-    if (std::adjacent_find(ordered_ids, ordered_ids + nq) != ordered_ids + nq) {
-      throw InvalidVector("live probe IDs must be unique");
+    const auto end = probe_ids + nq;
+    if (std::adjacent_find(probe_ids, end, std::greater_equal<int64_t>{}) != end) {
+      // The common sequential-ID case needs no scratch. For arbitrary IDs,
+      // sort a copy so the result still follows the caller's original order.
+      std::vector<int64_t> ordered_ids(probe_ids, end);
+      std::sort(ordered_ids.begin(), ordered_ids.end());
+      if (std::adjacent_find(ordered_ids.begin(), ordered_ids.end()) != ordered_ids.end()) {
+        throw InvalidVector("live probe IDs must be unique");
+      }
     }
     std::vector<float> adjusted;
     auto const* prepared = prepare_vectors(vectors, nq, c.dims, adjusted);

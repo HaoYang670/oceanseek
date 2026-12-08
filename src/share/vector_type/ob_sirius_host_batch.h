@@ -55,6 +55,7 @@ void sirius_host_destroy(void *context) noexcept;
 // publishes only finalized handles, and keeps both handles alive throughout each join.
 // Pinning accepts ascending unique signed IDs and row-major finite, nonzero FP32 vectors.
 // All calls are synchronous. The host input of each upload may be released on return.
+enum { SIRIUS_RESIDENT_MAX_PROBES = 1024 };
 extern "C" {
 const char *sirius_resident_error() noexcept;
 int sirius_resident_create(int64_t nrows, int64_t dims, void **relation) noexcept;
