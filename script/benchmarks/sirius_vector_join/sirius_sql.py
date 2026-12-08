@@ -84,11 +84,12 @@ def measure(calls, reference, size, runs):
             for name, ms in durations.items()}
 
 
-def join_sql(table):
+def join_sql(table, scan_probes=False):
     return f"""
         SELECT left_id, right_id, distance
         FROM sirius_knn_join('{table}', 'v', 'corpus', 'v',
             metric => 'cosine', search_mode => 'exact', output_type => 'distance',
+            {"probe_source => 'scan'," if scan_probes else ""}
             k => {K}, left_output_columns => ['id'], right_output_columns => ['id'])
     """
 

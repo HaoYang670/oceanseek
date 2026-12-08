@@ -2,6 +2,40 @@
 
 This experiment evaluates an explicit batch of independent searches over one eligible set of documents. For 64 probes and top-10 retrieval, the result contains up to 640 triples of probe ID, document ID and distance. Each probe gets its own ranking.
 
+## Measured OceanSeek and direct Sirius SQL latency
+
+On one Quadro RTX 8000, OceanSeek returned all 640 neighbors for a newly arrived 64-probe batch in **2.13 ms median** on the primary fixture and **2.18 ms** on the held-out fixture. These times include packing the new FP32 vectors, sending the SQL request, exact cosine search of 32,768 × 768 vectors, fetching the result and decoding it. Both medians beat the historical **2.27 ms** direct Sirius SQL median with probes already in VRAM and the **2.73 ms** acceptance ceiling. Fresh-client p95 was **2.96 ms** and **3.92 ms**, respectively.
+
+The primary run used a native memtable. The held-out run used a compacted SSTable and a different seed for new queries. The matched warm measurements below give primary and held-out medians, in that order.
+
+- **Queries already in VRAM, 30 distinct batches per run.** OceanSeek took **1.76 / 1.65 ms**. Direct `sirius_knn_join` took **3.33 / 3.25 ms**.
+- **New queries arriving from the client, 30 batches per run.** OceanSeek took **2.13 / 2.18 ms**. Direct `sirius_knn_join_rel` with fresh Parquet input took **9.45 / 9.03 ms**, including encoding the probe file. The two client APIs ingest data differently.
+- **New queries already in a SQL table, 10 batches per run.** OceanSeek’s one-call `SIRIUS_SEARCH_TABLE` took **3.73 / 3.67 ms**. Direct Sirius took **4.62 / 4.08 ms** scanning the probe table, or **4.14 / 4.31 ms** pinning it and then joining.
+- **Original OceanSeek CPU query, five matched fresh batches per run.** Four persistent clients issued 64 native `ORDER BY COSINE_DISTANCE(...) LIMIT 10` searches, with a full scan and top-N sort verified by EXPLAIN. CPU time for the batch was **692.38 / 367.65 ms**. Warm resident GPU SQL was **325× / 169×** faster on these fixtures.
+
+The first 96 MiB corpus pin on a newly started observer took **604.61 ms**. The first fresh search added **45.23 ms**, for **649.84 ms** combined. With the runtime initialized, the two benchmark sessions pinned their native corpora in **94.09 / 238.22 ms**. A four-call bridge trace showed one 192 KiB probe upload and 7.5 KiB of result downloads per fresh call. Keeping the corpus resident removes the recurring native corpus scan and upload. In both runs, every timed result matched an independent FP64 reference, with maximum absolute distance error below 3.7 × 10⁻⁷. These results cover the opt-in whole-table, exact-cosine snapshot APIs on one GPU. [Raw timings, pin costs and correctness checks](resident-results.json)
+
+## GPU-resident snapshot search
+
+Use this path when a session can reuse a device copy of an immutable native snapshot. OceanSeek remains authoritative. Pinning scans the native table at the supplied SCN and uploads the FP32 vectors once, in signed primary-key order. The bridge builds a reusable exact cosine index with the pinned Sirius revision. Warm searches reuse that index. The result is a JSON list of `[probe_id, document_id, distance]` triples.
+
+```sql
+SET @s = CURRENT_SCN();
+SET @c = DBMS_VECTOR.SIRIUS_PIN('corpus', 'id', 'v', @s);
+SET @p = DBMS_VECTOR.SIRIUS_PIN('probes', 'id', 'v', @s);
+SELECT DBMS_VECTOR.SIRIUS_SEARCH(@p, @c, 0, 64, 10);
+SELECT DBMS_VECTOR.SIRIUS_SEARCH(@p, @c, 64, 64, 10);
+SELECT DBMS_VECTOR.SIRIUS_UNPIN(@p), DBMS_VECTOR.SIRIUS_UNPIN(@c);
+```
+
+For a new native probe table, keep the corpus handle and call `DBMS_VECTOR.SIRIUS_SEARCH_TABLE(@c, 'probes', 'id', 'v', @s, 64, 10)`. The function reads the first 64 probe rows in signed key order and sends them to the resident index in one SQL call. Passing a final `1` permits an explicitly newer probe SCN against the pinned corpus. Repeated windows from the same probe table can use a probe handle and offsets.
+
+The offset selects a range of rows ordered by probe ID. A new pin at a later SCN sees committed updates; existing handles keep their original contents. Searches normally require both relations to share an SCN. Passing `1` as the sixth search argument explicitly permits a newer probe snapshot against the pinned corpus. Handles belong to the authenticated connection and effective user. Searches recheck SELECT privileges and the source table's identity, schema version and eligibility. Tables with row security policies are excluded. Unpin once per successful pin. Connection reset, reauthentication and disconnect release the session's remaining handles. The prototype limits each session to four relations and 512 MiB of charged index data; the bridge enforces a 1 GiB process-wide limit and 64 relations. CUDA runtime and temporary workspace are additional.
+
+For query vectors arriving after the corpus was pinned, call `DBMS_VECTOR.SIRIUS_SEARCH_BATCH(@c, CAST(? AS BINARY), 10)` with a prepared binary parameter. The cast lets OceanSeek resolve the LONGBLOB argument with the MariaDB C driver. The `SVQ1` request starts with those four ASCII bytes, a little-endian uint32 dimension and a uint32 row count. Each row contains a signed little-endian int64 probe ID followed by its FP32 coordinates. A 64 × 768 batch uploads 192 KiB of coordinates to the GPU. The 96 MiB corpus stays in VRAM. The client may supply unique signed IDs in any order. Coordinates must be finite and each vector must be nonzero. The limits are 1 MiB per request, 128 probes, k up to 64, and 960 returned pairs. [Request and verification implementation](resident_compare.py)
+
+Results follow probe order. Within each probe, the returned neighbors are sorted by distance and then signed document ID. When several documents tie for the last place, Sirius may return any of them. Each session owns its own snapshot, so multiple sessions pinning the same corpus incur separate memory and setup costs. Row-level policies, label security, and active sensitive-data rules on the selected columns make a table ineligible for this path.
+
 ## Executing against one authoritative corpus
 
 ### In-observer GPU prototype for native tables
@@ -220,3 +254,31 @@ python compare.py --database bench --user 'bench@tenant' --host 127.0.0.1 --port
 ```
 
 The output separates export/staging/checkpoint, pinning, first-batch cost and each query time. The runner sets the per-statement OceanSeek timeout to 600 s by default because the fixture export exceeded the release's 10 s session default. Adjust it with `--query-timeout-seconds`. Native timings include sequential client round trips. Repeat with the application's actual concurrency, shared-filter selectivity, index settings, query distribution and batch arrival rate before choosing a routing threshold. Compare latency at the required recall. Record queueing, result lookup, and fusion when evaluating the full hybrid request.
+
+## Reproducing the resident-corpus comparison
+
+Use the database created by `oceanseek_cpu.py` and the same binary fixture. Run a Sirius-enabled observer with the resident SQL package, and use the DuckDB 1.5.6 client with the Sirius extension and Parquet vector patch described above. The driver uses `mariadb[binary]==2.0.0rc2` for timed native SQL, orjson 3.11.9 to decode the returned triples, mysql-connector-python 26.10.0 for the snapshot-byte check, and NumPy, PyArrow and PyMySQL for the existing fixture helpers. Set `OB_PASSWORD` for the MySQL-mode tenant and run both engines on the same GPU.
+
+On an existing test cluster, restart with the newly built observer and refresh the embedded package from the MySQL-mode system tenant with `CALL __DBMS_UPGRADE.UPGRADE('DBMS_VECTOR', FALSE)`. The benchmark's warm searches use a persistent tenant connection.
+
+```sh
+export SIRIUS_CONFIG_FILE="$PWD/sirius.yaml"
+OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 python resident_compare.py \
+  --fixture /path/to/sirius-vectors --extension /path/to/sirius.duckdb_extension \
+  --host 127.0.0.1 --port 2881 --user 'bench@tenant' --database EXISTING_FIXTURE_DB \
+  --engine both --warmups 5 --runs 30 --fresh-runs 10 --client-runs 30 --cpu-windows 5
+```
+
+The primary run used the default seed, `742891`. To reproduce the held-out run, use the compacted native database built from the same corpus and add `--seed 948113`.
+
+The driver checks native corpus and probe coordinates byte-for-byte at the pin SCN. This read can warm the database storage cache before timing the initial GPU pin. It keeps the original 256 probes, extends the stream deterministically, and checks every returned ID and distance against exact FP64 cosine. The paired measurements alternate the engine that runs first. Each sample includes client-side fetch and decoding of all 640 triples.
+
+The driver checks OceanSeek's probe order and each group's ordering by ascending distance and then signed document ID. On inputs with ties crossing the kth position, cuVS may choose any tied candidate at that boundary.
+
+- `distinct` searches disjoint, already pinned 64-probe batches. `original_repeat` repeats the original 64 probes for comparison with the historical 2.271 ms result.
+- `new_from_sql_table` starts with 64 rows present in each database at the original snapshot and never pinned. Sirius scans the probe table with a pinned corpus. OceanSeek uses one `SIRIUS_SEARCH_TABLE` SQL call to scan the new batch and search its resident corpus. The additional direct `new_sql_table_pin_join` control pins an untouched copy of each new SQL table and executes the ordinary resident join, with unpin timed separately. The report gives OceanSeek's median divided by the faster direct median for this workload.
+- `new_from_client` starts with fresh FP32 coordinates in client memory. OceanSeek packages signed IDs and coordinates into one binary prepared SQL request. Direct Sirius writes one uncompressed probe Parquet file and reads it through `sirius_knn_join_rel` against the pinned corpus. These samples include input serialization and transfer. Each batch is first presented to the engine during its timed call.
+
+JSON output records raw samples, median, p95, pin/setup costs, the same-run OceanSeek/Sirius ratios, and the OceanSeek median relative to the historical direct resident control. `--engine oracle` generates the workload and computes the FP64 reference locally. Add `--cpu-windows 5` to the paired run to measure the same first five fresh-client batches using four persistent native OceanSeek exact SQL clients at the pin SCN. For a separate native CPU run, use `--engine native-cpu --cpu-scn SCN` with the same fixture, seed and batch options.
+
+For a prepared direct SQL control, add `--prepare-direct`. The driver prepares the explicit `gpu_execution` wrapper for each pinned probe table and times `EXECUTE` through fetching all triples. A CUDA capture of four such executions showed four matrix multiplies and eight cuVS top-k kernels. The default direct path uses the historical `sirius_knn_join` SELECT form.
