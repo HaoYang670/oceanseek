@@ -7,6 +7,10 @@ query seed comes from process-global rand(). This driver records an explicit
 seed and times complete 1,000-query loops. The input SQL text and GPU records
 are prepared before timing. Supply OB_PASSWORD and an existing test database
 in which the user may create and drop temporary benchmark tables and indexes.
+
+Use --sweep-batches 64 128 1000 --runs 48 for matched 16-, 8- and 1-call
+GPU sweeps on a common snapshot. --cpu-lateral adds a one-statement CPU join.
+--sirius-extension adds the standalone GPU control with prebuilt probe Parquet.
 """
 
 import argparse
@@ -79,6 +83,110 @@ def timed(fn):
     return value, (perf_counter_ns() - start) / 1e6
 
 
+def gpu_batch_loop(ps, handle, probes, batch):
+    requests = []
+    rows_per_request = []
+    for first in range(0, len(probes), batch):
+        end = min(first + batch, len(probes))
+        rows = end - first
+        payload = b''.join(struct.pack('<q', i) + probes[i].tobytes() for i in range(first, end))
+        requests.append(struct.pack('<4sII', b'SVQ1', DIMS, rows) + payload)
+        rows_per_request.append(rows)
+
+    def execute():
+        triples = []
+        for request in requests:
+            ps.execute('SELECT DBMS_VECTOR.SIRIUS_SEARCH_BATCH(?,CAST(? AS BINARY),1)', (handle, request))
+            triples.extend(orjson.loads(ps.fetchone()[0]))
+        return triples
+
+    return execute, rows_per_request, sum(map(len, requests))
+
+
+def verify_top1_rows(rows, native_ids, expected_distances, name):
+    if len(rows) != len(native_ids):
+        raise ValueError(f'{name}: unexpected result count {len(rows)}')
+    for i, (qid, vid, _) in enumerate(rows):
+        if qid != i or vid != native_ids[i]:
+            raise ValueError(f'{name}: unexpected probe/document ID at original query {i}')
+    distances = np.fromiter((row[2] for row in rows), dtype='f8', count=len(rows))
+    max_error = float(np.max(np.abs(distances - expected_distances)))
+    if not np.isfinite(max_error) or max_error > 2e-5:
+        raise ValueError(f'{name}: maximum cosine distance error {max_error}')
+    return max_error
+
+
+def sweep_batches(args, stack, ps, handle, docs, probes, ids, expected_ids, expected_distances):
+    """Compare request sizes over one connection, one immutable corpus and the same query IDs."""
+    paths, results = {}, {}
+    for size in args.sweep_batches:
+        (work, sizes, request_bytes), prepare_ms = timed(lambda: gpu_batch_loop(ps, handle, probes, size))
+        name = f'oceanseek_sirius_batch_{size}'
+        paths[name] = work
+        results[name] = dict(rows_per_call=sizes, sql_calls=len(sizes), wire_payload_bytes=request_bytes,
+                             encode_ms=prepare_ms)
+    if args.sirius_extension:
+        from upstream_freeze_sirius import setup_sirius
+        name = 'direct_sirius_one_call'
+        paths[name], setup = setup_sirius(stack, args.sirius_extension, ids, docs, probes, len(probes))
+        results[name] = dict(rows_per_call=[len(probes)], sql_calls=1, setup=setup)
+
+    for stats in results.values():
+        stats.update(whole_loop_ms=[], max_abs_distance_error=0.0, verified_loops=0)
+    warmups = 5
+    names = list(paths)
+    for trial in range(-warmups, args.runs):
+        offset = trial % len(names)
+        order = names[offset:] + names[:offset]
+        if (trial // len(names)) % 2:
+            order.reverse()
+        outputs = {}
+        for name in order:
+            outputs[name], ms = timed(paths[name])
+            if trial >= 0:
+                results[name]['whole_loop_ms'].append(ms)
+        for name, triples in outputs.items():
+            stats = results[name]
+            error = verify_top1_rows(triples, expected_ids, expected_distances, name)
+            stats['max_abs_distance_error'] = max(stats['max_abs_distance_error'], error)
+            stats['verified_loops'] += 1
+    for stats in results.values():
+        stats['median_ms'] = median(stats['whole_loop_ms'])
+        stats['p95_ms'] = float(np.percentile(stats['whole_loop_ms'], 95))
+    return dict(sweep_batches=args.sweep_batches, warmup_loops=warmups, timed_loops=args.runs,
+                order='Rotate the method that runs first; reverse order after every complete rotation.',
+                verification='Every timed and warm-up loop returned all native exact IDs in input order '
+                             'and all 1,000 distances equalled FP64 cosine within 2e-5.',
+                results=results)
+
+
+def lateral_control(cur, plan, table, probe_table, expected_ids, expected_distances):
+    """Time one exact CPU SQL statement with both input tables already populated."""
+    sql = (f'SELECT p.qid, n.c1, n.dist FROM {probe_table} p CROSS JOIN LATERAL '
+           f'(SELECT c.c1, COSINE_DISTANCE(c.embedding,p.embedding) AS dist FROM {table} c '
+           'ORDER BY dist,c.c1 LIMIT 1) n ORDER BY p.qid')
+    query_plan = plan(sql)
+    if not all(op in query_plan for op in ('NESTED-LOOP JOIN', 'TOP-N SORT', 'TABLE FULL SCAN')):
+        raise RuntimeError('Unexpected native exact lateral plan: ' + query_plan)
+
+    def execute():
+        cur.execute(sql)
+        return cur.fetchall()
+
+    times = []
+    max_error = 0.0
+    for trial in range(6):
+        rows, ms = timed(execute)
+        error = verify_top1_rows(rows, expected_ids, expected_distances, 'native_exact_lateral')
+        max_error = max(max_error, error)
+        if trial:
+            times.append(ms)
+    return dict(sql_calls_per_loop=1, warmup_loops=1, verified_loops=6, verified_queries_per_loop=COUNT,
+                timing='Complete ordered fetch in one exact CPU SQL, separately timed after the GPU sweep. '
+                       'All query vectors already in a native SQL table.', plan=query_plan,
+                whole_loop_ms=times, median_ms=median(times), max_abs_distance_error=float(max_error))
+
+
 def replay(args):
     docs_text, probes_text = fixture(args.query_seed)
     docs, probes = matrix(docs_text), matrix(probes_text)
@@ -122,6 +230,11 @@ def replay(args):
         cur.execute(f'CREATE TABLE {replica} (c1 BIGINT PRIMARY KEY, embedding VECTOR(18))')
         stack.callback(cur.execute, f'DROP TABLE {replica}')
         cur.execute(f'INSERT INTO {replica} SELECT c1,embedding FROM {table}')
+        if args.cpu_lateral:
+            probe_table = 'upstream_probe_' + tag
+            cur.execute(f'CREATE TABLE {probe_table} (qid BIGINT PRIMARY KEY, embedding VECTOR(18))')
+            stack.callback(cur.execute, f'DROP TABLE {probe_table}')
+            cur.executemany(f'INSERT INTO {probe_table} VALUES (?,?)', list(enumerate(probes_text)))
         ids = np.array(doc_ids, dtype='i8')
         pos = {int(k): i for i, k in enumerate(ids)}
         with BinarySession(args.host, args.port, args.user, password, args.database) as binary:
@@ -135,6 +248,15 @@ def replay(args):
                     seen.add(key)
             if seen != set(pos):
                 raise ValueError('Replica missing upstream IDs')
+            if args.cpu_lateral:
+                probe_ids = []
+                for keys, coords in binary.tiles(probe_table, 'qid', 'embedding', DIMS, scn, 256):
+                    if ((keys < 0).any() or (keys >= COUNT).any()
+                            or not np.array_equal(coords.view('u4'), probes[keys].view('u4'))):
+                        raise ValueError('Preloaded CPU probe table differs from the GPU request')
+                    probe_ids.extend(keys.tolist())
+                if sorted(probe_ids) != list(range(COUNT)):
+                    raise ValueError('Preloaded CPU probe table is incomplete')
         report['replica_verified_fp32'] = True
         report['snapshot_scn'] = scn
         def pin():
@@ -167,6 +289,22 @@ def replay(args):
                 results.append([int(row[0]) for row in cur.fetchall()])
             return results
 
+        if args.sweep_batches:
+            native = point_loop(exact)
+            if any(len(row) != 1 for row in native):
+                raise ValueError('A native exact query did not return one ID')
+            native_ids = [row[0] for row in native]
+            native_distances = distances[np.arange(COUNT), [pos[vid] for vid in native_ids]]
+            if not np.allclose(native_distances, best, rtol=0, atol=1e-12):
+                raise ValueError('Native SQL Top-1 differs from the FP64 reference')
+            del report['batch']
+            report.update(sweep_batches(args, stack, ps, handle, docs, probes, doc_ids,
+                                        native_ids, native_distances))
+            if args.cpu_lateral:
+                report['native_exact_lateral'] = lateral_control(
+                    cur, plan, table, probe_table, native_ids, native_distances)
+            return report
+
         # Additional transport control: issue the same independent exact Top-1
         # subqueries over the same number of SQL round trips as the GPU join.
         def group_statements(singles):
@@ -194,24 +332,14 @@ def replay(args):
                 raise ValueError('Grouped native SQL did not return exactly one ID per probe')
             return [result[i] for i in range(COUNT)]
 
-        requests = []
-        for first in range(0, COUNT, args.batch):
-            end = min(first + args.batch, COUNT)
-            payload = b''.join(struct.pack('<q', i) + probes[i].tobytes() for i in range(first, end))
-            requests.append(struct.pack('<4sII', b'SVQ1', DIMS, end - first) + payload)
-        def gpu_loop():
-            triples = []
-            for request in requests:
-                ps.execute('SELECT DBMS_VECTOR.SIRIUS_SEARCH_BATCH(?,CAST(? AS BINARY),1)', (handle, request))
-                triples.extend(orjson.loads(ps.fetchone()[0]))
-            return triples
+        gpu_loop, rows_per_request, _ = gpu_batch_loop(ps, handle, probes, args.batch)
         paths = {'upstream_minus': lambda: point_loop(minus), 'native_exact': lambda: point_loop(exact),
                  'native_ann': lambda: point_loop(ann),
                  'native_exact_union_all': lambda: grouped_cpu_loop(grouped_exact),
                  'gpu_exact_join': gpu_loop}
         if ann_grouped_indexed:
             paths['native_ann_union_all'] = lambda: grouped_cpu_loop(grouped_ann)
-        report['batch_sql_calls_per_loop'] = len(requests)
+        report['batch_sql_calls_per_loop'] = len(rows_per_request)
         if args.sirius_extension:
             from upstream_freeze_sirius import setup_sirius
             paths['direct_sirius_exact_join'], report['direct_sirius_setup'] = setup_sirius(
@@ -270,9 +398,19 @@ if __name__ == '__main__':
     ap.add_argument('--database', required=True)
     ap.add_argument('--query-seed', type=int, default=1804289383)
     ap.add_argument('--batch', type=int, default=64)
+    ap.add_argument('--sweep-batches', nargs='+', type=int,
+                    help='Compare these GPU request sizes on the same pin; run the native exact reference once')
+    ap.add_argument('--cpu-lateral', action='store_true',
+                    help='Add a separate exact one-statement CPU join using a preloaded probe table')
     ap.add_argument('--runs', type=int, default=3)
     ap.add_argument('--sirius-extension', '--extension', type=Path, help='Also run direct Sirius on the same upstream data')
     args = ap.parse_args()
     if not 0 <= args.query_seed < 2**32 or not 1 <= args.batch <= 128 or args.runs < 1:
-        ap.error('expected uint32 seed, 1..128 probes per batch and positive runs')
+        ap.error('expected uint32 seed, 1..128 probes per CPU UNION ALL batch and positive runs; '
+                 'use --sweep-batches for larger GPU requests')
+    if args.cpu_lateral and not args.sweep_batches:
+        ap.error('--cpu-lateral requires --sweep-batches')
+    if args.sweep_batches and (len(set(args.sweep_batches)) != len(args.sweep_batches)
+                               or not all(1 <= size <= COUNT for size in args.sweep_batches)):
+        ap.error(f'sweep sizes must be distinct and between 1 and {COUNT}')
     print(json.dumps(replay(args), indent=2, allow_nan=False))
