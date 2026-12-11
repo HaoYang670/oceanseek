@@ -1,0 +1,1298 @@
+{
+  "scope": "RAM-fit local scaling of OceanSeek TestVectorIndexFreeze.with_base. Native SQL timed on the GPU-enabled OceanSeek observer uses stock CPU exact/ANN operators; optimized CPU is a separate eight-core host program; integrated GPU is one DBMS_VECTOR.SIRIUS_SEARCH_BATCH through SQL.",
+  "upstream_revision": "55843803438a7d4fbf7a77fd038aab21ac2c3b4c",
+  "environment": {
+    "cpu": "Intel Core i7-10700K",
+    "gpu": "Quadro RTX 8000, 49152 MiB, SM 7.5",
+    "driver": "580.196.07",
+    "sirius_revision": "946eb4093b19b542d67366152732fb690fe74de1",
+    "cuda_toolkit": "12.9",
+    "native_observer": "5.7.25-OceanSeek-v4.6.3.1",
+    "installed_sql_bridge_sha256": "1caa715685325610d0c6244f2a636b6a078172e28dd81bc78ffdd8dccee51ac8",
+    "isolated_capacity_bridge_sha256": "8a083d01afa132cb4b6a92f96e687112a6fecf0997f5de4d983f0c273322aebf"
+  },
+  "shape": {
+    "corpus_rows": 300000,
+    "queries": 1000,
+    "dimensions": 18,
+    "k": 1,
+    "raw_corpus_bytes": 21600000,
+    "query_payload_bytes": 80012
+  },
+  "input": {
+    "query_seed": 1804289383,
+    "corpus_sha256": "e1c09c3b6189e9952a73538cc65669dbb1012198f07efe11dedb271e16061cbb",
+    "query_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+    "native_fp32_inputs_verified": true,
+    "unchanged_upstream_queries": true
+  },
+  "protocol": {
+    "server": "Each of 4 SQL arms had 3 separate standard container restarts. Data and native HNSW_SQ index were persisted. Readiness SELECT 1 plus two seconds. No fixture data/EXPLAIN/GPU initialization before timed first business request; optional tenant-wide SQL workarea histogram sampled outside timers. One immediate next complete sweep per fresh process. Service boot, connection setup, staging and input encoding excluded. OS file cache and GPU driver left intact.",
+    "point-exact": "One persistent connection executes 1,000 native exact Top-1 SQL statements serially, including result fetch. Only the start of the whole sweep is process-cold.",
+    "point-ann": "Same upstream point-query loop with the HNSW_SQ approximate index; report observed recall against FP64 rather than assuming exact answers.",
+    "lateral": "One native SQL statement with preloaded probe and document tables; nested-loop, full scan and top-N sort verified by EXPLAIN after measuring.",
+    "gpu": "One exact GPU search statement; cold total also includes SCN lookup and full GPU corpus pin. Includes result fetch/decode; warm immediately reuses handle.",
+    "optimized-cpu": "3 independent eight-core CPU processes, each with one cold request followed immediately by one warm search. Clock begins with query bytes already prepared and before document allocation, loading and normalization. Linux file data pages explicitly retained and verified resident before each trial. No host reboot or system-wide cache eviction. Both sweeps perform all 300,000,000 pairwise comparisons. OpenBLAS LP64 one thread per OpenMP worker; pin CPU cores 0-7. See upstream_scale_cpu.cpp.",
+    "spill": "V$SQL_WORKAREA_HISTOGRAM one-pass/multipass deltas detect observed temp workarea spills at tenant level; verified for cold and warm sweeps. Normal base-table reads are separate from workarea spilling. Missing matching query audit records mean per-query source disk reads are unknown. Native observer swap sampled via Linux /proc; optimized CPU logical corpus bytes/physical I/O captured per sweep. Unrelated global machine swap is outside scope.",
+    "sql_arm_order": [
+      "point-exact",
+      "gpu",
+      "point-ann",
+      "lateral",
+      "lateral",
+      "point-ann",
+      "gpu",
+      "point-exact",
+      "gpu",
+      "lateral",
+      "point-exact",
+      "point-ann"
+    ]
+  },
+  "summary": {
+    "optimized-cpu": {
+      "cold": {
+        "median_ms": 38.442156,
+        "min_ms": 36.873226,
+        "max_ms": 39.907919
+      },
+      "warm": {
+        "median_ms": 29.348388,
+        "min_ms": 28.975421,
+        "max_ms": 33.432275
+      },
+      "correct_ids_each_sweep": [
+        1000
+      ],
+      "workload": "8-core OpenBLAS/AVX2, entire normalized corpus retained in host RAM",
+      "cold_gpu_speedup": 0.07579182543586879,
+      "warm_gpu_speedup": 1.9405454309943484
+    },
+    "point-exact": {
+      "independent_restarts": 3,
+      "cold": {
+        "median_ms": 42435.641,
+        "min_ms": 41754.539419,
+        "max_ms": 62164.066088
+      },
+      "warm": {
+        "median_ms": 41940.927976,
+        "min_ms": 41472.642194,
+        "max_ms": 61806.746049
+      },
+      "correct_ids_each_sweep": [
+        1000
+      ],
+      "onepass_delta": 0,
+      "multipass_delta": 0,
+      "cold_gpu_speedup": 83.66530469652112,
+      "warm_gpu_speedup": 2773.177053386709
+    },
+    "point-ann": {
+      "independent_restarts": 3,
+      "cold": {
+        "median_ms": 659.592886,
+        "min_ms": 650.388116,
+        "max_ms": 676.057171
+      },
+      "warm": {
+        "median_ms": 301.748496,
+        "min_ms": 285.050102,
+        "max_ms": 306.877078
+      },
+      "correct_ids_each_sweep": [
+        934
+      ],
+      "onepass_delta": 0,
+      "multipass_delta": 0,
+      "cold_gpu_speedup": 1.3004408200844124,
+      "warm_gpu_speedup": 19.951919172603837
+    },
+    "lateral": {
+      "independent_restarts": 3,
+      "cold": {
+        "median_ms": 50333.560945,
+        "min_ms": 50017.836699,
+        "max_ms": 70213.356061
+      },
+      "warm": {
+        "median_ms": 49705.649243,
+        "min_ms": 49426.189514,
+        "max_ms": 69613.70219
+      },
+      "correct_ids_each_sweep": [
+        1000
+      ],
+      "onepass_delta": 0,
+      "multipass_delta": 0,
+      "cold_gpu_speedup": 99.23669381886654,
+      "warm_gpu_speedup": 3286.588365027454
+    },
+    "gpu": {
+      "independent_restarts": 3,
+      "cold": {
+        "median_ms": 507.207153,
+        "min_ms": 473.116189,
+        "max_ms": 632.851613
+      },
+      "warm": {
+        "median_ms": 15.123783,
+        "min_ms": 14.501612,
+        "max_ms": 15.16691
+      },
+      "correct_ids_each_sweep": [
+        1000
+      ],
+      "onepass_delta": 0,
+      "multipass_delta": 0,
+      "cold_gpu_speedup": 1.0,
+      "warm_gpu_speedup": 1.0
+    }
+  },
+  "native_sql_trials": {
+    "point-exact": [
+      {
+        "round": 1,
+        "process_started_utc": "2026-12-11T06:24:07.47255097Z",
+        "cold_total_ms": 62164.066088,
+        "cold_parts_ms": {
+          "search_ms": 62164.056376
+        },
+        "warm_total_ms": 61806.746049,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          }
+        ],
+        "post_timing_plan": "===============================================\n|ID|OPERATOR         |NAME                    |\n-----------------------------------------------\n|0 |TOP-N SORT       |                        |\n|1 |\u2514\u2500TABLE FULL SCAN|documents|\n===============================================",
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 39,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 99,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 157,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 60,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 58,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": {
+          "audited_statements": 0,
+          "audited_disk_reads": null,
+          "sql_ids_observed": 0
+        },
+        "sampled_observer_memory": {
+          "samples": 25,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 4901859328,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 34.26694319298258
+      },
+      {
+        "round": 2,
+        "process_started_utc": "2026-12-11T06:34:20.706799621Z",
+        "cold_total_ms": 41754.539419,
+        "cold_parts_ms": {
+          "search_ms": 41754.52298
+        },
+        "warm_total_ms": 41472.642194,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          }
+        ],
+        "post_timing_plan": "===============================================\n|ID|OPERATOR         |NAME                    |\n-----------------------------------------------\n|0 |TOP-N SORT       |                        |\n|1 |\u2514\u2500TABLE FULL SCAN|documents|\n===============================================",
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 39,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 82,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 119,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 43,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 37,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": {
+          "audited_statements": 2000,
+          "audited_disk_reads": 1257,
+          "sql_ids_observed": 1,
+          "workareas": []
+        },
+        "sampled_observer_memory": {
+          "samples": 59,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 4845219840,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 36.59623436501715
+      },
+      {
+        "round": 3,
+        "process_started_utc": "2026-12-11T06:39:13.921430002Z",
+        "cold_total_ms": 42435.641,
+        "cold_parts_ms": {
+          "search_ms": 42435.630319
+        },
+        "warm_total_ms": 41940.927976,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0
+          }
+        ],
+        "post_timing_plan": "===============================================\n|ID|OPERATOR         |NAME                    |\n-----------------------------------------------\n|0 |TOP-N SORT       |                        |\n|1 |\u2514\u2500TABLE FULL SCAN|documents|\n===============================================",
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 40,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 83,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 127,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 43,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 44,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": {
+          "audited_statements": 2000,
+          "audited_disk_reads": 1257,
+          "sql_ids_observed": 1,
+          "cold_then_warm": [
+            {
+              "audited_statements": 1000,
+              "audited_disk_reads": 1257
+            },
+            {
+              "audited_statements": 1000,
+              "audited_disk_reads": 0
+            }
+          ],
+          "workareas": []
+        },
+        "sampled_observer_memory": {
+          "samples": 61,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 4812005376,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 36.339002310996875
+      }
+    ],
+    "point-ann": [
+      {
+        "round": 1,
+        "process_started_utc": "2026-12-11T06:27:22.507663744Z",
+        "cold_total_ms": 650.388116,
+        "cold_parts_ms": {
+          "search_ms": 650.3816
+        },
+        "warm_total_ms": 285.050102,
+        "checks": [
+          {
+            "matching_top1": 934,
+            "queries": 1000,
+            "recall_at_1": 0.934
+          },
+          {
+            "matching_top1": 934,
+            "queries": 1000,
+            "recall_at_1": 0.934
+          }
+        ],
+        "post_timing_plan": "=========================================================\n|ID|OPERATOR         |NAME                              |\n---------------------------------------------------------\n|0 |VECTOR INDEX SCAN|documents(vec_idx1)|\n=========================================================",
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 39,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 41,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 41,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 2,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 0,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": {
+          "audited_statements": 0,
+          "audited_disk_reads": null,
+          "sql_ids_observed": 0
+        },
+        "sampled_observer_memory": {
+          "samples": 18,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 4845117440,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 34.34978174598655
+      },
+      {
+        "round": 2,
+        "process_started_utc": "2026-12-11T06:33:08.539957735Z",
+        "cold_total_ms": 659.592886,
+        "cold_parts_ms": {
+          "search_ms": 659.587079
+        },
+        "warm_total_ms": 301.748496,
+        "checks": [
+          {
+            "matching_top1": 934,
+            "queries": 1000,
+            "recall_at_1": 0.934
+          },
+          {
+            "matching_top1": 934,
+            "queries": 1000,
+            "recall_at_1": 0.934
+          }
+        ],
+        "post_timing_plan": "=========================================================\n|ID|OPERATOR         |NAME                              |\n---------------------------------------------------------\n|0 |VECTOR INDEX SCAN|documents(vec_idx1)|\n=========================================================",
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 39,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 41,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 41,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 2,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 0,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": {
+          "audited_statements": 2000,
+          "audited_disk_reads": 681,
+          "sql_ids_observed": 1,
+          "workareas": []
+        },
+        "sampled_observer_memory": {
+          "samples": 18,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 4755492864,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 34.18087475700304
+      },
+      {
+        "round": 3,
+        "process_started_utc": "2026-12-11T06:41:16.6924994Z",
+        "cold_total_ms": 676.057171,
+        "cold_parts_ms": {
+          "search_ms": 676.052364
+        },
+        "warm_total_ms": 306.877078,
+        "checks": [
+          {
+            "matching_top1": 934,
+            "queries": 1000,
+            "recall_at_1": 0.934
+          },
+          {
+            "matching_top1": 934,
+            "queries": 1000,
+            "recall_at_1": 0.934
+          }
+        ],
+        "post_timing_plan": "=========================================================\n|ID|OPERATOR         |NAME                              |\n---------------------------------------------------------\n|0 |VECTOR INDEX SCAN|documents(vec_idx1)|\n=========================================================",
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 37,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 39,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 39,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 2,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 0,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": {
+          "audited_statements": 2000,
+          "audited_disk_reads": 681,
+          "sql_ids_observed": 1,
+          "cold_then_warm": [
+            {
+              "audited_statements": 1000,
+              "audited_disk_reads": 681
+            },
+            {
+              "audited_statements": 1000,
+              "audited_disk_reads": 0
+            }
+          ],
+          "workareas": []
+        },
+        "sampled_observer_memory": {
+          "samples": 13,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 4650930176,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 34.41445374896284
+      }
+    ],
+    "lateral": [
+      {
+        "round": 1,
+        "process_started_utc": "2026-12-11T06:27:58.563880535Z",
+        "cold_total_ms": 70213.356061,
+        "cold_parts_ms": {
+          "search_ms": 70213.34475
+        },
+        "warm_total_ms": 69613.70219,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.636036882635139e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.636036882635139e-07
+          }
+        ],
+        "post_timing_plan": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |\u251c\u2500TABLE FULL SCAN                |p   |\n|2 |\u2514\u2500SUBPLAN SCAN                   |n   |\n|3 |  \u2514\u2500TOP-N SORT                   |    |\n|4 |    \u2514\u2500DISTRIBUTED TABLE FULL SCAN|c   |\n===========================================",
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 35,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 110,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 189,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 75,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 79,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": {
+          "audited_statements": 0,
+          "audited_disk_reads": null,
+          "sql_ids_observed": 0
+        },
+        "sampled_observer_memory": {
+          "samples": 87,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 5014441984,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 34.259239897015505
+      },
+      {
+        "round": 2,
+        "process_started_utc": "2026-12-11T06:30:53.605357535Z",
+        "cold_total_ms": 50333.560945,
+        "cold_parts_ms": {
+          "search_ms": 50333.548495
+        },
+        "warm_total_ms": 49426.189514,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.636036882635139e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.636036882635139e-07
+          }
+        ],
+        "post_timing_plan": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |\u251c\u2500TABLE FULL SCAN                |p   |\n|2 |\u2514\u2500SUBPLAN SCAN                   |n   |\n|3 |  \u2514\u2500TOP-N SORT                   |    |\n|4 |    \u2514\u2500DISTRIBUTED TABLE FULL SCAN|c   |\n===========================================",
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 35,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 91,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 138,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 56,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 47,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": {
+          "audited_statements": 0,
+          "audited_disk_reads": null,
+          "sql_ids_observed": 0
+        },
+        "sampled_observer_memory": {
+          "samples": 67,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 4810768384,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 34.334583867981564
+      },
+      {
+        "round": 3,
+        "process_started_utc": "2026-12-11T06:36:57.014867998Z",
+        "cold_total_ms": 50017.836699,
+        "cold_parts_ms": {
+          "search_ms": 50017.826558
+        },
+        "warm_total_ms": 49705.649243,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.636036882635139e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 1.636036882635139e-07
+          }
+        ],
+        "post_timing_plan": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |\u251c\u2500TABLE FULL SCAN                |p   |\n|2 |\u2514\u2500SUBPLAN SCAN                   |n   |\n|3 |  \u2514\u2500TOP-N SORT                   |    |\n|4 |    \u2514\u2500DISTRIBUTED TABLE FULL SCAN|c   |\n===========================================",
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 36,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 93,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 140,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 57,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 47,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": {
+          "audited_statements": 3,
+          "audited_disk_reads": 1265,
+          "sql_ids_observed": 2,
+          "workareas": [
+            {
+              "operation": "PHY_VEC_NESTED_LOOP_JOIN",
+              "executions": 2,
+              "onepass": 0,
+              "multipass": 0,
+              "max_tempseg_bytes": 0,
+              "last_tempseg_bytes": 0
+            }
+          ]
+        },
+        "sampled_observer_memory": {
+          "samples": 68,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 4837437440,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 36.34918172698235
+      }
+    ],
+    "gpu": [
+      {
+        "round": 1,
+        "process_started_utc": "2026-12-11T06:26:46.59656739Z",
+        "cold_total_ms": 632.851613,
+        "cold_parts_ms": {
+          "get_scn_ms": 0.747063,
+          "pin_ms": 584.052973,
+          "search_ms": 48.034692
+        },
+        "warm_total_ms": 14.501612,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 2.8658041073895135e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 2.8658041073895135e-07
+          }
+        ],
+        "post_timing_plan": null,
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 36,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 38,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 38,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 2,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 0,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": null,
+        "sampled_observer_memory": {
+          "samples": 18,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 5082857472,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 34.28014298400376
+      },
+      {
+        "round": 2,
+        "process_started_utc": "2026-12-11T06:33:44.731367026Z",
+        "cold_total_ms": 507.207153,
+        "cold_parts_ms": {
+          "get_scn_ms": 0.52365,
+          "pin_ms": 460.101403,
+          "search_ms": 46.56661
+        },
+        "warm_total_ms": 15.123783,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 2.8658041073895135e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 2.8658041073895135e-07
+          }
+        ],
+        "post_timing_plan": null,
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 35,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 37,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 37,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 2,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 0,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": null,
+        "sampled_observer_memory": {
+          "samples": 17,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 5022064640,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 34.46069808100583
+      },
+      {
+        "round": 3,
+        "process_started_utc": "2026-12-11T06:36:21.295661925Z",
+        "cold_total_ms": 473.116189,
+        "cold_parts_ms": {
+          "get_scn_ms": 0.740986,
+          "pin_ms": 426.679997,
+          "search_ms": 45.676359
+        },
+        "warm_total_ms": 15.16691,
+        "checks": [
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 2.8658041073895135e-07
+          },
+          {
+            "matching_top1": 1000,
+            "queries": 1000,
+            "recall_at_1": 1.0,
+            "max_abs_distance_error": 2.8658041073895135e-07
+          }
+        ],
+        "post_timing_plan": null,
+        "tenant_workarea": {
+          "scope": "Local observer, tenant-wide, outside timed sections",
+          "snapshots": [
+            {
+              "optimal": 40,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 41,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 41,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ],
+          "error": null,
+          "deltas": [
+            {
+              "optimal": 1,
+              "onepass": 0,
+              "multipass": 0
+            },
+            {
+              "optimal": 0,
+              "onepass": 0,
+              "multipass": 0
+            }
+          ]
+        },
+        "post_timing_query_audit": null,
+        "sampled_observer_memory": {
+          "samples": 17,
+          "max_process_swap_bytes": 0,
+          "max_observer_rss_bytes": 5055238144,
+          "max_cgroup_swap_bytes": 0
+        },
+        "restart_and_readiness_excluded_s": 34.36120576399844
+      }
+    ]
+  },
+  "standalone_optimized_cpu": {
+    "path": "Standalone optimized CPU exhaustive cosine, outside OceanSeek SQL. Complete input and all intermediates fit in host RAM.",
+    "input": "First 300,000 documents of upstream MT19937 document stream (UINT32_MAX seed), 1,000 original 18D query vectors at seed 1804289383, Top-1. Document IDs equal row+1.",
+    "protocol": "3 independent eight-core CPU processes, each with one cold request followed immediately by one warm search. Clock begins with query bytes already prepared and before document allocation, loading and normalization. Linux file data pages explicitly retained and verified resident before each trial. No host reboot or system-wide cache eviction. Both sweeps perform all 300,000,000 pairwise comparisons. OpenBLAS LP64 one thread per OpenMP worker; pin CPU cores 0-7. See upstream_scale_cpu.cpp.",
+    "shape": {
+      "documents": 300000,
+      "dims": 18,
+      "queries": 1000,
+      "top_k": 1
+    },
+    "cache_budget_mib": 128,
+    "all_document_rows_retained": 300000,
+    "all_document_bytes_retained": 21600000,
+    "cold_median_ms": 38.442156,
+    "warm_median_ms": 29.348388,
+    "cold_ms": [
+      36.873226,
+      39.907919,
+      38.442156
+    ],
+    "warm_ms": [
+      33.432275,
+      28.975421,
+      29.348388
+    ],
+    "all_sweeps_returned_all_exact_fp64_ids": true,
+    "independent_recalculation_oracle_distance_max_error": 5.551115123125783e-16,
+    "oracle_tsv_sha256": "d6521c74de63b34d039527cd8cbe71ed1fdca43a47a0151d927987d2afd6bd13",
+    "corpus_f32_sha256": "e1c09c3b6189e9952a73538cc65669dbb1012198f07efe11dedb271e16061cbb",
+    "probes_f32_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+    "cold_system_read_bytes": [
+      0,
+      0,
+      0
+    ],
+    "warm_system_read_bytes": [
+      0,
+      0,
+      0
+    ],
+    "warm_corpus_logical_read_bytes": [
+      0,
+      0,
+      0
+    ],
+    "max_sampled_swap_bytes": 0,
+    "sweeps": [
+      {
+        "rows": 300000,
+        "queries": 1000,
+        "dimensions": 18,
+        "round": 1,
+        "physical_core_ids": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "max_sampled_process_swap_bytes": 0,
+        "rss_highwater_bytes": 56709120,
+        "cache_mib_budget": 128,
+        "actual_retained_rows": 300000,
+        "retained_bytes": 21600000,
+        "process_cold_s": 0.036873226,
+        "warm_median_s": 0.033432275,
+        "sweeps": [
+          {
+            "seconds": 0.036873226,
+            "read_s": 0.006593326,
+            "normalize_s": 0.001875022,
+            "kernel_s": 0.029290879,
+            "wait_s": 0.001414166,
+            "read_bytes": 21600000,
+            "system_read_bytes": 0,
+            "exact_ids_matching_fp64": 1000,
+            "max_distance_error": 2.050442158944843e-07,
+            "ids_sha256": "d75ed97716fd3c45b5d42bf86e2f4f77a7a634b7f85635857b07fcdd5695c6cc",
+            "distances_sha256": "f833fb458edce5cacad8e36943d0ee6bc6773352d14f2ed3c66e1aad08315905",
+            "max_abs_dist_error_returned_rows": 2.05044215783462e-07
+          },
+          {
+            "seconds": 0.033432275,
+            "read_s": 0,
+            "normalize_s": 0,
+            "kernel_s": 0.030044411,
+            "wait_s": 0,
+            "read_bytes": 0,
+            "system_read_bytes": 0,
+            "exact_ids_matching_fp64": 1000,
+            "max_distance_error": 2.050442158944843e-07,
+            "ids_sha256": "d75ed97716fd3c45b5d42bf86e2f4f77a7a634b7f85635857b07fcdd5695c6cc",
+            "distances_sha256": "f833fb458edce5cacad8e36943d0ee6bc6773352d14f2ed3c66e1aad08315905",
+            "max_abs_dist_error_returned_rows": 2.05044215783462e-07
+          }
+        ],
+        "file_pages_before": {
+          "resident_pages": 5274,
+          "total_pages": 5274,
+          "resident_fraction": 1.0,
+          "resident_bytes_upper": 21602304
+        },
+        "exe_sha256": "1eb879414b2dca9f407d839422c76b6c71dd44b7815d566727c71387c8b51ecc",
+        "corpus_f32_sha256": "e1c09c3b6189e9952a73538cc65669dbb1012198f07efe11dedb271e16061cbb",
+        "query_f32_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+        "raw_output_sha256": "695f59a2f9cc5aff8644b43406c431446226de98dd3cb9824d9010cde97f38a4"
+      },
+      {
+        "rows": 300000,
+        "queries": 1000,
+        "dimensions": 18,
+        "round": 2,
+        "physical_core_ids": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "max_sampled_process_swap_bytes": 0,
+        "rss_highwater_bytes": 56709120,
+        "cache_mib_budget": 128,
+        "actual_retained_rows": 300000,
+        "retained_bytes": 21600000,
+        "process_cold_s": 0.039907919,
+        "warm_median_s": 0.028975421,
+        "sweeps": [
+          {
+            "seconds": 0.039907919,
+            "read_s": 0.00825194,
+            "normalize_s": 0.006123994,
+            "kernel_s": 0.026734419,
+            "wait_s": 0.00315245,
+            "read_bytes": 21600000,
+            "system_read_bytes": 0,
+            "exact_ids_matching_fp64": 1000,
+            "max_distance_error": 2.050442158944843e-07,
+            "ids_sha256": "d75ed97716fd3c45b5d42bf86e2f4f77a7a634b7f85635857b07fcdd5695c6cc",
+            "distances_sha256": "f833fb458edce5cacad8e36943d0ee6bc6773352d14f2ed3c66e1aad08315905",
+            "max_abs_dist_error_returned_rows": 2.05044215783462e-07
+          },
+          {
+            "seconds": 0.028975421,
+            "read_s": 0,
+            "normalize_s": 0,
+            "kernel_s": 0.026092487,
+            "wait_s": 0,
+            "read_bytes": 0,
+            "system_read_bytes": 0,
+            "exact_ids_matching_fp64": 1000,
+            "max_distance_error": 2.050442158944843e-07,
+            "ids_sha256": "d75ed97716fd3c45b5d42bf86e2f4f77a7a634b7f85635857b07fcdd5695c6cc",
+            "distances_sha256": "f833fb458edce5cacad8e36943d0ee6bc6773352d14f2ed3c66e1aad08315905",
+            "max_abs_dist_error_returned_rows": 2.05044215783462e-07
+          }
+        ],
+        "file_pages_before": {
+          "resident_pages": 5274,
+          "total_pages": 5274,
+          "resident_fraction": 1.0,
+          "resident_bytes_upper": 21602304
+        },
+        "exe_sha256": "1eb879414b2dca9f407d839422c76b6c71dd44b7815d566727c71387c8b51ecc",
+        "corpus_f32_sha256": "e1c09c3b6189e9952a73538cc65669dbb1012198f07efe11dedb271e16061cbb",
+        "query_f32_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+        "raw_output_sha256": "885b354671e28554e08a841612a82f93aa2851e180199d6294f8a8713e9b2cbd"
+      },
+      {
+        "rows": 300000,
+        "queries": 1000,
+        "dimensions": 18,
+        "round": 3,
+        "physical_core_ids": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "max_sampled_process_swap_bytes": 0,
+        "rss_highwater_bytes": 56709120,
+        "cache_mib_budget": 128,
+        "actual_retained_rows": 300000,
+        "retained_bytes": 21600000,
+        "process_cold_s": 0.038442156,
+        "warm_median_s": 0.029348388,
+        "sweeps": [
+          {
+            "seconds": 0.038442156,
+            "read_s": 0.00945465,
+            "normalize_s": 0.002131284,
+            "kernel_s": 0.028760659,
+            "wait_s": 0.001398525,
+            "read_bytes": 21600000,
+            "system_read_bytes": 0,
+            "exact_ids_matching_fp64": 1000,
+            "max_distance_error": 2.050442158944843e-07,
+            "ids_sha256": "d75ed97716fd3c45b5d42bf86e2f4f77a7a634b7f85635857b07fcdd5695c6cc",
+            "distances_sha256": "f833fb458edce5cacad8e36943d0ee6bc6773352d14f2ed3c66e1aad08315905",
+            "max_abs_dist_error_returned_rows": 2.05044215783462e-07
+          },
+          {
+            "seconds": 0.029348388,
+            "read_s": 0,
+            "normalize_s": 0,
+            "kernel_s": 0.026450356,
+            "wait_s": 0,
+            "read_bytes": 0,
+            "system_read_bytes": 0,
+            "exact_ids_matching_fp64": 1000,
+            "max_distance_error": 2.050442158944843e-07,
+            "ids_sha256": "d75ed97716fd3c45b5d42bf86e2f4f77a7a634b7f85635857b07fcdd5695c6cc",
+            "distances_sha256": "f833fb458edce5cacad8e36943d0ee6bc6773352d14f2ed3c66e1aad08315905",
+            "max_abs_dist_error_returned_rows": 2.05044215783462e-07
+          }
+        ],
+        "file_pages_before": {
+          "resident_pages": 5274,
+          "total_pages": 5274,
+          "resident_fraction": 1.0,
+          "resident_bytes_upper": 21602304
+        },
+        "exe_sha256": "1eb879414b2dca9f407d839422c76b6c71dd44b7815d566727c71387c8b51ecc",
+        "corpus_f32_sha256": "e1c09c3b6189e9952a73538cc65669dbb1012198f07efe11dedb271e16061cbb",
+        "query_f32_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+        "raw_output_sha256": "951107d7842040d570b2bcde174114f733a0b0565dff8c95d4b0a79d986e94aa"
+      }
+    ]
+  },
+  "after_all_trials_storage_observation": {
+    "native": [
+      {
+        "table_type": "MAJOR",
+        "bytes": 0,
+        "active": "NO"
+      },
+      {
+        "table_type": "MAJOR",
+        "bytes": 20589504,
+        "active": "NO"
+      },
+      {
+        "table_type": "MINI",
+        "bytes": 26735501,
+        "active": "NO"
+      }
+    ],
+    "mirror": [
+      {
+        "table_type": "MAJOR",
+        "bytes": 0,
+        "active": "NO"
+      },
+      {
+        "table_type": "MAJOR",
+        "bytes": 19906708,
+        "active": "NO"
+      },
+      {
+        "table_type": "MINI",
+        "bytes": 12578285,
+        "active": "NO"
+      },
+      {
+        "table_type": "MINI",
+        "bytes": 12898846,
+        "active": "NO"
+      }
+    ],
+    "queries": [
+      {
+        "table_type": "MAJOR",
+        "bytes": 0,
+        "active": "NO"
+      },
+      {
+        "table_type": "MEMTABLE",
+        "bytes": 6291456,
+        "active": "YES"
+      }
+    ],
+    "audit_enabled_after_sweeps": "1"
+  }
+}

@@ -58,6 +58,45 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python upstream_freeze_search.py \
 
 A second upstream test, `disk_bbq_sstable_10k_512d_cosine_recall_at_10`, checks 100 separate Top-10 queries over 10,000 synthetic 512-dimensional documents. Upstream compares its DiskBBQ index (`nprobe=1`) with a full-scan oracle and requires average recall of at least 0.95. On the RTX 8000 we compiled the original FP32 fixture generator functions, pinned the resulting corpus in OceanSeek, and submitted its 100 queries in two exact GPU calls (64 + 36). All 1,000 GPU output IDs matched the FP64 oracle in order. The original native DiskBBQ GTest also passed locally with recall@10 = 1.00. Its sources were unchanged; the local-only test build supplied a fail-fast stub for a missing object-storage test header. Its 591 ms case duration includes creating the SSTable, building the index, computing ground truth, searching and asserting correctness. Only recall is comparable across these two checks. [Original generator](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/unittest/storage/blocksstable/vector_index/test_disk_bbq_searcher.cpp#L1747-L1832) · [Original recall loop](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/unittest/storage/blocksstable/vector_index/test_disk_bbq_searcher.cpp#L1888-L1955)
 
+## RAM-fit comparison: original OceanSeek CPU, optimized CPU, and integrated GPU
+
+This local scaling of `TestVectorIndexFreeze.with_base` keeps its original 1,000 query vectors and uses the first **300,000** documents from the same generation sequence. The 18-dimensional FP32 corpus occupies **21,600,000 bytes (20.60 MiB)**, larger than the host CPU's 16 MiB last-level cache and small enough to keep in both RAM and VRAM. Every full sweep returns one nearest neighbor per query.
+
+| Path for 1,000 queries | Cold median | Next warm median | Top-1 IDs matching the FP64 oracle |
+| --- | ---: | ---: | ---: |
+| Native OceanSeek CPU, 1,000 exact SQL statements | 42.44 s | 41.94 s | 1,000 / 1,000 |
+| Native OceanSeek CPU, 1,000 indexed HNSW_SQ SQL statements | 659.59 ms | 301.75 ms | 934 / 1,000 |
+| Native OceanSeek CPU, one exact `LATERAL` SQL | 50.33 s | 49.71 s | 1,000 / 1,000 |
+| Optimized eight-core CPU, one exact batch outside SQL | **38.44 ms** | 29.35 ms | 1,000 / 1,000 |
+| OceanSeek + Sirius GPU, one exact batch SQL after pin | 507.21 ms | **15.12 ms** | 1,000 / 1,000 |
+
+Cold GPU latency was **13.19×** the optimized CPU latency. On the warm request the GPU was **1.94× faster** than the optimized CPU. The original native exact SQL loop took **2,773×** as long as the warm GPU. The optimized CPU batches the scoring work across eight cores, while the original CPU submits each probe separately. The native exact loop's three warm samples ranged from 41.47 to 61.81 s.
+
+All 300,000 rows stayed in the optimized CPU's cache: zero logical corpus bytes reread warm, zero Linux storage reads on the warm sweeps, and zero sampled process swap. Native SQL recorded zero one-pass and multipass workarea executions during the measured sweeps. Base-table reads after a restart are expected and distinct from temp spill. In the final native point-query trials, the SQL audit captured all 1,000 statements in each warm sweep and reported zero disk reads for both the exact and indexed paths. [Raw cold/warm samples, plans, spill counters and recall](upstream-ram-fit-results.json)
+
+The **original CPU** arms execute the exact or HNSW_SQ Top-1 branch of the upstream SQL loop separately, on one connection, 1,000 statements per sweep. We also measure a single native exact `LATERAL` SQL statement using a preloaded query table. The **optimized CPU** is the separate eight-core OpenBLAS/AVX2 implementation; it retains every normalized document in host memory. The **GPU** runs through the real OceanSeek `SIRIUS_SEARCH_BATCH` SQL entry point, with a single 1,000-probe request. The native CPU uses the original INT heap table and HNSW_SQ index. The GPU snapshot uses a bit-verified BIGINT-keyed copy of the documents.
+
+For each native CPU/GPU path, prepare once, restart the dedicated observer before each trial, wait for the tenant to accept `SELECT 1`, wait two seconds, then run one cold sweep and its immediate warm repeat. The GPU cold timer includes the SCN lookup, reading and pinning all 300,000 native documents, and the first search through decoding all results. For the original loop only the start of the sweep is cold. In the optimized CPU arm, start a fresh process with the source file in the Linux page cache and enough space for the entire normalized matrix. Its cold timer includes loading and preparing that matrix and scoring the first full sweep. The clock excludes database/service startup, input generation, client-side probe formatting, result validation, and index provisioning. HNSW_SQ is a prebuilt approximate CPU index; report its measured recall separately from exact search.
+
+Use the [fixture generator](upstream_scale_fixture.cpp) and the connection variables from the upstream replay. The preparation phase verifies every FP32 coordinate in the native source, GPU mirror and probe table, and saves an independently computed FP64 Top-1 oracle. Spill counters and plans are gathered outside the timed searches.
+
+```sh
+c++ -std=c++20 -O3 upstream_scale_fixture.cpp -o "$WORK/generate"
+"$WORK/generate" "$WORK/docs.f32" 300000 4294967295
+"$WORK/generate" "$WORK/q.f32" 1000 1804289383
+common=(--host "$OB_HOST" --port "$OB_PORT" --user "$OB_USER" --database "$OB_DB")
+fixture=(--tag "$FIXTURE_TAG" --manifest "$MANIFEST")
+python upstream_cold_search.py prepare "${common[@]}" "${fixture[@]}" \
+  --corpus "$WORK/docs.f32" --rows 300000 --load-method local --timeout-s 1200
+# Repeat on a new observer process for each arm: point-exact, point-ann, lateral, gpu.
+python upstream_cold_search.py measure "${common[@]}" "${fixture[@]}" \
+  --arm point-exact --warm-runs 1 --workarea-stats --timeout-s 1200
+# Build cpu_bench as in the 608M comparison below; its 128 MiB budget fits the full corpus.
+taskset -c 0-7 env OMP_PROC_BIND=true OMP_PLACES=cores OPENBLAS_NUM_THREADS=1 \
+  "$WORK/cpu_bench" "$WORK/docs.f32" "$WORK/q.f32" 300000 1 128 8 "$WORK/optimized.json"
+python upstream_cold_search.py cleanup "${common[@]}" "${fixture[@]}"
+```
+
 ## Scaling the upstream corpus to the RTX 8000 memory limit
 
 We extended the upstream document generator and kept the original **1,000 query vectors, 18 FP32 coordinates and cosine Top-1**. The first 1,000 documents and all queries match the original replay byte-for-byte. The generator writes an independent row for each document, with its one-based row number as its ID. This locally scaled workload uses 640 million generated rows on disk; the largest tested prefix contains **608 million documents**.

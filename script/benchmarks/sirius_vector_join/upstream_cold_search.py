@@ -12,7 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
-from time import perf_counter_ns
+from time import perf_counter_ns, time_ns
 
 import mariadb
 import numpy as np
@@ -35,7 +35,15 @@ def load_manifest(path, tag, database):
     manifest = json.loads(Path(path).read_text())
     if (manifest['tag'], manifest['database'], manifest['upstream']) != (tag, database, UPSTREAM):
         raise ValueError('Manifest does not match the tag, database and upstream workload')
-    if len(manifest['doc_ids']) != COUNT or len(set(manifest['doc_ids'])) != COUNT:
+    if manifest.get('source_format') == 'upstream-f32-prefix':
+        if not COUNT <= manifest['corpus_rows'] <= np.iinfo(np.int32).max:
+            raise ValueError('Invalid scaled row count')
+        ids = range(1, manifest['corpus_rows'] + 1)
+        if (len(manifest['exact_top1_ids']) != COUNT or len(manifest['exact_top1_distances']) != COUNT
+                or any(i not in ids for i in manifest['exact_top1_ids'])):
+            raise ValueError('Invalid scaled Top-1 reference')
+        manifest['doc_ids'] = ids
+    elif len(manifest['doc_ids']) != COUNT or len(set(manifest['doc_ids'])) != COUNT:
         raise ValueError('Invalid document ID mapping')
     return manifest
 
@@ -80,49 +88,123 @@ def prepare(args, cur, ps):
         raise FileExistsError(args.manifest)
     docs_text, probes_text = fixture(args.query_seed)
     docs, probes = matrix(docs_text), matrix(probes_text)
+    scaled = args.corpus is not None
+    if scaled:
+        from upstream_native_scale import binary_prefix, blocked_oracle, load_inserts, load_local, verify_input
+        original_docs = docs
+        docs = binary_prefix(args.corpus, args.rows)
+        if not np.array_equal(docs[:COUNT].view('u4'), original_docs.view('u4')):
+            raise ValueError('Scaled corpus prefix differs from original upstream FP32 fixture')
+        expected_ids, expected_distances = blocked_oracle(docs, probes)
     with ExitStack() as on_error:
         def create(name, columns):
             cur.execute(f'CREATE TABLE {name} {columns}')
             on_error.callback(cur.execute, f'DROP TABLE {name}')
 
         create(native, '(c1 INT AUTO_INCREMENT, embedding VECTOR(18), PRIMARY KEY(c1)) ORGANIZATION HEAP')
-        ids = []
-        for literal in docs_text:
-            cur.execute(f"INSERT INTO {native}(embedding) VALUES ('{literal}')")
-            ids.append(int(cur.lastrowid))
-        if len(set(ids)) != COUNT:
-            raise ValueError('Expected a unique auto-increment ID per document')
+        if scaled:
+            # Set each native INT key explicitly so the same raw row has the
+            # same application ID in both SQL and the separately run CPU program.
+            ids = np.arange(1, len(docs) + 1, dtype='i8')
+            if args.load_method == 'local':
+                load_local(args, native, 'c1', docs, 1)
+            else:
+                load_inserts(cur, native, 'c1', docs, 1)
+        else:
+            ids = []
+            for literal in docs_text:
+                cur.execute(f"INSERT INTO {native}(embedding) VALUES ('{literal}')")
+                ids.append(int(cur.lastrowid))
+            if len(set(ids)) != COUNT:
+                raise ValueError('Expected a unique auto-increment ID per document')
         cur.execute(f'CREATE VECTOR INDEX vec_idx1 ON {native}(embedding) '
                     'WITH (distance=cosine,type=hnsw_sq,lib=vsag)')
         create(mirror, '(c1 BIGINT PRIMARY KEY, embedding VECTOR(18))')
         cur.execute(f'INSERT INTO {mirror} SELECT c1,embedding FROM {native}')
         create(probe, '(qid BIGINT PRIMARY KEY, embedding VECTOR(18))')
         cur.executemany(f'INSERT INTO {probe} VALUES (?,?)', list(enumerate(probes_text)))
-        check_vectors(ps, native, 'c1', ids, docs)
-        check_vectors(ps, mirror, 'c1', ids, docs)
-        check_vectors(ps, probe, 'qid', np.arange(COUNT), probes)
         manifest = dict(tag=args.tag, database=args.database, upstream=UPSTREAM,
-                        query_seed=args.query_seed, doc_ids=ids,
+                        query_seed=args.query_seed, corpus_rows=len(docs),
                         corpus_f32_sha256=sha256(docs).hexdigest(),
                         probes_f32_sha256=sha256(probes).hexdigest())
+        if scaled:
+            scn = int(fetch(cur, 'SELECT CURRENT_SCN()')[0][0])
+            verify_input(ps, native, 'c1', docs, 1, scn)
+            verify_input(ps, mirror, 'c1', docs, 1, scn)
+            verify_input(ps, probe, 'qid', probes, 0, scn)
+            manifest.update(source_format='upstream-f32-prefix', doc_id_rule='one-based row number',
+                            exact_top1_ids=expected_ids.tolist(), exact_top1_distances=expected_distances.tolist())
+        else:
+            check_vectors(ps, native, 'c1', ids, docs)
+            check_vectors(ps, mirror, 'c1', ids, docs)
+            check_vectors(ps, probe, 'qid', np.arange(COUNT), probes)
+            manifest['doc_ids'] = ids
         with args.manifest.open('x') as f:
             on_error.callback(args.manifest.unlink)
             json.dump(manifest, f, indent=2)
             f.write('\n')
         on_error.pop_all()
-    return dict(phase='prepare', tag=args.tag, rows=COUNT, dims=DIMS,
+    return dict(phase='prepare', tag=args.tag, rows=len(docs), dims=DIMS,
                 source_mirror_probe_tables_verified_fp32=True,
                 corpus_f32_sha256=manifest['corpus_f32_sha256'], probes_f32_sha256=manifest['probes_f32_sha256'])
+
+
+def workarea_counters(cur):
+    # Read raw buckets and sum on the client, so this telemetry query itself
+    # needs no GROUP BY/ORDER BY workarea. These counters are tenant-wide.
+    rows = fetch(cur, 'SELECT OPTIMAL_EXECUTIONS,ONEPASS_EXECUTIONS,MULTIPASSES_EXECUTIONS '
+                 'FROM oceanbase.V$SQL_WORKAREA_HISTOGRAM')
+    if not rows:
+        raise ValueError('No workarea histogram buckets available for this tenant')
+    return {key: sum(int(row[i] or 0) for row in rows)
+            for i, key in enumerate(('optimal', 'onepass', 'multipass'))}
+
+
+def audit_native_queries(cur, windows):
+    # Prepared statements may omit SQL text from the audit log. Restrict by the
+    # current connection and request-start windows; monitoring SQL is outside them.
+    session_id = int(fetch(cur, 'SELECT CONNECTION_ID()')[0][0])
+    ids = set()
+    samples = []
+    for begin, end in windows:
+        rows = fetch(cur, 'SELECT SQL_ID,COUNT(*),SUM(DISK_READS) FROM oceanbase.GV$OB_SQL_AUDIT '
+                     'WHERE SID=? AND REQUEST_TIME BETWEEN ? AND ? AND SQL_ID IS NOT NULL GROUP BY SQL_ID',
+                     (session_id, begin, end))
+        ids.update(row[0] for row in rows)
+        samples.append(dict(audited_statements=sum(int(row[1]) for row in rows),
+                            audited_disk_reads=sum(int(row[2] or 0) for row in rows) if rows else None))
+    report = dict(audited_statements=sum(s['audited_statements'] for s in samples),
+                  audited_disk_reads=(sum(s['audited_disk_reads'] for s in samples)
+                                      if all(s['audited_disk_reads'] is not None for s in samples) else None),
+                  sql_ids_observed=len(ids), cold_then_warm=samples)
+    if ids:
+        ids = tuple(sorted(ids))
+        placeholders = ','.join('?' for _ in ids)
+        values = fetch(cur, 'SELECT OPERATION_TYPE,TOTAL_EXECUTIONS,ONEPASS_EXECUTIONS,'
+                       'MULTIPASSES_EXECUTIONS,MAX_TEMPSEG_SIZE,LAST_TEMPSEG_SIZE '
+                       f'FROM oceanbase.V$SQL_WORKAREA WHERE SQL_ID IN ({placeholders})', ids)
+        report['workareas'] = [dict(operation=row[0], executions=int(row[1] or 0),
+                                    onepass=int(row[2] or 0), multipass=int(row[3] or 0),
+                                    max_tempseg_bytes=int(row[4] or 0), last_tempseg_bytes=int(row[5] or 0))
+                               for row in values]
+    return report
 
 
 def measure(args, cur, ps, manifest):
     native, mirror, probe = table_names(args.tag)
     docs_text, probes_text = fixture(manifest['query_seed'])
     docs, probes = matrix(docs_text), matrix(probes_text)
-    if (sha256(docs).hexdigest() != manifest['corpus_f32_sha256']
-            or sha256(probes).hexdigest() != manifest['probes_f32_sha256']):
-        raise ValueError('Generated upstream coordinates differ from the prepared fixture')
-    expected_ids, expected_distances = oracle(docs, probes, manifest['doc_ids'])
+    if sha256(probes).hexdigest() != manifest['probes_f32_sha256']:
+        raise ValueError('Generated queries differ from the prepared fixture')
+    if manifest.get('source_format') == 'upstream-f32-prefix':
+        # All corpus reading and FP64 ground-truth construction happened in prepare.
+        expected_ids = np.asarray(manifest['exact_top1_ids'], dtype='i8')
+        expected_distances = np.asarray(manifest['exact_top1_distances'], dtype='f8')
+    else:
+        if sha256(docs).hexdigest() != manifest['corpus_f32_sha256']:
+            raise ValueError('Generated documents differ from the prepared fixture')
+        expected_ids, expected_distances = oracle(docs, probes, manifest['doc_ids'])
+    doc_id_set = manifest['doc_ids'] if isinstance(manifest['doc_ids'], range) else set(manifest['doc_ids'])
     first_parts = {}
     plan_sql = None
     handle = None
@@ -154,7 +236,7 @@ def measure(args, cur, ps, manifest):
 
     def verify(rows):
         if args.arm in ('point-exact', 'point-ann'):
-            if len(rows) != COUNT or not set(rows).issubset(manifest['doc_ids']):
+            if len(rows) != COUNT or any(vid not in doc_id_set for vid in rows):
                 raise ValueError('Wrong result count or unexpected native point ID')
             matches = int(np.count_nonzero(np.asarray(rows) == expected_ids))
             if args.arm == 'point-exact' and matches != COUNT:
@@ -163,7 +245,22 @@ def measure(args, cur, ps, manifest):
         error = verify_top1_rows(rows, expected_ids, expected_distances, args.arm)
         return dict(matching_top1=COUNT, queries=COUNT, recall_at_1=1.0, max_abs_distance_error=error)
 
+    snapshots = []
+    counter_error = None
+
+    def sample_workarea():
+        nonlocal counter_error
+        if args.workarea_stats and counter_error is None:
+            try:
+                snapshots.append(workarea_counters(cur))
+            except (mariadb.Error, ValueError) as exc:
+                counter_error = str(exc)
+
+    sample_workarea()
+    audit = {}
+    windows = []
     try:
+        begin_us = time_ns() // 1000
         start = perf_counter_ns()
         if args.arm == 'gpu':
             scn, first_parts['get_scn_ms'] = timed(lambda: int(fetch(cur, 'SELECT CURRENT_SCN()')[0][0]))
@@ -171,11 +268,16 @@ def measure(args, cur, ps, manifest):
                 ps, "SELECT DBMS_VECTOR.SIRIUS_PIN(?,'c1','embedding',?)", (mirror, scn))[0][0]))
         rows, first_parts['search_ms'] = timed(search)
         first_total_ms = (perf_counter_ns() - start) / 1e6
+        windows.append((begin_us, time_ns() // 1000))
+        sample_workarea()
         checks = [verify(rows)]
         warm = []
         for _ in range(args.warm_runs):
+            begin_us = time_ns() // 1000
             rows, elapsed = timed(search)
+            windows.append((begin_us, time_ns() // 1000))
             warm.append(elapsed)
+            sample_workarea()
             checks.append(verify(rows))
         plan = None
         if plan_sql:
@@ -186,13 +288,27 @@ def measure(args, cur, ps, manifest):
                         'lateral': ('NESTED-LOOP JOIN', 'TOP-N SORT', 'TABLE FULL SCAN')}[args.arm]
             if not all(op in plan for op in required):
                 raise ValueError(f'Unexpected {args.arm} plan: {plan}')
+            if args.workarea_stats:
+                try:
+                    audit = audit_native_queries(cur, windows)
+                except mariadb.Error as exc:
+                    audit['unavailable'] = str(exc)
     finally:
         if handle is not None:
             fetch(ps, 'SELECT DBMS_VECTOR.SIRIUS_UNPIN(?)', (handle,))
-    return dict(phase='measure', upstream=UPSTREAM, arm=args.arm, rows=COUNT, queries=COUNT, dims=DIMS, k=1,
+    evidence = {}
+    if args.workarea_stats:
+        evidence['workarea'] = dict(scope='Local observer, tenant-wide, outside timed sections',
+                                    snapshots=snapshots, error=counter_error,
+                                    deltas=[{key: right[key] - left[key] for key in left}
+                                            for left, right in zip(snapshots, snapshots[1:])])
+        if plan_sql:
+            evidence['query_audit'] = audit
+    return dict(phase='measure', upstream=UPSTREAM, arm=args.arm, rows=len(manifest['doc_ids']), queries=COUNT, dims=DIMS, k=1,
                 query_seed=manifest['query_seed'], corpus_f32_sha256=manifest['corpus_f32_sha256'],
                 probes_f32_sha256=manifest['probes_f32_sha256'], cold_total_ms=first_total_ms,
                 first_parts_ms=first_parts, warm_full_sweep_ms=warm, checks=checks, explain_after_timing=plan,
+                **evidence,
                 timing='Cold measures the first complete workload after login. GPU includes reading the SCN, '
                        'pinning the whole corpus and executing the search. Warm measures only the search. '
                        'Server startup, login, client fixture/input preparation and result checks are excluded.')
@@ -208,15 +324,25 @@ def main():
     parser.add_argument('--tag', required=True, help='Unique fixture tag shared across phases')
     parser.add_argument('--manifest', required=True, type=Path, help='Local manifest written once during prepare')
     parser.add_argument('--query-seed', type=int, default=1804289383, help='Used during prepare')
+    parser.add_argument('--corpus', type=Path, help='Prepare the specified prefix of an upstream 18D FP32 file')
+    parser.add_argument('--rows', type=int, default=COUNT, help='Number of documents during prepare')
+    parser.add_argument('--load-method', choices=('local', 'insert'), default='local',
+                        help='Scaled prepare only: LOAD DATA LOCAL INFILE or batched INSERT')
+    parser.add_argument('--timeout-s', type=int, default=600)
     parser.add_argument('--arm', choices=ARMS)
     parser.add_argument('--warm-runs', type=int, default=1)
+    parser.add_argument('--workarea-stats', action='store_true',
+                        help='Collect optional tenant workarea spill deltas and native query audit outside timing')
     args = parser.parse_args()
+    if (args.timeout_s <= 0 or not COUNT <= args.rows <= np.iinfo(np.int32).max
+            or (args.rows != COUNT and not args.corpus) or (args.corpus and args.phase != 'prepare')):
+        parser.error('--corpus and --rows are prepare options; rows must fit the native INT primary key')
     names = table_names(args.tag)
     if not 0 <= args.query_seed < 2**32 or args.warm_runs < 0 or (args.phase == 'measure' and not args.arm):
         parser.error('Use a uint32 seed, a nonnegative --warm-runs and an --arm for measure')
     with mariadb.connect(host=args.host, port=args.port, user=args.user, database=args.database,
                          password=os.getenv('OB_PASSWORD', ''), autocommit=True) as con, con.cursor() as cur, con.cursor(binary=True) as ps:
-        cur.execute('SET ob_query_timeout=600000000')
+        cur.execute(f'SET ob_query_timeout={args.timeout_s * 1000000}')
         if args.phase == 'prepare':
             result = prepare(args, cur, ps)
         else:
