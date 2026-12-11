@@ -34,6 +34,33 @@ def cpu_top1(docs, queries):
     return winners, 1.0 - best / np.linalg.norm(queries, axis=1)
 
 
+def verify_winners(result, docs, queries, true_ids, true_dist, strict_ids):
+    ids = np.asarray(result['ids'])
+    fp32 = np.asarray(result['distances'], dtype=np.float64)
+    if (ids.shape != (PROBES,) or ids.dtype.kind not in 'iu' or fp32.shape != (PROBES,)
+            or np.any((ids < 1) | (ids > len(docs)))):
+        raise ValueError('Missing query or out-of-range FP32 winner')
+    exact_winner_dist = precise_distances(docs, queries, ids)
+    errors = np.abs(fp32 - exact_winner_dist)
+    deficit = exact_winner_dist - true_dist
+    if not np.all(np.isfinite(errors)) or errors.max() > 2e-5:
+        raise ValueError('FP32 returned distance exceeds the cosine error tolerance')
+    if deficit.min() < -5e-14:
+        raise ValueError('FP32 candidate beats the exhaustive FP64 oracle by more than round-off')
+    if deficit.max() > 2e-5:
+        q = int(deficit.argmax())
+        raise ValueError(f'Query {q}: FP32 winner {ids[q]} is {deficit[q]:.8g} above the FP64 optimum')
+    misses = np.flatnonzero(ids != true_ids)
+    if strict_ids and len(misses):
+        raise ValueError(f'FP32 Top-1 document differs from the FP64 reference for {len(misses)} queries')
+    return dict(
+        matching_fp64_ids=PROBES - len(misses), top1_recall=float(1 - len(misses) / PROBES),
+        max_reported_distance_error=float(errors.max()),
+        max_fp64_distance_above_optimum=float(np.maximum(deficit, 0).max()),
+        distinct_id_mismatches=[dict(query_id=int(q), fp32_id=int(ids[q]), fp64_id=int(true_ids[q]),
+                                     fp64_distance_gap=float(deficit[q])) for q in misses])
+
+
 def run(args):
     docs = np.memmap(args.documents, dtype='<f4', mode='r', shape=(args.rows, DIMS))
     queries_f32 = np.fromfile(args.queries, dtype='<f4').reshape(PROBES, DIMS)
@@ -61,27 +88,16 @@ def run(args):
         bridge = json.loads(args.bridge.read_text())
         if bridge['rows'] != len(docs) or bridge['queries_sha256'] != query_hash:
             raise ValueError('Bridge output and reference use different inputs')
-        ids = np.asarray(bridge['ids'], dtype=np.int64)
-        fp32 = np.asarray(bridge['distances'], dtype=np.float64)
-        if ids.shape != (PROBES,) or fp32.shape != (PROBES,) or np.any((ids < 1) | (ids > len(docs))):
-            raise ValueError('Missing query or out-of-range FP32 winner')
-        exact_winner_dist = precise_distances(docs, queries, ids)
-        errors = np.abs(fp32 - exact_winner_dist)
-        deficit = exact_winner_dist - true_dist
-        if not np.all(np.isfinite(errors)) or errors.max() > 2e-5:
-            raise ValueError('FP32 returned distance exceeds the cosine error tolerance')
-        if deficit.min() < -5e-14:
-            raise ValueError('FP32 candidate beats the exhaustive FP64 oracle by more than round-off')
-        if deficit.max() > 2e-5:
-            q = int(deficit.argmax())
-            raise ValueError(f'Query {q}: FP32 winner {ids[q]} is {deficit[q]:.8g} above the FP64 optimum')
-        misses = qids[ids != true_ids]
-        report['bridge_check'] = dict(
-            matching_fp64_ids=PROBES - len(misses), top1_recall=float(1 - len(misses) / PROBES),
-            max_reported_distance_error=float(errors.max()),
-            max_fp64_distance_above_optimum=float(np.maximum(deficit, 0).max()),
-            distinct_id_mismatches=[dict(query_id=int(q), fp32_id=int(ids[q]), fp64_id=int(true_ids[q]),
-                                         fp64_distance_gap=float(deficit[q])) for q in misses])
+        report['bridge_check'] = verify_winners(bridge, docs, queries, true_ids, true_dist, args.strict_ids)
+    if args.cpu_sweeps:
+        cpu = json.loads(args.cpu_sweeps.read_text())
+        if (cpu['rows'], cpu['queries'], cpu['dimensions']) != (len(docs), PROBES, DIMS):
+            raise ValueError('CPU output and reference use different shapes')
+        if not cpu['sweeps']:
+            raise ValueError('Expected a CPU cold sweep and any following warm sweeps')
+        report['cpu_sweep_checks'] = [
+            verify_winners(sweep, docs, queries, true_ids, true_dist, args.strict_ids)
+            for sweep in cpu['sweeps']]
     return report
 
 
@@ -92,9 +108,11 @@ if __name__ == '__main__':
     parser.add_argument('--rows', type=int, required=True)
     parser.add_argument('--oracle', type=Path, required=True)
     parser.add_argument('--bridge', type=Path, help='JSON output from resident_vram_scale.py')
+    parser.add_argument('--cpu-sweeps', type=Path, help='Verify each sweep from upstream_scale_cpu.cpp')
+    parser.add_argument('--strict-ids', action='store_true', help='Require exact FP64 winner ID agreement')
     parser.add_argument('--cpu-reference', action='store_true',
                         help='Independently check every cosine comparison on CPU; use small stages for calibration')
     args = parser.parse_args()
-    if args.rows <= 0 or not (args.bridge or args.cpu_reference):
+    if args.rows <= 0 or not (args.bridge or args.cpu_sweeps or args.cpu_reference):
         parser.error('a positive corpus prefix and at least one verification mode are required')
     print(json.dumps(run(args), indent=2, allow_nan=False))

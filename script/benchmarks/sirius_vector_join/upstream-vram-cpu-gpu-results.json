@@ -1,0 +1,544 @@
+{
+  "scope": "Capacity-level, exhaustive FP32 Top-1 cosine over the same 608 million 18D documents x 1,000 original queries as upstream-vram-scale-results.json (608 billion pairs per request). Standalone blocked CPU engine vs the actual OceanSeek/Sirius resident bridge. Full-scale native OceanSeek SQL orchestration and HNSW are not part of this test.",
+  "environment": {
+    "cpu": "Intel Core i7-10700K",
+    "gpu": "Quadro RTX 8000, 49152 MiB, SM 7.5",
+    "driver": "580.196.07",
+    "sirius_revision": "946eb4093b19b542d67366152732fb690fe74de1",
+    "cuda_toolkit": "12.9",
+    "native_observer": "5.7.25-OceanSeek-v4.6.3.1",
+    "installed_sql_bridge_sha256": "1caa715685325610d0c6244f2a636b6a078172e28dd81bc78ffdd8dccee51ac8",
+    "isolated_capacity_bridge_sha256": "8a083d01afa132cb4b6a92f96e687112a6fecf0997f5de4d983f0c273322aebf"
+  },
+  "cpu_binary_sha256": "1eb879414b2dca9f407d839422c76b6c71dd44b7815d566727c71387c8b51ecc",
+  "cpu_build": "g++ -std=c++17 -O3 -march=native -fopenmp; LP64 OpenBLAS, one BLAS thread per OpenMP worker, AVX2 reduction",
+  "rows": 608000000,
+  "queries": 1000,
+  "dimensions": 18,
+  "top_k": 1,
+  "corpus_fp32_bytes": 43776000000,
+  "corpus_f32_sha256": "22f5fac28a5627324a7f16909ce80c40fb4feb32c38bbf5742aff5d8cb4c508e",
+  "queries_f32_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+  "protocol": {
+    "cold": "New worker process without a prepared document index. Prepared original probe bytes, generated/stored source file, OS libraries, SSD/driver and host already up. Linux POSIX_FADV_DONTNEED was requested only for the tested corpus prefix before EACH independent run; mincore checked how many pages remained resident. Cold duration includes first full storage read, preparation and first search to in-memory output. Excludes interpreter/process startup, integrity hashing, independent oracle, output file serialization and SQL.",
+    "warm": "One immediate next complete sweep in the same process, same inputs. All 608 billion comparisons are executed again in each arm. GPU retains the entire flat cosine index. CPU retains 18 GiB of normalized docs and rereads/re-normalizes the uncached tail as it searches. Linux page cache managed normally within each cold/warm pair.",
+    "cpu": "Single host with 31.19 GiB total RAM. Eight physical i7-10700K cores (OS CPUs 0\u20137), eight OpenMP workers plus a bounded prefetch thread on the same CPU set. One single-threaded BLAS per worker; tiled SGEMM and SIMD Top-1 reduction. FP64 row norm and FP32 normalized storage; row IDs implicit from position. Disk read-ahead overlaps CPU normalization/scoring. read_s cannot be summed with kernel_s as independent wall times.",
+    "gpu": "Quadro RTX 8000. One synchronous fresh-probe C ABI call per sweep including 1,000 host query upload, full search on raw FP32 coordinates and precomputed norms, and return of IDs/distances. Cold timer includes CUDA/bridge init, signed host ID table, input reading, validation, complete upload and index construction. No warm corpus storage reads.",
+    "statistics": "Three independent cold process timings and one immediate warm result in each. Ratios use unrounded medians. CPU set-up and storage make this a full actual machine comparison; host cannot simultaneously retain all 40.77 GiB of raw FP32 coordinates. These results are not timings of OceanSeek native SQL.",
+    "verification": "Every CPU and GPU sweep produced all 1,000 document IDs of the previous independently exhaustive tiled FP64 oracle. Distance differences checked; the GPU runner enforces identical ordered IDs across both sweeps and validates each sweep\u2019s returned scores."
+  },
+  "summary": {
+    "cpu": {
+      "cold_seconds": {
+        "median": 65.28474557,
+        "min": 64.64416008,
+        "max": 70.42072442
+      },
+      "warm_seconds": {
+        "median": 56.85530775,
+        "min": 56.41766041,
+        "max": 57.34200204
+      },
+      "cold_physical_read_gib": {
+        "median": 40.7705078125,
+        "min": 40.7705078125,
+        "max": 40.770999908447266
+      },
+      "warm_physical_read_gib": {
+        "median": 22.7705078125,
+        "min": 22.5791015625,
+        "max": 22.7705078125
+      },
+      "median_cold_plus_next_warm_seconds": 121.70240598000001
+    },
+    "gpu": {
+      "cold_seconds": {
+        "median": 73.78670419804985,
+        "min": 73.7834882659954,
+        "max": 73.94498420099262
+      },
+      "warm_seconds": {
+        "median": 22.15052771999035,
+        "min": 22.124498192977626,
+        "max": 22.176300889987033
+      },
+      "cold_physical_read_gib": {
+        "median": 40.77002716064453,
+        "min": 40.77001953125,
+        "max": 40.798980712890625
+      },
+      "warm_physical_read_gib": {
+        "median": 0.0,
+        "min": 0.0,
+        "max": 0.0
+      },
+      "median_cold_plus_next_warm_seconds": 95.95978915598243
+    },
+    "cold_speedup_cpu_over_gpu": 0.8847765499156885,
+    "warm_speedup_cpu_over_gpu": 2.5667698968042814
+  },
+  "trials": [
+    {
+      "arm": "gpu",
+      "round": 1,
+      "cold_seconds": 73.94498420099262,
+      "warm_seconds": 22.124498192977626,
+      "cache_check": {
+        "eviction_requested": true,
+        "prefix_bytes": 43776000000,
+        "page_bytes": 4096,
+        "before": {
+          "resident_pages": 1577064,
+          "total_pages": 10687500,
+          "resident_fraction": 0.14756154385964912,
+          "resident_bytes_upper": 6459654144
+        },
+        "after": {
+          "resident_pages": 12,
+          "total_pages": 10687500,
+          "resident_fraction": 1.1228070175438598e-06,
+          "resident_bytes_upper": 49152
+        }
+      },
+      "data": {
+        "cuda_and_bridge_init_ms": 299.84441300621256,
+        "allocate_ms": 1276.8991239718162,
+        "host_read_and_ids_ms": 33540.70666973712,
+        "upload_and_validation_ms": 16643.27637210954,
+        "finalize_ms": 126.19132199324667,
+        "first_search_ms": 22037.198694015387,
+        "cold_process_storage_read_bytes": 43776475136,
+        "warm_process_storage_read_bytes": [
+          0
+        ],
+        "nvml_pinned": {
+          "total": 51539607552,
+          "used": 47543943168,
+          "free": 3184656384,
+          "reserved": 811008000,
+          "process_used": 46384807936
+        },
+        "nvml_sampled": {
+          "samples": 3762,
+          "peak_used": 48140713984,
+          "peak_process_used": 46980399104,
+          "minimum_free": 2587885568
+        },
+        "returned_winner_distance_error_by_sweep": [
+          2.855074290319948e-07,
+          2.855074290319948e-07
+        ]
+      },
+      "verification": [
+        {
+          "exact_fp64_winners": 1000,
+          "out_of": 1000,
+          "max_abs_distance_error": 2.855074291430171e-07,
+          "id_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c"
+        }
+      ]
+    },
+    {
+      "arm": "cpu",
+      "round": 1,
+      "cold_seconds": 70.42072442,
+      "warm_seconds": 57.34200204,
+      "cache_check": {
+        "eviction_requested": true,
+        "prefix_bytes": 43776000000,
+        "page_bytes": 4096,
+        "before": {
+          "resident_pages": 2187624,
+          "total_pages": 10687500,
+          "resident_fraction": 0.2046899649122807,
+          "resident_bytes_upper": 8960507904
+        },
+        "after": {
+          "resident_pages": 0,
+          "total_pages": 10687500,
+          "resident_fraction": 0.0,
+          "resident_bytes_upper": 0
+        }
+      },
+      "data": {
+        "threads": 8,
+        "resident_rows": 268435456,
+        "resident_bytes": 19327352832,
+        "max_rss_kib": 18892884,
+        "phases": [
+          {
+            "seconds": 70.42072442,
+            "read_s": 36.55745568,
+            "normalize_s": 5.001796859,
+            "kernel_s": 63.60135217,
+            "wait_s": 0.214354241,
+            "read_bytes": 43776000000,
+            "system_read_bytes": 43777527808
+          },
+          {
+            "seconds": 57.34200204,
+            "read_s": 16.71989531,
+            "normalize_s": 1.818826992,
+            "kernel_s": 54.81614272,
+            "wait_s": 0.019571493,
+            "read_bytes": 24448647168,
+            "system_read_bytes": 24244125696
+          }
+        ]
+      },
+      "verification": [
+        {
+          "exact_fp64_winners": 1000,
+          "out_of": 1000,
+          "max_abs_distance_error": 2.3235267136365034e-07,
+          "id_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c"
+        },
+        {
+          "exact_fp64_winners": 1000,
+          "out_of": 1000,
+          "max_abs_distance_error": 2.3235267136365034e-07,
+          "id_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c"
+        }
+      ],
+      "external_host_monitor": {
+        "before": {
+          "MemFree": 19804823552,
+          "MemAvailable": 27783770112,
+          "Cached": 5908398080,
+          "SwapFree": 13844938752
+        },
+        "after": {
+          "MemFree": 21896552448,
+          "MemAvailable": 28417404928,
+          "Cached": 4728942592,
+          "SwapFree": 13694246912
+        },
+        "min_available_bytes": 8551723008,
+        "peak_rss_bytes": 19346878464,
+        "peak_process_swap_bytes": 0
+      }
+    },
+    {
+      "arm": "cpu",
+      "round": 2,
+      "cold_seconds": 65.28474557,
+      "warm_seconds": 56.41766041,
+      "cache_check": {
+        "eviction_requested": true,
+        "prefix_bytes": 43776000000,
+        "page_bytes": 4096,
+        "before": {
+          "resident_pages": 364128,
+          "total_pages": 10687500,
+          "resident_fraction": 0.034070456140350876,
+          "resident_bytes_upper": 1491468288
+        },
+        "after": {
+          "resident_pages": 12,
+          "total_pages": 10687500,
+          "resident_fraction": 1.1228070175438598e-06,
+          "resident_bytes_upper": 49152
+        }
+      },
+      "data": {
+        "threads": 8,
+        "resident_rows": 268435456,
+        "resident_bytes": 19327352832,
+        "max_rss_kib": 18893100,
+        "phases": [
+          {
+            "seconds": 65.28474557,
+            "read_s": 34.43941029,
+            "normalize_s": 4.082356036,
+            "kernel_s": 59.60684214,
+            "wait_s": 0.059882149,
+            "read_bytes": 43776000000,
+            "system_read_bytes": 43776999424
+          },
+          {
+            "seconds": 56.41766041,
+            "read_s": 16.16505223,
+            "normalize_s": 1.620694738,
+            "kernel_s": 54.12874235,
+            "wait_s": 0.012719439,
+            "read_bytes": 24448647168,
+            "system_read_bytes": 24449646592
+          }
+        ]
+      },
+      "verification": [
+        {
+          "exact_fp64_winners": 1000,
+          "out_of": 1000,
+          "max_abs_distance_error": 2.3235267136365034e-07,
+          "id_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c"
+        },
+        {
+          "exact_fp64_winners": 1000,
+          "out_of": 1000,
+          "max_abs_distance_error": 2.3235267136365034e-07,
+          "id_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c"
+        }
+      ],
+      "external_host_monitor": {
+        "before": {
+          "MemFree": 23344361472,
+          "MemAvailable": 28373479424,
+          "Cached": 3237900288,
+          "SwapFree": 13694246912
+        },
+        "after": {
+          "MemFree": 21047218176,
+          "MemAvailable": 28550025216,
+          "Cached": 5773852672,
+          "SwapFree": 13658509312
+        },
+        "min_available_bytes": 9104818176,
+        "peak_rss_bytes": 19346980864,
+        "peak_process_swap_bytes": 0
+      }
+    },
+    {
+      "arm": "gpu",
+      "round": 2,
+      "cold_seconds": 73.78670419804985,
+      "warm_seconds": 22.15052771999035,
+      "cache_check": {
+        "eviction_requested": true,
+        "prefix_bytes": 43776000000,
+        "page_bytes": 4096,
+        "before": {
+          "resident_pages": 660364,
+          "total_pages": 10687500,
+          "resident_fraction": 0.061788444444444444,
+          "resident_bytes_upper": 2704850944
+        },
+        "after": {
+          "resident_pages": 0,
+          "total_pages": 10687500,
+          "resident_fraction": 0.0,
+          "resident_bytes_upper": 0
+        }
+      },
+      "data": {
+        "cuda_and_bridge_init_ms": 376.8444640445523,
+        "allocate_ms": 1284.7878100001253,
+        "host_read_and_ids_ms": 33273.28098699218,
+        "upload_and_validation_ms": 16630.012915527914,
+        "finalize_ms": 127.84436997026205,
+        "first_search_ms": 22073.366600030567,
+        "cold_process_storage_read_bytes": 43807571968,
+        "warm_process_storage_read_bytes": [
+          0
+        ],
+        "nvml_pinned": {
+          "total": 51539607552,
+          "used": 47541649408,
+          "free": 3186950144,
+          "reserved": 811008000,
+          "process_used": 46384807936
+        },
+        "nvml_sampled": {
+          "samples": 3759,
+          "peak_used": 48137830400,
+          "peak_process_used": 46980399104,
+          "minimum_free": 2590769152
+        },
+        "returned_winner_distance_error_by_sweep": [
+          2.855074290319948e-07,
+          2.855074290319948e-07
+        ]
+      },
+      "verification": [
+        {
+          "exact_fp64_winners": 1000,
+          "out_of": 1000,
+          "max_abs_distance_error": 2.855074291430171e-07,
+          "id_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c"
+        }
+      ],
+      "external_host_monitor": {
+        "before": {
+          "MemFree": 23677730816,
+          "MemAvailable": 28475711488,
+          "Cached": 3069071360,
+          "SwapFree": 13658509312
+        },
+        "after": {
+          "MemFree": 14229102592,
+          "MemAvailable": 28398981120,
+          "Cached": 12440145920,
+          "SwapFree": 13658636288
+        },
+        "min_available_bytes": 23240556544,
+        "peak_rss_bytes": 5373587456,
+        "peak_process_swap_bytes": 0
+      }
+    },
+    {
+      "arm": "gpu",
+      "round": 3,
+      "cold_seconds": 73.7834882659954,
+      "warm_seconds": 22.176300889987033,
+      "cache_check": {
+        "eviction_requested": true,
+        "prefix_bytes": 43776000000,
+        "page_bytes": 4096,
+        "before": {
+          "resident_pages": 2278358,
+          "total_pages": 10687500,
+          "resident_fraction": 0.21317969590643274,
+          "resident_bytes_upper": 9332154368
+        },
+        "after": {
+          "resident_pages": 0,
+          "total_pages": 10687500,
+          "resident_fraction": 0.0,
+          "resident_bytes_upper": 0
+        }
+      },
+      "data": {
+        "cuda_and_bridge_init_ms": 220.78119998332113,
+        "allocate_ms": 1299.747610988561,
+        "host_read_and_ids_ms": 33304.53126633074,
+        "upload_and_validation_ms": 16668.418015062343,
+        "finalize_ms": 126.13233603769913,
+        "first_search_ms": 22143.769524001982,
+        "cold_process_storage_read_bytes": 43776483328,
+        "warm_process_storage_read_bytes": [
+          0
+        ],
+        "nvml_pinned": {
+          "total": 51539607552,
+          "used": 47541780480,
+          "free": 3186819072,
+          "reserved": 811008000,
+          "process_used": 46384807936
+        },
+        "nvml_sampled": {
+          "samples": 3762,
+          "peak_used": 48137961472,
+          "peak_process_used": 46980399104,
+          "minimum_free": 2590638080
+        },
+        "returned_winner_distance_error_by_sweep": [
+          2.855074290319948e-07,
+          2.855074290319948e-07
+        ]
+      },
+      "verification": [
+        {
+          "exact_fp64_winners": 1000,
+          "out_of": 1000,
+          "max_abs_distance_error": 2.855074291430171e-07,
+          "id_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c"
+        }
+      ],
+      "external_host_monitor": {
+        "before": {
+          "MemFree": 23534055424,
+          "MemAvailable": 28371886080,
+          "Cached": 3108130816,
+          "SwapFree": 13658636288
+        },
+        "after": {
+          "MemFree": 13441261568,
+          "MemAvailable": 28413149184,
+          "Cached": 13241987072,
+          "SwapFree": 13658869760
+        },
+        "min_available_bytes": 23204745216,
+        "peak_rss_bytes": 5373272064,
+        "peak_process_swap_bytes": 0
+      }
+    },
+    {
+      "arm": "cpu",
+      "round": 3,
+      "cold_seconds": 64.64416008,
+      "warm_seconds": 56.85530775,
+      "cache_check": {
+        "eviction_requested": true,
+        "prefix_bytes": 43776000000,
+        "page_bytes": 4096,
+        "before": {
+          "resident_pages": 2474189,
+          "total_pages": 10687500,
+          "resident_fraction": 0.23150306432748538,
+          "resident_bytes_upper": 10134278144
+        },
+        "after": {
+          "resident_pages": 12,
+          "total_pages": 10687500,
+          "resident_fraction": 1.1228070175438598e-06,
+          "resident_bytes_upper": 49152
+        }
+      },
+      "data": {
+        "threads": 8,
+        "resident_rows": 268435456,
+        "resident_bytes": 19327352832,
+        "max_rss_kib": 18893176,
+        "phases": [
+          {
+            "seconds": 64.64416008,
+            "read_s": 34.04232081,
+            "normalize_s": 3.935560305,
+            "kernel_s": 59.11192751,
+            "wait_s": 0.101975128,
+            "read_bytes": 43776000000,
+            "system_read_bytes": 43776999424
+          },
+          {
+            "seconds": 56.85530775,
+            "read_s": 16.49204005,
+            "normalize_s": 1.725100919,
+            "kernel_s": 54.45696972,
+            "wait_s": 0.011348686,
+            "read_bytes": 24448647168,
+            "system_read_bytes": 24449646592
+          }
+        ]
+      },
+      "verification": [
+        {
+          "exact_fp64_winners": 1000,
+          "out_of": 1000,
+          "max_abs_distance_error": 2.3235267136365034e-07,
+          "id_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c"
+        },
+        {
+          "exact_fp64_winners": 1000,
+          "out_of": 1000,
+          "max_abs_distance_error": 2.3235267136365034e-07,
+          "id_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c"
+        }
+      ],
+      "external_host_monitor": {
+        "before": {
+          "MemFree": 23528058880,
+          "MemAvailable": 28366503936,
+          "Cached": 3108241408,
+          "SwapFree": 13658869760
+        },
+        "after": {
+          "MemFree": 20458172416,
+          "MemAvailable": 28517773312,
+          "Cached": 6328557568,
+          "SwapFree": 13661609984
+        },
+        "min_available_bytes": 9123958784,
+        "peak_rss_bytes": 19347025920,
+        "peak_process_swap_bytes": 0
+      }
+    }
+  ],
+  "separate_prefix_integrity_check": {
+    "prefix_bytes": 43776000000,
+    "sha256": "22f5fac28a5627324a7f16909ce80c40fb4feb32c38bbf5742aff5d8cb4c508e",
+    "matches_prior_uploaded_and_oracle_streams": true,
+    "done_outside_all_timed_sweeps": true
+  },
+  "cpu_openblas": "OpenBLAS 0.3.34 DYNAMIC_ARCH NO_AFFINITY Haswell MAX_THREADS=128",
+  "cpu_compiler": "13.3.0"
+}

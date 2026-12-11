@@ -101,6 +101,39 @@ python upstream_native_scale.py "${common[@]}" --corpus "$WORK/docs.f32" --queri
   --rows 1000000 --load-method local --gpu-runs 7
 ```
 
+### Cold and warm CPU/GPU comparison at 608 million documents
+
+This capacity test uses the same stored FP32 prefix and original 1,000 queries for both backends. One sweep scores all 608 billion pairs and returns all 1,000 nearest-neighbor IDs and scores. The CPU comparator is a new exhaustive host implementation using blocked OpenBLAS SGEMM and AVX2 Top-1 on all eight physical i7-10700K cores. The GPU comparator uses the integration's resident C ABI with the actual Sirius exact search. Neither full-size timing goes through the OceanSeek SQL planner or its storage engine.
+
+| Full sweep, seconds | Optimized 8-core CPU, median (range) | RTX 8000 GPU bridge, median (range) | Lower median latency |
+| --- | ---: | ---: | --- |
+| Cold first request | **65.28** (64.64–70.42) | **73.79** (73.78–73.94) | CPU, **1.13×** |
+| Immediately following warm request | **56.86** (56.42–57.34) | **22.15** (22.12–22.18) | GPU, **2.57×** |
+
+Both arms read about 40.77 GiB from storage on their cold sweeps. The CPU overlapped reading with scoring. The GPU bridge spent a median 33.30 s reading documents and creating IDs, 16.64 s validating/uploading, and 22.07 s on its first join, plus initialization and index finalization. On the warm sweeps the CPU's median storage read was 22.77 GiB and the GPU's was zero. Filesystem cache residency before each fresh process was at most 12 out of 10,687,500 document pages. All cold and warm sweeps agreed on all 1,000 FP64 reference IDs. [Raw samples, verification and cache counters](upstream-vram-cpu-gpu-results.json)
+
+For each **cold** sample we started a new worker process with query vectors prepared and no document index. We evicted only the tested prefix of the corpus file with Linux `POSIX_FADV_DONTNEED`, then checked its residency with `mincore`. The host, filesystem metadata, system libraries and GPU driver stayed up. Cold GPU wall time includes CUDA/bridge initialization, allocation, reading/validating/uploading the corpus, building the cosine norms, and the first search through result return. The CPU reads and normalizes documents as it searches, overlapping I/O and arithmetic. The **warm** sample is the very next full sweep in the same process, with ordinary file-cache behavior. Input generation, independent validation, hashing and output-file serialization are outside these timers.
+
+The CPU retains 18 GiB of normalized document vectors (268,435,456 rows) in 31 GiB host RAM. It streams and normalizes the remaining 22.77 GiB during each warm request. The GPU retains all 43.03 GiB of coordinates and norms in VRAM. CPU background read time overlaps its scoring time; adding those phase times would overstate wall time.
+
+To reproduce, generate the fixture, build the capacity bridge and FP64 oracle as above. Build the host comparator against the same LP64 OpenBLAS installation. The arguments after the query file are document count, number of additional warm sweeps, host cache size in MiB, number of worker threads and output file. Use eight distinct physical cores; CPU IDs 0–7 were the physical cores on this machine.
+
+```sh
+g++ -std=c++17 -O3 -march=native -fopenmp upstream_scale_cpu.cpp \
+  -L"$P/lib" -Wl,-rpath,"$P/lib" -l:libopenblas.so.0 -o "$WORK/cpu_bench"
+
+# Repeat with a new output file per process, alternating which backend goes first.
+python upstream_scale_file_cache.py "$WORK/docs.f32" --rows 608000000 --evict
+taskset -c 0-7 env OMP_PROC_BIND=true OMP_PLACES=cores OPENBLAS_NUM_THREADS=1 \
+  "$WORK/cpu_bench" "$WORK/docs.f32" "$WORK/q.f32" 608000000 1 18432 8 "$WORK/cpu-trial.json"
+python upstream_scale_file_cache.py "$WORK/docs.f32" --rows 608000000 --evict
+python resident_vram_scale.py --documents "$WORK/docs.f32" --queries "$WORK/q.f32" \
+  --library "$WORK/libsirius_capacity.so" --rows 608000000 --runs 1 --measure-cold \
+  --keep-free-mib 2048 --workspace-mib 640 --output "$WORK/gpu-trial.json"
+```
+
+After timing, run `upstream_scale_verify.py` against the FP64 oracle TSV using `--strict-ids` and either `--cpu-sweeps "$WORK/cpu-trial.json"` or `--bridge "$WORK/gpu-trial.json"`. The workload fits in GPU memory on this host. The timings do not establish a 608M-row native SQL or indexed-CPU speedup; the native OceanSeek SQL controls above were measured at smaller document counts.
+
 ## Measured OceanSeek and direct Sirius SQL latency
 
 On one Quadro RTX 8000, OceanSeek returned all 640 neighbors for a newly arrived 64-probe batch in **2.13 ms median** on the primary fixture and **2.18 ms** on the held-out fixture. These times include packing the new FP32 vectors, sending the SQL request, exact cosine search of 32,768 × 768 vectors, fetching the result and decoding it. Both medians beat the historical **2.27 ms** direct Sirius SQL median with probes already in VRAM and the **2.73 ms** acceptance ceiling. Fresh-client p95 was **2.96 ms** and **3.92 ms**, respectively.

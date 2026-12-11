@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: Apache-2.0
+// Exact batched FP32 cosine Top-1 on the upstream 18-D fixture.
+// A bounded CPU comparison of the search algorithm (outside the SQL engine).
+#include <fcntl.h>
+#include <immintrin.h>
+#include <omp.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+// The binary CUDA environment supplies the LP64 OpenBLAS runtime without its development header.
+extern "C" void openblas_set_num_threads(int);
+extern "C" void cblas_sgemm(int, int, int, int, int, int, float, const float*, int, const float*,
+                            int, float, float*, int);
+
+namespace {
+using Clock = std::chrono::steady_clock;
+constexpr int dim = 18;
+constexpr int nq = 1000;
+constexpr int doc_tile = 512;
+constexpr int query_tile = 64;
+constexpr int io_rows = 65536;
+constexpr size_t row_bytes = dim * sizeof(float);
+constexpr int row_major = 101, no_trans = 111, trans = 112;
+double elapsed(Clock::time_point begin) {
+  return std::chrono::duration<double>(Clock::now() - begin).count();
+}
+
+struct File {
+  int fd;
+  File(const File&) = delete;
+  File& operator=(const File&) = delete;
+  explicit File(const char* name) : fd(open(name, O_RDONLY | O_CLOEXEC)) {
+    if (fd < 0) throw std::runtime_error(std::string(name) + ": " + strerror(errno));
+  }
+  ~File() { close(fd); }
+  uint64_t size() const {
+    struct stat st {};
+    if (fstat(fd, &st) < 0) throw std::runtime_error("fstat failed");
+    return st.st_size;
+  }
+  void read(float* dst, int64_t row, size_t count) const {
+    size_t n = count * row_bytes;
+    auto p = reinterpret_cast<char*>(dst);
+    off_t off = row * row_bytes;
+    while (n) {
+      ssize_t k = pread(fd, p, n, off);
+      if (k < 0 && errno == EINTR) continue;
+      if (k <= 0) throw std::runtime_error("incomplete corpus read");
+      p += k;
+      off += k;
+      n -= k;
+    }
+  }
+};
+
+struct Mapping {
+  Mapping(const Mapping&) = delete;
+  Mapping& operator=(const Mapping&) = delete;
+  float* ptr = nullptr;
+  size_t bytes;
+  explicit Mapping(size_t n) : bytes(n) {
+    if (bytes) {
+      void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (p == MAP_FAILED) throw std::runtime_error("host prefix allocation failed");
+      ptr = static_cast<float*>(p);
+    }
+  }
+  ~Mapping() {
+    if (ptr) munmap(ptr, bytes);
+  }
+};
+
+void unit(float* row) {
+  double norm2 = 0;
+  for (int j = 0; j < dim; ++j) norm2 += static_cast<double>(row[j]) * row[j];
+  const double scale = 1.0 / std::sqrt(norm2);
+  for (int j = 0; j < dim; ++j) row[j] = static_cast<float>(row[j] * scale);
+}
+
+struct Winners {
+  std::array<float, nq> score;
+  std::array<int64_t, nq> id;
+  Winners() {
+    score.fill(-std::numeric_limits<float>::infinity());
+    id.fill(std::numeric_limits<int64_t>::max());
+  }
+  void add(int q, float s, int64_t doc) {
+    if (s > score[q] || (s == score[q] && doc < id[q])) {
+      score[q] = s;
+      id[q] = doc;
+    }
+  }
+};
+struct Worker {
+  Winners best;
+  std::vector<float> scores = std::vector<float>(doc_tile * query_tile);
+};
+
+void update(const float* s, int count, int q, int64_t first, Winners& best) {
+  // Most tiles cannot beat the accumulated winner. Reduce in SIMD and locate
+  // the first maximizing document only for a tile that may improve the result.
+  __m256 m = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+  int j = 0;
+  for (; j + 8 <= count; j += 8) m = _mm256_max_ps(m, _mm256_loadu_ps(s + j));
+  alignas(32) float lanes[8];
+  _mm256_store_ps(lanes, m);
+  float value = *std::max_element(lanes, lanes + 8);
+  for (; j < count; ++j) value = std::max(value, s[j]);
+  if (value >= best.score[q]) {
+    const float* where = std::find(s, s + count, value);
+    if (where != s + count) best.add(q, value, first + (where - s) + 1);
+  }
+}
+
+void search(const float* docs, int count, int64_t first, const float* probes,
+            std::vector<Worker>& workers) {
+#pragma omp parallel for schedule(static)
+  for (int base = 0; base < count; base += doc_tile) {
+    Worker& w = workers[omp_get_thread_num()];
+    int n = std::min(doc_tile, count - base);
+    for (int q = 0; q < nq; q += query_tile) {
+      int nqt = std::min(nq - q, query_tile);
+      cblas_sgemm(row_major, no_trans, trans, nqt, n, dim, 1.f, probes + q * dim, dim,
+                  docs + base * dim, dim, 0.f, w.scores.data(), n);
+      for (int k = 0; k < nqt; ++k) update(w.scores.data() + k * n, n, q + k, first + base, w.best);
+    }
+  }
+}
+
+uint64_t read_metric(const char* file, const char* key) {
+  std::ifstream input(file);
+  for (std::string line; std::getline(input, line);) {
+    std::istringstream fields(line);
+    std::string name;
+    uint64_t value;
+    if (fields >> name >> value && name == key) return value;
+  }
+  throw std::runtime_error(std::string("missing ") + key + " in " + file);
+}
+
+// Reuse two small tail buffers. During a cold sweep, the reader puts resident
+// rows directly into their long-lived mapping. Following sweeps can scan those
+// rows from RAM while the first tail block is fetched in the background.
+class ReadAhead {
+  struct Slot {
+    std::vector<float> tail = std::vector<float>(io_rows * dim);
+    bool ready = false;
+  };
+  std::array<Slot, 2> slots_;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  bool stopped_ = false;
+  std::exception_ptr error_;
+  std::thread thread_;
+
+ public:
+  double read_seconds = 0;
+  ReadAhead(const File& file, int64_t first, int64_t rows, float* cache, int64_t cache_rows) {
+    thread_ = std::thread([this, &file, first, rows, cache, cache_rows] {
+      try {
+        unsigned step = 0;
+        for (int64_t at = first; at < rows; at += io_rows, ++step) {
+          Slot& s = slots_[step % slots_.size()];
+          {
+            std::unique_lock guard(mutex_);
+            changed_.wait(guard, [&] { return stopped_ || !s.ready; });
+            if (stopped_) return;
+          }
+          const int n = static_cast<int>(std::min<int64_t>(rows - at, io_rows));
+          float* target = at < cache_rows ? cache + at * dim : s.tail.data();
+          auto start = Clock::now();
+          file.read(target, at, n);
+          read_seconds += elapsed(start);
+          {
+            std::lock_guard guard(mutex_);
+            s.ready = true;
+          }
+          changed_.notify_all();
+        }
+      } catch (...) {
+        {
+          std::lock_guard guard(mutex_);
+          error_ = std::current_exception();
+        }
+        changed_.notify_all();
+      }
+    });
+  }
+  float* get(unsigned step) {
+    Slot& s = slots_[step % slots_.size()];
+    std::unique_lock guard(mutex_);
+    changed_.wait(guard, [&] { return s.ready || error_; });
+    if (error_) std::rethrow_exception(error_);
+    return s.tail.data();
+  }
+  void release(unsigned step) {
+    {
+      std::lock_guard guard(mutex_);
+      slots_[step % slots_.size()].ready = false;
+    }
+    changed_.notify_all();
+  }
+  ~ReadAhead() {
+    {
+      std::lock_guard guard(mutex_);
+      stopped_ = true;
+    }
+    changed_.notify_all();
+    thread_.join();
+  }
+};
+
+struct Trial {
+  double seconds, read_s, wait_s, normalize_s, kernel_s;
+  uint64_t read_bytes, system_read_bytes;
+  Winners best;
+};
+void print_array(std::ostream& out, const Winners& w, bool ids) {
+  out << '[';
+  for (int q = 0; q < nq; ++q) {
+    if (q) out << ',';
+    if (ids)
+      out << w.id[q];
+    else
+      out << std::clamp(1.f - w.score[q], 0.f, 2.f);
+  }
+  out << ']';
+}
+
+int run(int argc, char** argv) {
+  if (argc != 8)
+    throw std::invalid_argument(
+        "usage: cpu DOCS.f32 QUERIES.f32 ROWS WARM_RUNS CACHE_MIB THREADS OUT.json");
+  int64_t rows = std::stoll(argv[3]), warm = std::stoi(argv[4]), cache_mib = std::stoll(argv[5]);
+  int threads = std::stoi(argv[6]);
+  if (rows <= 0 || rows > INT32_MAX || warm < 0 || cache_mib < 0 || cache_mib > 65536 ||
+      threads < 1 || threads > 64)
+    throw std::invalid_argument("invalid shape, sample count, cache budget or thread count");
+  File fd(argv[1]), qfd(argv[2]);
+  if (fd.size() < rows * row_bytes || qfd.size() != nq * row_bytes)
+    throw std::runtime_error("invalid fixture sizes");
+  if (posix_fadvise(fd.fd, 0, rows * row_bytes, POSIX_FADV_SEQUENTIAL))
+    throw std::runtime_error("fadvise failed");
+  std::vector<float> probes(nq * dim);
+  qfd.read(probes.data(), 0, nq);  // The same 72,000 bytes as the prepared GPU probe matrix.
+  const auto cold_start = Clock::now();
+  openblas_set_num_threads(1);
+  omp_set_dynamic(0);
+  omp_set_num_threads(threads);
+  int64_t cache_rows = std::min(rows, static_cast<int64_t>((cache_mib * 1024 * 1024) / row_bytes));
+  if (cache_rows < rows) cache_rows = cache_rows / io_rows * io_rows;
+  const uint64_t cache_bytes = cache_rows * row_bytes;
+  const uint64_t available = read_metric("/proc/meminfo", "MemAvailable:") * 1024;
+  if (cache_bytes && (cache_bytes > available || available - cache_bytes < (uint64_t{3} << 30)))
+    throw std::runtime_error("insufficient available RAM for the chosen prefix and 3 GiB reserve");
+  Mapping cache(cache_bytes);
+  const auto raw_probes = probes;
+  std::vector<Worker> workers(threads);
+  std::vector<Trial> trials;
+  trials.reserve(warm + 1);
+  for (int trial = 0; trial <= warm; ++trial) {
+    const auto start = (trial == 0 ? cold_start : Clock::now());
+    const uint64_t io_before = read_metric("/proc/self/io", "read_bytes:");
+    probes = raw_probes;
+    for (int i = 0; i < nq; ++i) unit(probes.data() + i * dim);
+    for (auto& w : workers) w.best = Winners{};
+    double read_s = 0, wait_s = 0, norm_s = 0, compute_s = 0;
+    const int64_t first_disk = trial == 0 ? 0 : cache_rows;
+    const uint64_t rb = (rows - first_disk) * row_bytes;
+    {
+      ReadAhead reader(fd, first_disk, rows, cache.ptr, cache_rows);
+      unsigned step = 0;
+      for (int64_t base = 0; base < rows; base += io_rows) {
+        const int n = static_cast<int>(std::min<int64_t>(io_rows, rows - base));
+        float* data = nullptr;
+        if (base >= first_disk) {
+          auto t = Clock::now();
+          float* tail = reader.get(step);
+          wait_s += elapsed(t);
+          data = (base < cache_rows ? cache.ptr + base * dim : tail);
+          t = Clock::now();
+#pragma omp parallel for schedule(static)
+          for (int i = 0; i < n; ++i) unit(data + i * dim);
+          norm_s += elapsed(t);
+        } else {
+          data = cache.ptr + base * dim;
+        }
+        auto t = Clock::now();
+        search(data, n, base, probes.data(), workers);
+        compute_s += elapsed(t);
+        if (base >= first_disk) reader.release(step++);
+      }
+      // The final publish/get mutex pair makes all reader updates visible here.
+      read_s = reader.read_seconds;
+    }
+    Winners best;
+    for (const auto& w : workers)
+      for (int q = 0; q < nq; ++q) best.add(q, w.best.score[q], w.best.id[q]);
+    for (int q = 0; q < nq; ++q)
+      if (best.id[q] < 1 || best.id[q] > rows || !std::isfinite(best.score[q]))
+        throw std::runtime_error("invalid CPU winner");
+    const double seconds = elapsed(start);
+    const uint64_t system_read = read_metric("/proc/self/io", "read_bytes:") - io_before;
+    trials.push_back({seconds, read_s, wait_s, norm_s, compute_s, rb, system_read, best});
+    std::cerr << "sweep=" << trial << " seconds=" << seconds << " read=" << read_s
+              << " norm=" << norm_s << " compute=" << compute_s << " wait=" << wait_s
+              << " physical_io=" << system_read << std::endl;
+  }
+  std::ofstream out(argv[7]);
+  out.exceptions(std::ios::failbit | std::ios::badbit);
+  out << std::setprecision(10) << "{\"rows\":" << rows << ",\"queries\":" << nq
+      << ",\"dimensions\":" << dim << ",\"threads\":" << threads
+      << ",\"resident_rows\":" << cache_rows << ",\"resident_bytes\":" << cache_rows * row_bytes
+      << ",\"sweeps\":[";
+  for (size_t i = 0; i < trials.size(); ++i) {
+    if (i) out << ',';
+    const auto& v = trials[i];
+    out << "{\"seconds\":" << v.seconds << ",\"read_s\":" << v.read_s
+        << ",\"normalize_s\":" << v.normalize_s << ",\"kernel_s\":" << v.kernel_s
+        << ",\"wait_s\":" << v.wait_s << ",\"read_bytes\":" << v.read_bytes
+        << ",\"system_read_bytes\":" << v.system_read_bytes << ",\"ids\":";
+    print_array(out, v.best, true);
+    out << ",\"distances\":";
+    print_array(out, v.best, false);
+    out << '}';
+  }
+  struct rusage ru {};
+  getrusage(RUSAGE_SELF, &ru);
+  out << "],\"max_rss_kib\":" << ru.ru_maxrss << "}\n";
+  return 0;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  try {
+    return run(argc, argv);
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

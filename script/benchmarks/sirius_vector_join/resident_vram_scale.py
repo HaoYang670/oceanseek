@@ -4,6 +4,8 @@ The two inputs are row-major little-endian FP32, with 18 coordinates per row.
 Document IDs are 1-based, probe IDs are 0-based. Each timed call submits the
 same 1,000 upstream probes together and returns 1,000 Top-1 IDs and distances.
 SQL ingestion/dispatch and a full-corpus correctness oracle are separate.
+--measure-cold must be run in a fresh process; it starts before loading CUDA
+and the bridge and includes reading/uploading the corpus and the first result.
 """
 
 import argparse
@@ -108,6 +110,14 @@ class Monitor:
             raise self.error
 
 
+def storage_read_bytes():
+    """Linux kernel storage read accounting for this process, including read-ahead."""
+    for line in Path('/proc/self/io').read_text().splitlines():
+        if line.startswith('read_bytes:'):
+            return int(line.split()[1])
+    raise RuntimeError('Missing Linux /proc/self/io read_bytes')
+
+
 def run(args):
     queries = np.fromfile(args.queries, dtype='<f4').reshape(PROBES, DIMS)
     query_ids = np.arange(PROBES, dtype='<i8')
@@ -123,6 +133,10 @@ def run(args):
         if available_kib * 1024 < args.rows * 8 + args.chunk_rows * DIMS * 4 + 2 * 1024 * MIB:
             raise ValueError('Insufficient host memory for document IDs, upload buffer and 2 GiB reserve')
 
+    # Input files and a prepared host probe matrix are the common starting
+    # point. No CUDA/NVML calls or dynamic bridge load precede this timestamp.
+    cold_io_start = storage_read_bytes() if args.measure_cold else 0
+    cold_start = perf_counter()
     monitor = Monitor()
     digest = hashlib.sha256() if args.hash_documents else None
     with monitor:
@@ -136,6 +150,7 @@ def run(args):
             raise ValueError(f'{args.rows} documents exceed available budget; at most '
                              f'{max(0, available-guard)//DEVICE_BYTES_PER_ROW} at the selected margin')
 
+        cold_init_ms = (perf_counter() - cold_start) * 1000
         start = perf_counter()
         with bridge.handle(args.rows, DIMS) as corpus, args.documents.open('rb') as source:
             create_ms = (perf_counter() - start) * 1000
@@ -167,30 +182,60 @@ def run(args):
                 raise ValueError('Remaining device memory after finalize fell below workspace and free margin')
             print(f'All {args.rows:,} documents resident, {pinned["free"]/MIB:.0f} MiB free before search', flush=True)
             elapsed, previous_ids = [], None
+            warm_reads = []
+            distance_checks = []
+            cold_metrics = {}
+            for trial in range(args.runs + 1):
+                if monitor.read()['free'] < guard:
+                    raise ValueError('Another GPU allocation consumed the search margin')
+                if args.measure_cold and trial > 0:
+                    warm_io_start = storage_read_bytes()
+                start = perf_counter()
+                qids, hits, distances = bridge.search_host(corpus, query_ids, queries, 1, 1)
+                finish = perf_counter()
+                elapsed.append((finish - start) * 1000)
+                if args.measure_cold:
+                    if trial == 0:
+                        cold_metrics = dict(
+                            cold_first_request_ms=(finish - cold_start) * 1000,
+                            cuda_and_bridge_init_ms=cold_init_ms,
+                            cold_process_storage_read_bytes=storage_read_bytes() - cold_io_start,
+                            cold_timing='Fresh process, host queries ready: CUDA/bridge initialization, ID allocation, '
+                                        'corpus read, validation, upload and index construction, first full GPU join '
+                                        'through the synchronous return of all 1,000 IDs and distances. '
+                                        'Excludes preparing inputs, integrity hashing and the correctness oracle.')
+                    else:
+                        warm_reads.append(storage_read_bytes() - warm_io_start)
+                print(f'Full search {len(elapsed)}: {elapsed[-1]:.3f} ms', flush=True)
+                np.testing.assert_array_equal(qids, query_ids)
+                winners = hits[:, 0]
+                if np.any(winners < 1) or np.any(winners > args.rows):
+                    raise ValueError('Out-of-range returned document ID')
+                if previous_ids is not None:
+                    np.testing.assert_array_equal(winners, previous_ids)
+                previous_ids = winners.copy()
+                if args.measure_cold:
+                    distance_checks.append(distances[:, 0].copy())
+            if args.measure_cold:
+                cold_metrics['warm_process_storage_read_bytes'] = warm_reads
             with args.documents.open('rb') as f:
                 mapped = np.memmap(f, mode='r', dtype='<f4', shape=(args.rows, DIMS))
-                for _ in range(args.runs+1):
-                    if monitor.read()['free'] < guard:
-                        raise ValueError('Another GPU allocation consumed the search margin')
-                    start = perf_counter()
-                    qids, hits, distances = bridge.search_host(corpus, query_ids, queries, 1, 1)
-                    elapsed.append((perf_counter() - start) * 1000)
-                    print(f'Full search {len(elapsed)}: {elapsed[-1]:.3f} ms', flush=True)
-                    np.testing.assert_array_equal(qids, query_ids)
-                    winners = hits[:, 0]
-                    if np.any(winners < 1) or np.any(winners > args.rows):
-                        raise ValueError('Out-of-range returned document ID')
-                    if previous_ids is not None:
-                        np.testing.assert_array_equal(winners, previous_ids)
-                    previous_ids = winners.copy()
                 docs64 = mapped[winners-1].astype(np.float64)
                 del mapped
             q64 = queries.astype(np.float64)
             exact = 1.0 - np.sum(docs64*q64, axis=1) / (
                 np.linalg.norm(docs64, axis=1)*np.linalg.norm(q64, axis=1))
             np.testing.assert_allclose(distances[:, 0], exact, atol=2e-5, rtol=0)
+            if args.measure_cold:
+                cold_metrics['returned_winner_distance_error_by_sweep'] = []
+                for values in distance_checks:
+                    np.testing.assert_allclose(values, exact, atol=2e-5, rtol=0)
+                    cold_metrics['returned_winner_distance_error_by_sweep'].append(
+                        float(np.max(np.abs(values - exact))))
         released = monitor.read()
-    return dict(scope='One fresh-probe resident C ABI call, k=1; GPU coordinates and norms already resident',
+    scope = ('Process-cold resident C ABI request including corpus preparation, followed by resident warm sweeps'
+             if args.measure_cold else 'One fresh-probe resident C ABI call, k=1; GPU coordinates and norms already resident')
+    return dict(**cold_metrics, scope=scope,
                 rows=args.rows, probes=PROBES, dimensions=DIMS, k=1, doc_id_first=1, doc_id_last=args.rows,
                 queries_sha256=hashlib.sha256(queries).hexdigest(), comparisons=args.rows*PROBES,
                 corpus_sha256=digest.hexdigest() if digest is not None else None,
@@ -214,7 +259,10 @@ if __name__ == '__main__':
     p.add_argument('--rows', type=int, required=True)
     p.add_argument('--chunk-rows', type=int, default=262144)
     p.add_argument('--runs', type=int, default=3)
-    p.add_argument('--hash-documents', action='store_true', help='Hash the actual FP32 prefix during upload')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--hash-documents', action='store_true', help='Hash the actual FP32 prefix during upload')
+    mode.add_argument('--measure-cold', action='store_true',
+                      help='Time the first entire request in a fresh process, including CUDA and corpus loading')
     p.add_argument('--keep-free-mib', type=int, default=1536)
     p.add_argument('--workspace-mib', type=int, default=768)
     args = p.parse_args()
