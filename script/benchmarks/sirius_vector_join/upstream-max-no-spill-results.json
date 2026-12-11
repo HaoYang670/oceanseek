@@ -1,0 +1,1063 @@
+{
+  "environment": {
+    "cpu": "Intel Core i7-10700K",
+    "gpu": "Quadro RTX 8000, 49152 MiB, SM 7.5",
+    "driver": "580.196.07",
+    "sirius_revision": "946eb4093b19b542d67366152732fb690fe74de1",
+    "cuda_toolkit": "12.9",
+    "native_observer": "5.7.25-OceanSeek-v4.6.3.1",
+    "installed_sql_bridge_sha256": "1caa715685325610d0c6244f2a636b6a078172e28dd81bc78ffdd8dccee51ac8",
+    "isolated_capacity_bridge_sha256": "8a083d01afa132cb4b6a92f96e687112a6fecf0997f5de4d983f0c273322aebf",
+    "system_ram_bytes": 33488539648,
+    "cpu_physical_cores": 8,
+    "cpu_logical_processors": 16,
+    "native_tenant_cpu_units": 4,
+    "native_tenant_memory_gib": 4,
+    "word_size_bits": 64
+  },
+  "workload": {
+    "upstream_commit": "55843803438a7d4fbf7a77fd038aab21ac2c3b4c",
+    "upstream_case": "TestVectorIndexFreeze.with_base, initial static 1,000-query loop",
+    "scaling": "Documents extend the upstream seeded sequence; the first 1,000 documents and all original probes are retained.",
+    "query_seed": 1804289383,
+    "corpus_seed": 4294967295,
+    "dims": 18,
+    "probes": 1000,
+    "k": 1,
+    "metric": "cosine",
+    "stored_coordinates": "little-endian FP32, one-based document IDs",
+    "query_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+    "prefixes": {
+      "1000": {
+        "bytes": 72000,
+        "sha256": "73ffefc3a41bdf5df20a59814f0884faa351ad70321ffd9889316cdeedc28dcb"
+      },
+      "6391320": {
+        "bytes": 460175040,
+        "sha256": "9c32514f0f6688ef077d38af4cc8cfec6f9c4a0e3235518a6aa9f157918f95a2"
+      },
+      "331000000": {
+        "bytes": 23832000000,
+        "sha256": "2939ede9ca96d7bbf65fadeb1f2d4d93851b6c42e89e61420b561d014ae744c5"
+      }
+    },
+    "verification": "independent streamed exhaustive FP64 reference on the entire prefix"
+  },
+  "measurement_protocol": {
+    "large_scale": "Largest tested prefix for a joint CPU RAM/GPU VRAM comparison at a nominal 4 GiB host reserve and 256 MiB runner allowance, rounded down to 1M rows. Memory availability varies.",
+    "native_scale": "One stock-sized OceanSeek SQL session handle currently admits floor(512 MiB / 84 bytes per row) = 6,391,320 18D documents. The 84 bytes comprise 72 device coordinate bytes, four device norm bytes and eight host document-ID bytes.",
+    "backend_cold": "Fresh process each trial. Evict only the measured source prefix and check all source pages with mincore before timing. Include initialization, file read, preparing the host or GPU corpus, search and result availability.",
+    "backend_warm": "Next complete search in the same process. CPU and GPU wall timings exclude result serialization, profiling and independent correctness checks.",
+    "backend_order": [
+      "CPU 1",
+      "GPU 1",
+      "GPU 2",
+      "CPU 2",
+      "CPU 3",
+      "GPU 3"
+    ],
+    "sql_cold": "New observer process, persisted database files, OS page cache retained. Start after tenant readiness. For GPU include SQL SCN lookup, full native table pin and a single search including result fetch and decoding. For native CPU run all 1,000 original point searches sequentially.",
+    "sql_warm": "Immediate next 1,000-query sweep on the same connection; GPU reuses the handle.",
+    "spill": "Cold source reads and GPU host IDs are expected. Spill means CPU temporary work or swapped pages, or GPU operating on the searchable corpus or workspace through host RAM or disk."
+  },
+  "optimized_cpu": {
+    "cpu": "Intel Core i7-10700K; eight physical cores (affinity 0-7)",
+    "dtype": "FP32, 18 dimensions",
+    "queries": 1000,
+    "k": 1,
+    "result": "exact full scan",
+    "worker": "standalone optimized CPU comparison, OpenMP and OpenBLAS SGEMM with AVX2 reduction",
+    "threading": "OpenMP 8, OMP_PROC_BIND=true, OMP_PLACES=cores, OpenBLAS threads=1",
+    "source_file": "script/benchmarks/sirius_vector_join/upstream_scale_cpu.cpp",
+    "source_sha256": "9543837f24b4264bf798bb9f760b18ac967366e88b36a9433880ae405ca5fa71",
+    "executable_sha256": "fc4a084ce41635f07840cf13c86c4fcf98e439ed8617a3f19f02e6b1bbbcce12",
+    "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+    "scale_results": {
+      "331000000": {
+        "rows": 331000000,
+        "normalized_corpus_bytes": 23832000000,
+        "corpus_pages": 5818360,
+        "page_bytes": 4096,
+        "exhaustive_fp64_oracle_sha256": "a8e58168daf2be2f04a895933ce0b77133384d5cd6da2d8924ff197dd4fe239a",
+        "audit": "one new zero-swap cgroup and worker process per pair; no warm disk reads; full corpus RAM residency verified by mincore immediately after each timed sweep",
+        "median_cold_seconds": 37.70653335,
+        "median_warm_seconds": 27.95132268,
+        "peak_process_rss_kib": 23292248,
+        "minimum_host_available_kib": 5006080,
+        "sweep_winners_identical": true,
+        "trials": [
+          {
+            "label": "1",
+            "raw_sha256": "4801a13ec262c61b08797317b38d4517db069c9e4e338fad7494e85ed51318cd",
+            "audit": {
+              "start_unix": 1796973244.1406128,
+              "end_unix": 1796973317.4948995,
+              "exit_status": 0,
+              "initial_mem_available_kib": 27737244,
+              "min_mem_available_kib": 5054508,
+              "file_cache": {
+                "eviction_requested": true,
+                "prefix_bytes": 23832000000,
+                "page_bytes": 4096,
+                "before": {
+                  "resident_pages": 518137,
+                  "total_pages": 5818360,
+                  "resident_fraction": 0.0890520696553668,
+                  "resident_bytes_upper": 2122289152
+                },
+                "after": {
+                  "resident_pages": 0,
+                  "total_pages": 5818360,
+                  "resident_fraction": 0.0,
+                  "resident_bytes_upper": 0
+                }
+              },
+              "cgroup_swap_max_bytes": 0,
+              "cgroup_swap_peak_bytes": 0,
+              "cgroup_events": [
+                "low 0",
+                "high 0",
+                "max 0",
+                "oom 0",
+                "oom_kill 0",
+                "oom_group_kill 0",
+                "sock_throttled 0"
+              ],
+              "samples": 293,
+              "peak_sampled_worker_swap_kib": 0
+            },
+            "max_process_rss_kib": 23291488,
+            "cold": {
+              "seconds": 44.27577845,
+              "read_s": 24.06355041,
+              "normalize_s": 3.326351137,
+              "kernel_s": 39.52193609,
+              "wait_s": 0.223590647,
+              "read_bytes": 23832000000,
+              "system_read_bytes": 23832563712,
+              "resident_pages": 5818360,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 2.3235267147467265e-07,
+                "max_fp64_distance_above_optimum": 6.661338147750939e-16,
+                "distinct_id_mismatches": []
+              }
+            },
+            "warm": {
+              "seconds": 27.95132268,
+              "read_s": 0,
+              "normalize_s": 0,
+              "kernel_s": 27.9483768,
+              "wait_s": 0,
+              "read_bytes": 0,
+              "system_read_bytes": 0,
+              "resident_pages": 5818360,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 2.3235267147467265e-07,
+                "max_fp64_distance_above_optimum": 6.661338147750939e-16,
+                "distinct_id_mismatches": []
+              }
+            }
+          },
+          {
+            "label": "2",
+            "raw_sha256": "cdf37b3443d53759eacd706d416535c4c7718e341aa3371a1ec001d0c649a488",
+            "audit": {
+              "start_unix": 1796973513.8917418,
+              "end_unix": 1796973580.4913387,
+              "exit_status": 0,
+              "initial_mem_available_kib": 28294052,
+              "min_mem_available_kib": 5006080,
+              "file_cache": {
+                "eviction_requested": true,
+                "prefix_bytes": 23832000000,
+                "page_bytes": 4096,
+                "before": {
+                  "resident_pages": 4983067,
+                  "total_pages": 5818360,
+                  "resident_fraction": 0.8564384121986264,
+                  "resident_bytes_upper": 20410642432
+                },
+                "after": {
+                  "resident_pages": 0,
+                  "total_pages": 5818360,
+                  "resident_fraction": 0.0,
+                  "resident_bytes_upper": 0
+                },
+                "after_exact_prefix_eviction": {
+                  "resident_pages": 56,
+                  "total_pages": 5818360,
+                  "resident_fraction": 9.62470524340192e-06,
+                  "resident_bytes_upper": 229376
+                },
+                "rounded_eviction_bytes": 23832035328
+              },
+              "cgroup_swap_max_bytes": 0,
+              "cgroup_swap_peak_bytes": 0,
+              "cgroup_events": [
+                "low 0",
+                "high 0",
+                "max 0",
+                "oom 0",
+                "oom_kill 0",
+                "oom_group_kill 0",
+                "sock_throttled 0"
+              ],
+              "samples": 266,
+              "peak_sampled_worker_swap_kib": 0
+            },
+            "max_process_rss_kib": 23292248,
+            "cold": {
+              "seconds": 37.70653335,
+              "read_s": 21.76659215,
+              "normalize_s": 2.732755199,
+              "kernel_s": 33.86936797,
+              "wait_s": 0.065938975,
+              "read_bytes": 23832000000,
+              "system_read_bytes": 23832559616,
+              "resident_pages": 5818360,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 2.3235267147467265e-07,
+                "max_fp64_distance_above_optimum": 6.661338147750939e-16,
+                "distinct_id_mismatches": []
+              }
+            },
+            "warm": {
+              "seconds": 27.68270065,
+              "read_s": 0,
+              "normalize_s": 0,
+              "kernel_s": 27.68025738,
+              "wait_s": 0,
+              "read_bytes": 0,
+              "system_read_bytes": 0,
+              "resident_pages": 5818360,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 2.3235267147467265e-07,
+                "max_fp64_distance_above_optimum": 6.661338147750939e-16,
+                "distinct_id_mismatches": []
+              }
+            }
+          },
+          {
+            "label": "3",
+            "raw_sha256": "56856b5537da9c71a679156f60c2f87bdaf85778f29cc87fe625724918bc7e5b",
+            "audit": {
+              "start_unix": 1796973588.1443193,
+              "end_unix": 1796973659.0032403,
+              "exit_status": 0,
+              "initial_mem_available_kib": 28320744,
+              "min_mem_available_kib": 5011856,
+              "file_cache": {
+                "eviction_requested": true,
+                "prefix_bytes": 23832000000,
+                "page_bytes": 4096,
+                "before": {
+                  "resident_pages": 395000,
+                  "total_pages": 5818360,
+                  "resident_fraction": 0.0678885459132814,
+                  "resident_bytes_upper": 1617920000
+                },
+                "after": {
+                  "resident_pages": 0,
+                  "total_pages": 5818360,
+                  "resident_fraction": 0.0,
+                  "resident_bytes_upper": 0
+                },
+                "after_exact_prefix_eviction": {
+                  "resident_pages": 120,
+                  "total_pages": 5818360,
+                  "resident_fraction": 2.0624368378718403e-05,
+                  "resident_bytes_upper": 491520
+                },
+                "rounded_eviction_bytes": 23832035328
+              },
+              "cgroup_swap_max_bytes": 0,
+              "cgroup_swap_peak_bytes": 0,
+              "cgroup_events": [
+                "low 0",
+                "high 0",
+                "max 0",
+                "oom 0",
+                "oom_kill 0",
+                "oom_group_kill 0",
+                "sock_throttled 0"
+              ],
+              "samples": 283,
+              "peak_sampled_worker_swap_kib": 0
+            },
+            "max_process_rss_kib": 23292096,
+            "cold": {
+              "seconds": 37.35725892,
+              "read_s": 21.65049107,
+              "normalize_s": 2.740397131,
+              "kernel_s": 33.53597753,
+              "wait_s": 0.050238844,
+              "read_bytes": 23832000000,
+              "system_read_bytes": 23832559616,
+              "resident_pages": 5818360,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 2.3235267147467265e-07,
+                "max_fp64_distance_above_optimum": 6.661338147750939e-16,
+                "distinct_id_mismatches": []
+              }
+            },
+            "warm": {
+              "seconds": 32.37337593,
+              "read_s": 0,
+              "normalize_s": 0,
+              "kernel_s": 32.37019963,
+              "wait_s": 0,
+              "read_bytes": 0,
+              "system_read_bytes": 0,
+              "resident_pages": 5818360,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 2.3235267147467265e-07,
+                "max_fp64_distance_above_optimum": 6.661338147750939e-16,
+                "distinct_id_mismatches": []
+              }
+            }
+          }
+        ]
+      },
+      "6391320": {
+        "rows": 6391320,
+        "normalized_corpus_bytes": 460175040,
+        "corpus_pages": 112348,
+        "page_bytes": 4096,
+        "exhaustive_fp64_oracle_sha256": "f464d93661908299077ff94d363aff52d53f99a6cdb0d95f122e827e5babde47",
+        "audit": "one new zero-swap cgroup and worker process per pair; no warm disk reads; full corpus RAM residency verified by mincore immediately after each timed sweep",
+        "median_cold_seconds": 0.743494088,
+        "median_warm_seconds": 0.549266987,
+        "peak_process_rss_kib": 468276,
+        "minimum_host_available_kib": 27914488,
+        "sweep_winners_identical": true,
+        "trials": [
+          {
+            "label": "native-fit-1",
+            "raw_sha256": "6a700ffb1d0d801eae489e9e39563ff9d4787bb821c05dc7e978866fa91e401e",
+            "audit": {
+              "start_unix": 1796973749.8798172,
+              "end_unix": 1796973751.383109,
+              "exit_status": 0,
+              "initial_mem_available_kib": 28403772,
+              "min_mem_available_kib": 27934420,
+              "file_cache": {
+                "eviction_requested": true,
+                "prefix_bytes": 460175040,
+                "eviction_bytes": 461373440,
+                "page_bytes": 4096,
+                "before": {
+                  "resident_pages": 61144,
+                  "total_pages": 112348,
+                  "resident_fraction": 0.5442375476198953,
+                  "resident_bytes_upper": 250445824
+                },
+                "after": {
+                  "resident_pages": 0,
+                  "total_pages": 112348,
+                  "resident_fraction": 0.0,
+                  "resident_bytes_upper": 0
+                }
+              },
+              "cgroup_swap_max_bytes": 0,
+              "cgroup_swap_peak_bytes": 0,
+              "cgroup_events": [
+                "low 0",
+                "high 0",
+                "max 0",
+                "oom 0",
+                "oom_kill 0",
+                "oom_group_kill 0",
+                "sock_throttled 0"
+              ],
+              "samples": 6,
+              "peak_sampled_worker_swap_kib": 0
+            },
+            "max_process_rss_kib": 468100,
+            "cold": {
+              "seconds": 0.746290904,
+              "read_s": 0.412331428,
+              "normalize_s": 0.058441998,
+              "kernel_s": 0.661624221,
+              "wait_s": 0.00434508,
+              "read_bytes": 460175040,
+              "system_read_bytes": 460849152,
+              "resident_pages": 112348,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 1.795355819289579e-07,
+                "max_fp64_distance_above_optimum": 5.551115123125783e-16,
+                "distinct_id_mismatches": []
+              }
+            },
+            "warm": {
+              "seconds": 0.555787134,
+              "read_s": 0,
+              "normalize_s": 0,
+              "kernel_s": 0.552843537,
+              "wait_s": 0,
+              "read_bytes": 0,
+              "system_read_bytes": 0,
+              "resident_pages": 112348,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 1.795355819289579e-07,
+                "max_fp64_distance_above_optimum": 5.551115123125783e-16,
+                "distinct_id_mismatches": []
+              }
+            }
+          },
+          {
+            "label": "native-fit-2",
+            "raw_sha256": "e55a80c20e0f6dfcf64af00bbb4a234a5c7f836cce96819008b56accd4cabe18",
+            "audit": {
+              "start_unix": 1796973751.5027509,
+              "end_unix": 1796973753.0053823,
+              "exit_status": 0,
+              "initial_mem_available_kib": 28197744,
+              "min_mem_available_kib": 27914488,
+              "file_cache": {
+                "eviction_requested": true,
+                "prefix_bytes": 460175040,
+                "eviction_bytes": 461373440,
+                "page_bytes": 4096,
+                "before": {
+                  "resident_pages": 112348,
+                  "total_pages": 112348,
+                  "resident_fraction": 1.0,
+                  "resident_bytes_upper": 460177408
+                },
+                "after": {
+                  "resident_pages": 0,
+                  "total_pages": 112348,
+                  "resident_fraction": 0.0,
+                  "resident_bytes_upper": 0
+                }
+              },
+              "cgroup_swap_max_bytes": 0,
+              "cgroup_swap_peak_bytes": 0,
+              "cgroup_events": [
+                "low 0",
+                "high 0",
+                "max 0",
+                "oom 0",
+                "oom_kill 0",
+                "oom_group_kill 0",
+                "sock_throttled 0"
+              ],
+              "samples": 6,
+              "peak_sampled_worker_swap_kib": 0
+            },
+            "max_process_rss_kib": 468276,
+            "cold": {
+              "seconds": 0.730473396,
+              "read_s": 0.419787301,
+              "normalize_s": 0.064726916,
+              "kernel_s": 0.640082846,
+              "wait_s": 0.003325197,
+              "read_bytes": 460175040,
+              "system_read_bytes": 460849152,
+              "resident_pages": 112348,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 1.795355819289579e-07,
+                "max_fp64_distance_above_optimum": 5.551115123125783e-16,
+                "distinct_id_mismatches": []
+              }
+            },
+            "warm": {
+              "seconds": 0.544053347,
+              "read_s": 0,
+              "normalize_s": 0,
+              "kernel_s": 0.541164195,
+              "wait_s": 0,
+              "read_bytes": 0,
+              "system_read_bytes": 0,
+              "resident_pages": 112348,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 1.795355819289579e-07,
+                "max_fp64_distance_above_optimum": 5.551115123125783e-16,
+                "distinct_id_mismatches": []
+              }
+            }
+          },
+          {
+            "label": "native-fit-3",
+            "raw_sha256": "630a81e61276d7e5146f86268e407ed1d1ab5a91b80e74a42fabf774014112e7",
+            "audit": {
+              "start_unix": 1796973753.085027,
+              "end_unix": 1796973754.5884757,
+              "exit_status": 0,
+              "initial_mem_available_kib": 28204720,
+              "min_mem_available_kib": 27916216,
+              "file_cache": {
+                "eviction_requested": true,
+                "prefix_bytes": 460175040,
+                "eviction_bytes": 461373440,
+                "page_bytes": 4096,
+                "before": {
+                  "resident_pages": 112348,
+                  "total_pages": 112348,
+                  "resident_fraction": 1.0,
+                  "resident_bytes_upper": 460177408
+                },
+                "after": {
+                  "resident_pages": 0,
+                  "total_pages": 112348,
+                  "resident_fraction": 0.0,
+                  "resident_bytes_upper": 0
+                }
+              },
+              "cgroup_swap_max_bytes": 0,
+              "cgroup_swap_peak_bytes": 0,
+              "cgroup_events": [
+                "low 0",
+                "high 0",
+                "max 0",
+                "oom 0",
+                "oom_kill 0",
+                "oom_group_kill 0",
+                "sock_throttled 0"
+              ],
+              "samples": 6,
+              "peak_sampled_worker_swap_kib": 0
+            },
+            "max_process_rss_kib": 468132,
+            "cold": {
+              "seconds": 0.743494088,
+              "read_s": 0.420725977,
+              "normalize_s": 0.057388199,
+              "kernel_s": 0.645879636,
+              "wait_s": 0.01614058,
+              "read_bytes": 460175040,
+              "system_read_bytes": 460849152,
+              "resident_pages": 112348,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 1.795355819289579e-07,
+                "max_fp64_distance_above_optimum": 5.551115123125783e-16,
+                "distinct_id_mismatches": []
+              }
+            },
+            "warm": {
+              "seconds": 0.549266987,
+              "read_s": 0,
+              "normalize_s": 0,
+              "kernel_s": 0.546447398,
+              "wait_s": 0,
+              "read_bytes": 0,
+              "system_read_bytes": 0,
+              "resident_pages": 112348,
+              "vm_swap_kib": 0,
+              "major_faults": 0,
+              "fp64": {
+                "matching_fp64_ids": 1000,
+                "top1_recall": 1.0,
+                "max_reported_distance_error": 1.795355819289579e-07,
+                "max_fp64_distance_above_optimum": 5.551115123125783e-16,
+                "distinct_id_mismatches": []
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "integration_bridge_capacity_test": {
+    "rows": 331000000,
+    "probes": 1000,
+    "dimensions": 18,
+    "k": 1,
+    "cold_ms_median": 41152.662355976645,
+    "warm_ms_median": 12124.923588999081,
+    "trials": [
+      {
+        "cold_first_request_ms": 41615.223984001204,
+        "first_search_ms": 12146.514103980735,
+        "warm_ms": [
+          12124.923588999081
+        ],
+        "allocate_ms": 728.8082130253315,
+        "cuda_and_bridge_init_ms": 1001.5868699993007,
+        "host_read_and_ids_ms": 18152.307954675052,
+        "upload_and_validation_ms": 9474.294375395402,
+        "finalize_ms": 99.80208100751042,
+        "cold_process_storage_read_bytes": 24071524352,
+        "warm_process_storage_read_bytes": [
+          0
+        ],
+        "warm_process_storage_write_bytes": [
+          0
+        ],
+        "host_peak_rss_bytes": 3287179264,
+        "nvml_pinned": {
+          "total": 51539607552,
+          "used": 26491617280,
+          "free": 24236982272,
+          "reserved": 811008000,
+          "process_used": 25331499008
+        },
+        "nvml_sampled": {
+          "samples": 2057,
+          "peak_used": 27062042624,
+          "peak_process_used": 25901924352,
+          "minimum_free": 23666556928,
+          "peak_host_swap_bytes": 0
+        },
+        "returned_winner_distance_error_by_sweep": [
+          2.734345111443659e-07,
+          2.734345111443659e-07
+        ],
+        "source_cache": {
+          "rows": 331000000,
+          "prefix_bytes": 23832000000,
+          "pages": 5818360,
+          "pages_cached_before_evict": 120,
+          "pages_cached_after_evict": 0,
+          "page_bytes": 4096,
+          "eviction_length": 23832035328,
+          "residency_by_evict_attempt": [
+            0
+          ]
+        },
+        "cgroup_swap_max": 0,
+        "cgroup_swap_peak": 0
+      },
+      {
+        "cold_first_request_ms": 40844.97663099319,
+        "first_search_ms": 12193.160518014338,
+        "warm_ms": [
+          12216.70977503527
+        ],
+        "allocate_ms": 707.074880017899,
+        "cuda_and_bridge_init_ms": 339.3542760168202,
+        "host_read_and_ids_ms": 18074.784390162677,
+        "upload_and_validation_ms": 9421.772737870924,
+        "finalize_ms": 96.95651102811098,
+        "cold_process_storage_read_bytes": 23862607872,
+        "warm_process_storage_read_bytes": [
+          0
+        ],
+        "warm_process_storage_write_bytes": [
+          0
+        ],
+        "host_peak_rss_bytes": 3292737536,
+        "nvml_pinned": {
+          "total": 51539607552,
+          "used": 26491682816,
+          "free": 24236916736,
+          "reserved": 811008000,
+          "process_used": 25331499008
+        },
+        "nvml_sampled": {
+          "samples": 2072,
+          "peak_used": 27062108160,
+          "peak_process_used": 25901924352,
+          "minimum_free": 23666491392,
+          "peak_host_swap_bytes": 0
+        },
+        "returned_winner_distance_error_by_sweep": [
+          2.734345111443659e-07,
+          2.734345111443659e-07
+        ],
+        "source_cache": {
+          "rows": 331000000,
+          "prefix_bytes": 23832000000,
+          "pages": 5818360,
+          "pages_cached_before_evict": 4994540,
+          "pages_cached_after_evict": 0,
+          "page_bytes": 4096,
+          "eviction_length": 23832035328,
+          "residency_by_evict_attempt": [
+            0
+          ]
+        },
+        "cgroup_swap_max": 0,
+        "cgroup_swap_peak": 0
+      },
+      {
+        "cold_first_request_ms": 41152.662355976645,
+        "first_search_ms": 12122.973255987745,
+        "warm_ms": [
+          12103.77113398863
+        ],
+        "allocate_ms": 713.4683009935543,
+        "cuda_and_bridge_init_ms": 365.73093896731734,
+        "host_read_and_ids_ms": 18302.84534796374,
+        "upload_and_validation_ms": 9538.534290739335,
+        "finalize_ms": 96.63862799061462,
+        "cold_process_storage_read_bytes": 23900667904,
+        "warm_process_storage_read_bytes": [
+          0
+        ],
+        "warm_process_storage_write_bytes": [
+          0
+        ],
+        "host_peak_rss_bytes": 3293945856,
+        "nvml_pinned": {
+          "total": 51539607552,
+          "used": 26492272640,
+          "free": 24236326912,
+          "reserved": 811008000,
+          "process_used": 25331499008
+        },
+        "nvml_sampled": {
+          "samples": 2062,
+          "peak_used": 27062697984,
+          "peak_process_used": 25901924352,
+          "minimum_free": 23665901568,
+          "peak_host_swap_bytes": 0
+        },
+        "returned_winner_distance_error_by_sweep": [
+          2.734345111443659e-07,
+          2.734345111443659e-07
+        ],
+        "source_cache": {
+          "rows": 331000000,
+          "prefix_bytes": 23832000000,
+          "pages": 5818360,
+          "pages_cached_before_evict": 382840,
+          "pages_cached_after_evict": 0,
+          "page_bytes": 4096,
+          "eviction_length": 23832035328,
+          "residency_by_evict_attempt": [
+            0
+          ]
+        },
+        "cgroup_swap_max": 0,
+        "cgroup_swap_peak": 0
+      }
+    ],
+    "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+    "raw_coordinates_bytes": 23832000000,
+    "resident_device_norms_bytes": 1324000000,
+    "host_id_map_bytes": 2648000000,
+    "expected_warm_h2d_bytes": 72000,
+    "expected_warm_d2h_bytes": 12000,
+    "capacity_bridge_sha256": "8a083d01afa132cb4b6a92f96e687112a6fecf0997f5de4d983f0c273322aebf",
+    "verified_warm_capture": {
+      "copies": [
+        {
+          "direction": "Device-to-Host",
+          "source": "Device",
+          "destination": "Pageable",
+          "bytes": 4000,
+          "calls": 1
+        },
+        {
+          "direction": "Device-to-Host",
+          "source": "Device",
+          "destination": "Pageable",
+          "bytes": 8000,
+          "calls": 1
+        },
+        {
+          "direction": "Host-to-Device",
+          "source": "Pageable",
+          "destination": "Device",
+          "bytes": 72000,
+          "calls": 1
+        }
+      ],
+      "allocation_events": [
+        {
+          "kind": "Device",
+          "operation": "Allocation",
+          "calls": 4943,
+          "total_bytes": 596176000,
+          "largest_bytes": 536868000
+        },
+        {
+          "kind": "Device",
+          "operation": "Deallocation",
+          "calls": 4943,
+          "total_bytes": 596176000,
+          "largest_bytes": 536868000
+        }
+      ],
+      "kernels": [
+        {
+          "name": "block_kernel",
+          "calls": 2468
+        },
+        {
+          "name": "volta_sgemm_128x128_tn",
+          "calls": 2467
+        },
+        {
+          "name": "static_kernel",
+          "calls": 2467
+        },
+        {
+          "name": "map_kernel",
+          "calls": 2467
+        },
+        {
+          "name": "coalescedSumThinKernel",
+          "calls": 1
+        }
+      ],
+      "um_event_counts": {},
+      "capture_settings": {
+        "PROCESS_0:COLLECT_UVM_CPU_PAGE_FAULTS": "true",
+        "PROCESS_0:COLLECT_UVM_GPU_PAGE_FAULTS": "true",
+        "PROCESS_0:COLLECT_GPU_MEMORY_USAGE": "true"
+      },
+      "nsight_warnings": [
+        "Not all CUDA events might have been collected."
+      ],
+      "runtime_vs_activity_counts_match": {
+        "cudaMemcpy": true,
+        "cudaMalloc": true,
+        "cudaFree": true,
+        "kernel_launch": true
+      },
+      "um_capture": "CPU and GPU unified-memory page-fault collection enabled. No fault activity tables, managed allocations, or unified-memory migration copies were recorded.",
+      "bytes_ok": true,
+      "nondevice_workspace": [],
+      "host_or_managed_allocation_apis": [],
+      "unexpected_transfers": []
+    },
+    "prefix_hashes": {
+      "1000": {
+        "bytes": 72000,
+        "sha256": "73ffefc3a41bdf5df20a59814f0884faa351ad70321ffd9889316cdeedc28dcb"
+      },
+      "6391320": {
+        "bytes": 460175040,
+        "sha256": "9c32514f0f6688ef077d38af4cc8cfec6f9c4a0e3235518a6aa9f157918f95a2"
+      },
+      "331000000": {
+        "bytes": 23832000000,
+        "sha256": "2939ede9ca96d7bbf65fadeb1f2d4d93851b6c42e89e61420b561d014ae744c5"
+      }
+    },
+    "strict_fp64_checks": [
+      {
+        "matching_fp64_ids": 1000,
+        "top1_recall": 1.0,
+        "max_reported_distance_error": 2.734345111443659e-07,
+        "max_fp64_distance_above_optimum": 6.661338147750939e-16,
+        "distinct_id_mismatches": []
+      },
+      {
+        "matching_fp64_ids": 1000,
+        "top1_recall": 1.0,
+        "max_reported_distance_error": 2.734345111443659e-07,
+        "max_fp64_distance_above_optimum": 6.661338147750939e-16,
+        "distinct_id_mismatches": []
+      },
+      {
+        "matching_fp64_ids": 1000,
+        "top1_recall": 1.0,
+        "max_reported_distance_error": 2.734345111443659e-07,
+        "max_fp64_distance_above_optimum": 6.661338147750939e-16,
+        "distinct_id_mismatches": []
+      }
+    ],
+    "original_1000_row_fp64_cpu_calibration": {
+      "rows": 1000,
+      "queries": 1000,
+      "dimensions": 18,
+      "top_k": 1,
+      "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+      "oracle_tsv_sha256": "aa23676529fd9fdc405b92d07190101b105c8bef8304cd4c26a8ae2b9119da16",
+      "cpu_oracle_check": {
+        "queries_matching_ids": 1000,
+        "max_abs_distance_error": 4.440892098500626e-16
+      }
+    },
+    "oracle_tsv_sha256": "a8e58168daf2be2f04a895933ce0b77133384d5cd6da2d8924ff197dd4fe239a"
+  },
+  "ratios_331m": {
+    "warm_optimized_cpu_over_gpu": 2.305278253906703,
+    "cold_optimized_cpu_over_gpu": 0.9162598770362141
+  },
+  "native_sql": {},
+  "native_preparation_seconds": {
+    "native_create": 0.054649879049975425,
+    "native_load": 354.2519386379863,
+    "mirror_create": 0.39111797302030027,
+    "mirror_load": 37.20184898597654,
+    "probe_create": 0.26465045695658773,
+    "probes_load": 0.029901349043939263,
+    "verify_cold_doc_cap6391320": 56.1019555790117,
+    "verify_cold_gpu_cap6391320": 25.76476349803852,
+    "verify_cold_probe_cap6391320": 0.01015817403094843
+  },
+  "native_swap_control": {
+    "previous_memory_bytes": 17179869184,
+    "previous_memory_plus_swap_bytes": 34359738368,
+    "applied_memory_plus_swap_bytes": 17179869184,
+    "cgroup_swap_max_bytes": 0
+  },
+  "sql_size_same_library_cuda_replay": {
+    "scope": "Independent warm C ABI replay of the exact one-GiB observer library at the SQL snapshot maximum, with a resident FP32 corpus and all 1,000 probes. SQL timing and SQL-level spill evidence are collected in separate native runs.",
+    "rows": 6391320,
+    "queries": 1000,
+    "dimensions": 18,
+    "top_k": 1,
+    "library": "libsirius_host_batch.so",
+    "library_sha256": "1caa715685325610d0c6244f2a636b6a078172e28dd81bc78ffdd8dccee51ac8",
+    "prefix": {
+      "bytes": 460175040,
+      "sha256": "9c32514f0f6688ef077d38af4cc8cfec6f9c4a0e3235518a6aa9f157918f95a2"
+    },
+    "nvml_pinned": {
+      "total": 51539607552,
+      "used": 1852899328,
+      "free": 48875700224,
+      "reserved": 811008000,
+      "process_used": 692060160
+    },
+    "nvml_sampled": {
+      "samples": 279,
+      "peak_used": 2391932928,
+      "peak_process_used": 1231028224,
+      "minimum_free": 48336666624,
+      "peak_host_swap_bytes": 0
+    },
+    "host_peak_rss_bytes": 1183211520,
+    "cgroup_swap_max": 0,
+    "cgroup_swap_peak": 0,
+    "oracle": {
+      "rows": 6391320,
+      "queries": 1000,
+      "dimensions": 18,
+      "top_k": 1,
+      "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+      "oracle_tsv_sha256": "f464d93661908299077ff94d363aff52d53f99a6cdb0d95f122e827e5babde47",
+      "bridge_check": {
+        "matching_fp64_ids": 1000,
+        "top1_recall": 1.0,
+        "max_reported_distance_error": 3.14729246775336e-07,
+        "max_fp64_distance_above_optimum": 5.551115123125783e-16,
+        "distinct_id_mismatches": []
+      }
+    },
+    "warm_capture": {
+      "copies": [
+        {
+          "direction": "Device-to-Host",
+          "source": "Device",
+          "destination": "Pageable",
+          "bytes": 4000,
+          "calls": 1
+        },
+        {
+          "direction": "Device-to-Host",
+          "source": "Device",
+          "destination": "Pageable",
+          "bytes": 8000,
+          "calls": 1
+        },
+        {
+          "direction": "Host-to-Device",
+          "source": "Pageable",
+          "destination": "Device",
+          "bytes": 72000,
+          "calls": 1
+        }
+      ],
+      "allocation_events": [
+        {
+          "kind": "Device",
+          "operation": "Allocation",
+          "calls": 105,
+          "total_bytes": 538120000,
+          "largest_bytes": 536868000
+        },
+        {
+          "kind": "Device",
+          "operation": "Deallocation",
+          "calls": 105,
+          "total_bytes": 538120000,
+          "largest_bytes": 536868000
+        }
+      ],
+      "kernels": [
+        {
+          "name": "block_kernel",
+          "calls": 49
+        },
+        {
+          "name": "volta_sgemm_128x128_tn",
+          "calls": 48
+        },
+        {
+          "name": "static_kernel",
+          "calls": 48
+        },
+        {
+          "name": "map_kernel",
+          "calls": 48
+        },
+        {
+          "name": "coalescedSumThinKernel",
+          "calls": 1
+        }
+      ],
+      "um_event_counts": {},
+      "capture_settings": {
+        "PROCESS_0:COLLECT_UVM_CPU_PAGE_FAULTS": "true",
+        "PROCESS_0:COLLECT_UVM_GPU_PAGE_FAULTS": "true",
+        "PROCESS_0:COLLECT_GPU_MEMORY_USAGE": "true"
+      },
+      "nsight_warnings": [
+        "Not all CUDA events might have been collected."
+      ],
+      "runtime_vs_activity_counts_match": {
+        "cudaMemcpy": true,
+        "cudaMalloc": true,
+        "cudaFree": true,
+        "kernel_launch": true
+      },
+      "um_capture": "CPU and GPU unified-memory page-fault collection enabled. No fault activity tables, managed allocations, or unified-memory migration copies were recorded.",
+      "bytes_ok": true,
+      "nondevice_workspace": [],
+      "host_or_managed_allocation_apis": [],
+      "unexpected_transfers": []
+    }
+  },
+  "native_rows_sql_limit": 6391320,
+  "complete_native_arms": []
+}

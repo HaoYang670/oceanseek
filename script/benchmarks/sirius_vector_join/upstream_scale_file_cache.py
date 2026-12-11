@@ -1,7 +1,6 @@
 """Inspect or evict the Linux page cache of the requested 18D scale-fixture prefix.
 
-Use immediately before starting a fresh benchmark process; the source data,
-other files and system-wide cache settings are untouched. POSIX_FADV_DONTNEED
+Use immediately before starting a fresh benchmark process. POSIX_FADV_DONTNEED
 is advisory. The reported mincore counts make an unsuccessful eviction visible.
 """
 import argparse
@@ -48,11 +47,22 @@ def main():
         if length <= 0 or not stat.S_ISREG(info.st_mode) or info.st_size < length:
             parser.error('Expected a regular file containing the requested positive FP32 row count')
         before = residency(fd, length)
+        eviction_bytes = 0
+        after = before
         if args.evict:
-            os.posix_fadvise(fd, 0, length, os.POSIX_FADV_DONTNEED)
-        after = residency(fd, length)
+            eviction_bytes = length
+            os.posix_fadvise(fd, 0, eviction_bytes, os.POSIX_FADV_DONTNEED)
+            after = residency(fd, length)
+            if after['resident_pages'] and length < info.st_size:
+                # Linux may retain a large page-cache folio shared with the next row.
+                # Include its tail in the advisory eviction; measure only the requested rows.
+                alignment = 2 * 1024 * 1024
+                eviction_bytes = min(info.st_size, (length + alignment - 1) // alignment * alignment)
+                if eviction_bytes > length:
+                    os.posix_fadvise(fd, 0, eviction_bytes, os.POSIX_FADV_DONTNEED)
+                    after = residency(fd, length)
     print(json.dumps(dict(eviction_requested=args.evict, prefix_bytes=length,
-                          page_bytes=PAGE, before=before, after=after)))
+                          eviction_bytes=eviction_bytes, page_bytes=PAGE, before=before, after=after)))
 
 
 if __name__ == '__main__':

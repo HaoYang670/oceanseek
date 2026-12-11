@@ -86,6 +86,11 @@ class Monitor:
         for key in ('used', 'process_used'):
             self.stats['peak_'+key] = max(sample[key], self.stats.get('peak_'+key, 0))
         self.stats['minimum_free'] = min(sample['free'], self.stats.get('minimum_free', sample['free']))
+        for line in Path('/proc/self/status').read_text().splitlines():
+            if line.startswith('VmSwap:'):
+                swap = int(line.split()[1]) * 1024
+                self.stats['peak_host_swap_bytes'] = max(swap, self.stats.get('peak_host_swap_bytes', 0))
+                break
         self.stats['samples'] += 1
 
     def poll(self):
@@ -110,12 +115,10 @@ class Monitor:
             raise self.error
 
 
-def storage_read_bytes():
-    """Linux kernel storage read accounting for this process, including read-ahead."""
-    for line in Path('/proc/self/io').read_text().splitlines():
-        if line.startswith('read_bytes:'):
-            return int(line.split()[1])
-    raise RuntimeError('Missing Linux /proc/self/io read_bytes')
+def storage_io_bytes():
+    """Linux process storage accounting, including read-ahead (excludes page-cache hits)."""
+    counters = dict(line.split(': ') for line in Path('/proc/self/io').read_text().splitlines())
+    return {key: int(counters[key]) for key in ('read_bytes', 'write_bytes')}
 
 
 def run(args):
@@ -135,7 +138,7 @@ def run(args):
 
     # Input files and a prepared host probe matrix are the common starting
     # point. No CUDA/NVML calls or dynamic bridge load precede this timestamp.
-    cold_io_start = storage_read_bytes() if args.measure_cold else 0
+    cold_io_start = storage_io_bytes() if args.measure_cold else None
     cold_start = perf_counter()
     monitor = Monitor()
     digest = hashlib.sha256() if args.hash_documents else None
@@ -183,29 +186,39 @@ def run(args):
             print(f'All {args.rows:,} documents resident, {pinned["free"]/MIB:.0f} MiB free before search', flush=True)
             elapsed, previous_ids = [], None
             warm_reads = []
+            warm_writes = []
             distance_checks = []
             cold_metrics = {}
             for trial in range(args.runs + 1):
                 if monitor.read()['free'] < guard:
                     raise ValueError('Another GPU allocation consumed the search margin')
                 if args.measure_cold and trial > 0:
-                    warm_io_start = storage_read_bytes()
+                    warm_io_start = storage_io_bytes()
+                capture = args.profile_warm and trial == 1
+                if capture:
+                    monitor.check(monitor.cuda.cudaProfilerStart())
                 start = perf_counter()
-                qids, hits, distances = bridge.search_host(corpus, query_ids, queries, 1, 1)
-                finish = perf_counter()
+                try:
+                    qids, hits, distances = bridge.search_host(corpus, query_ids, queries, 1, 1)
+                    finish = perf_counter()
+                finally:
+                    if capture:
+                        monitor.check(monitor.cuda.cudaProfilerStop())
                 elapsed.append((finish - start) * 1000)
                 if args.measure_cold:
+                    end_io = storage_io_bytes()
                     if trial == 0:
                         cold_metrics = dict(
                             cold_first_request_ms=(finish - cold_start) * 1000,
                             cuda_and_bridge_init_ms=cold_init_ms,
-                            cold_process_storage_read_bytes=storage_read_bytes() - cold_io_start,
+                            cold_process_storage_read_bytes=end_io['read_bytes'] - cold_io_start['read_bytes'],
                             cold_timing='Fresh process, host queries ready: CUDA/bridge initialization, ID allocation, '
                                         'corpus read, validation, upload and index construction, first full GPU join '
                                         'through the synchronous return of all 1,000 IDs and distances. '
                                         'Excludes preparing inputs, integrity hashing and the correctness oracle.')
                     else:
-                        warm_reads.append(storage_read_bytes() - warm_io_start)
+                        warm_reads.append(end_io['read_bytes'] - warm_io_start['read_bytes'])
+                        warm_writes.append(end_io['write_bytes'] - warm_io_start['write_bytes'])
                 print(f'Full search {len(elapsed)}: {elapsed[-1]:.3f} ms', flush=True)
                 np.testing.assert_array_equal(qids, query_ids)
                 winners = hits[:, 0]
@@ -218,6 +231,7 @@ def run(args):
                     distance_checks.append(distances[:, 0].copy())
             if args.measure_cold:
                 cold_metrics['warm_process_storage_read_bytes'] = warm_reads
+                cold_metrics['warm_process_storage_write_bytes'] = warm_writes
             with args.documents.open('rb') as f:
                 mapped = np.memmap(f, mode='r', dtype='<f4', shape=(args.rows, DIMS))
                 docs64 = mapped[winners-1].astype(np.float64)
@@ -235,7 +249,7 @@ def run(args):
         released = monitor.read()
     scope = ('Process-cold resident C ABI request including corpus preparation, followed by resident warm sweeps'
              if args.measure_cold else 'One fresh-probe resident C ABI call, k=1; GPU coordinates and norms already resident')
-    return dict(**cold_metrics, scope=scope,
+    return dict(**cold_metrics, scope=scope, warm_profile_capture=args.profile_warm,
                 rows=args.rows, probes=PROBES, dimensions=DIMS, k=1, doc_id_first=1, doc_id_last=args.rows,
                 queries_sha256=hashlib.sha256(queries).hexdigest(), comparisons=args.rows*PROBES,
                 corpus_sha256=digest.hexdigest() if digest is not None else None,
@@ -263,6 +277,9 @@ if __name__ == '__main__':
     mode.add_argument('--hash-documents', action='store_true', help='Hash the actual FP32 prefix during upload')
     mode.add_argument('--measure-cold', action='store_true',
                       help='Time the first entire request in a fresh process, including CUDA and corpus loading')
+    mode.add_argument('--profile-warm', action='store_true',
+                      help='Capture only the first warm search under Nsight Systems using cudaProfilerApi; '
+                           'run separately from latency measurements')
     p.add_argument('--keep-free-mib', type=int, default=1536)
     p.add_argument('--workspace-mib', type=int, default=768)
     args = p.parse_args()

@@ -235,7 +235,24 @@ struct Trial {
   double seconds, read_s, wait_s, normalize_s, kernel_s;
   uint64_t read_bytes, system_read_bytes;
   Winners best;
+  size_t resident_pages = 0;
+  uint64_t vm_swap_kib = 0;
+  long major_faults = 0;
 };
+size_t verify_resident(const Mapping& cache) {
+  const size_t page_size = sysconf(_SC_PAGESIZE);
+  std::vector<unsigned char> pages((cache.bytes + page_size - 1) / page_size);
+  if (mincore(cache.ptr, cache.bytes, pages.data()) != 0)
+    throw std::runtime_error(std::string("mincore: ") + strerror(errno));
+  for (unsigned char entry : pages)
+    if (!(entry & 1)) throw std::runtime_error("a normalized corpus page is absent");
+  return pages.size();
+}
+long major_faults() {
+  struct rusage usage {};
+  if (getrusage(RUSAGE_SELF, &usage) != 0) throw std::runtime_error("getrusage failed");
+  return usage.ru_majflt;
+}
 void print_array(std::ostream& out, const Winners& w, bool ids) {
   out << '[';
   for (int q = 0; q < nq; ++q) {
@@ -249,9 +266,10 @@ void print_array(std::ostream& out, const Winners& w, bool ids) {
 }
 
 int run(int argc, char** argv) {
-  if (argc != 8)
+  const bool require_resident = argc == 9 && std::string(argv[8]) == "--require-resident";
+  if (argc != 8 && !require_resident)
     throw std::invalid_argument(
-        "usage: cpu DOCS.f32 QUERIES.f32 ROWS WARM_RUNS CACHE_MIB THREADS OUT.json");
+        "usage: cpu DOCS.f32 QUERIES.f32 ROWS WARM_RUNS CACHE_MIB THREADS OUT.json [--require-resident]");
   int64_t rows = std::stoll(argv[3]), warm = std::stoi(argv[4]), cache_mib = std::stoll(argv[5]);
   int threads = std::stoi(argv[6]);
   if (rows <= 0 || rows > INT32_MAX || warm < 0 || cache_mib < 0 || cache_mib > 65536 ||
@@ -271,6 +289,8 @@ int run(int argc, char** argv) {
   int64_t cache_rows = std::min(rows, static_cast<int64_t>((cache_mib * 1024 * 1024) / row_bytes));
   if (cache_rows < rows) cache_rows = cache_rows / io_rows * io_rows;
   const uint64_t cache_bytes = cache_rows * row_bytes;
+  if (require_resident && cache_rows != rows)
+    throw std::runtime_error("cache budget must retain the entire normalized corpus");
   const uint64_t available = read_metric("/proc/meminfo", "MemAvailable:") * 1024;
   if (cache_bytes && (cache_bytes > available || available - cache_bytes < (uint64_t{3} << 30)))
     throw std::runtime_error("insufficient available RAM for the chosen prefix and 3 GiB reserve");
@@ -280,6 +300,8 @@ int run(int argc, char** argv) {
   std::vector<Trial> trials;
   trials.reserve(warm + 1);
   for (int trial = 0; trial <= warm; ++trial) {
+    // The preceding sweep's mincore check validated every page before the next sweep.
+    const long faults_before = require_resident ? major_faults() : 0;
     const auto start = (trial == 0 ? cold_start : Clock::now());
     const uint64_t io_before = read_metric("/proc/self/io", "read_bytes:");
     probes = raw_probes;
@@ -323,6 +345,14 @@ int run(int argc, char** argv) {
     const double seconds = elapsed(start);
     const uint64_t system_read = read_metric("/proc/self/io", "read_bytes:") - io_before;
     trials.push_back({seconds, read_s, wait_s, norm_s, compute_s, rb, system_read, best});
+    if (require_resident) {
+      auto& result = trials.back();
+      result.major_faults = major_faults() - faults_before;
+      result.vm_swap_kib = read_metric("/proc/self/status", "VmSwap:");
+      result.resident_pages = verify_resident(cache);
+      if (result.vm_swap_kib || (trial > 0 && (result.major_faults || rb || system_read)))
+        throw std::runtime_error("CPU no-spill verification failed");
+    }
     std::cerr << "sweep=" << trial << " seconds=" << seconds << " read=" << read_s
               << " norm=" << norm_s << " compute=" << compute_s << " wait=" << wait_s
               << " physical_io=" << system_read << std::endl;
@@ -339,7 +369,11 @@ int run(int argc, char** argv) {
     out << "{\"seconds\":" << v.seconds << ",\"read_s\":" << v.read_s
         << ",\"normalize_s\":" << v.normalize_s << ",\"kernel_s\":" << v.kernel_s
         << ",\"wait_s\":" << v.wait_s << ",\"read_bytes\":" << v.read_bytes
-        << ",\"system_read_bytes\":" << v.system_read_bytes << ",\"ids\":";
+        << ",\"system_read_bytes\":" << v.system_read_bytes;
+    if (require_resident)
+      out << ",\"resident_pages\":" << v.resident_pages << ",\"vm_swap_kib\":" << v.vm_swap_kib
+          << ",\"major_faults\":" << v.major_faults;
+    out << ",\"ids\":";
     print_array(out, v.best, true);
     out << ",\"distances\":";
     print_array(out, v.best, false);
