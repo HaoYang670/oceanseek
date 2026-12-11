@@ -58,6 +58,49 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python upstream_freeze_search.py \
 
 A second upstream test, `disk_bbq_sstable_10k_512d_cosine_recall_at_10`, checks 100 separate Top-10 queries over 10,000 synthetic 512-dimensional documents. Upstream compares its DiskBBQ index (`nprobe=1`) with a full-scan oracle and requires average recall of at least 0.95. On the RTX 8000 we compiled the original FP32 fixture generator functions, pinned the resulting corpus in OceanSeek, and submitted its 100 queries in two exact GPU calls (64 + 36). All 1,000 GPU output IDs matched the FP64 oracle in order. The original native DiskBBQ GTest also passed locally with recall@10 = 1.00. Its sources were unchanged; the local-only test build supplied a fail-fast stub for a missing object-storage test header. Its 591 ms case duration includes creating the SSTable, building the index, computing ground truth, searching and asserting correctness. Only recall is comparable across these two checks. [Original generator](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/unittest/storage/blocksstable/vector_index/test_disk_bbq_searcher.cpp#L1747-L1832) · [Original recall loop](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/unittest/storage/blocksstable/vector_index/test_disk_bbq_searcher.cpp#L1888-L1955)
 
+## Scaling the upstream corpus to the RTX 8000 memory limit
+
+We extended the upstream document generator and kept the original **1,000 query vectors, 18 FP32 coordinates and cosine Top-1**. The first 1,000 documents and all queries match the original replay byte-for-byte. The generator writes an independent row for each document, with its one-based row number as its ID. This locally scaled workload uses 640 million generated rows on disk; the largest tested prefix contains **608 million documents**.
+
+| Execution path | Documents | Warm time for all 1,000 queries |
+| --- | ---: | ---: |
+| Native OceanSeek CPU, one exact `LATERAL` SQL | 100,000 | 55.55 s (one warm sweep) |
+| OceanSeek + Sirius, one SQL call | 100,000 | 7.48 ms (median of 7) |
+| OceanSeek + Sirius, one SQL call | 1,000,000 | 40.29 ms (median of 7) |
+| Integration's resident GPU bridge, one call | 1,000,000 | 42.40 ms (median of 3) |
+| Integration's resident GPU bridge, one call | 128,000,000 | 4.73 s (median of 3) |
+| Integration's resident GPU bridge, one call | 608,000,000 | **22.29 s** (median of 3) |
+
+**At 608 million documents**, the coordinates occupied **40.77 GiB** and cosine norms **2.26 GiB**, for **43.03 GiB of searchable corpus state** on the device. The benchmark process peaked at **43.75 GiB**. Board use peaked at **45.00 GiB** including other processes: **93.74% of the physical 48 GiB**, or **95.24% of usable memory** after the driver's 0.76 GiB reservation. The display was active; measured free memory stayed at or above **2.25 GiB**. The host held a separate 4.53 GiB signed document-ID map. The three warm sweeps took 22.21, 22.44 and 22.29 s, each evaluating 608 billion query–document pairs. All 1,000 returned IDs matched the independent exhaustive FP64 oracle; the largest returned-distance error was 2.86 × 10⁻⁷.
+
+**Measurement boundaries.** Native SQL uses real stored vectors, a pinned snapshot, a pre-encoded query batch, and a full result fetch/decode. At 1 million rows the native local-file ingest took 447.32 s and the pin took 372.26 ms separately. SQL enforces a 512 MiB per-session budget and the installed bridge a 1 GiB process budget. The two largest tests therefore used the same Sirius search implementation directly through the [resident C ABI](sirius_resident.cpp) with a separate, opt-in 64 GiB admission limit. That limit counts host IDs as well as device data. The largest bridge measurement includes the 1,000-probe upload, search and returned results; no OceanSeek table of 608 million rows was loaded, and there is no native SQL latency or CPU speedup measurement at that size. [Raw timings, NVML counters, source hashes and correctness checks](upstream-vram-scale-results.json)
+
+From this benchmark directory, use a fresh output directory on a volume with at least 46.08 GB free for the 640M input file. `SIRIUS_ROOT` denotes the pinned Sirius checkout and `P` its CUDA environment. The full stage requires sufficient free GPU memory and host RAM for its ID map. The scale runner checks current free VRAM before allocating and before each search. Reduce `--rows` on a busier or smaller card.
+
+```sh
+mkdir -p "$WORK"
+c++ -std=c++20 -O3 upstream_scale_fixture.cpp -o "$WORK/generate"
+"$WORK/generate" "$WORK/docs.f32" 640000000 4294967295
+"$WORK/generate" "$WORK/q.f32" 1000 1804289383
+SIRIUS_BENCH_RESIDENT_GIB=64 ./build_sirius_host_batch.sh "$SIRIUS_ROOT" "$WORK/libsirius_capacity.so"
+export LD_LIBRARY_PATH="$P/lib:$P/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
+python resident_vram_scale.py --documents "$WORK/docs.f32" --queries "$WORK/q.f32" \
+  --library "$WORK/libsirius_capacity.so" --rows 608000000 --runs 3 --hash-documents \
+  --keep-free-mib 2048 --workspace-mib 640 --output "$WORK/bridge-608000000.json"
+```
+
+The full reference streams document tiles through an independent FP64 cuBLAS matrix multiplication and Top-1 reduction. It never materializes the entire score matrix. The checker also recomputes the FP64 distance of each actual returned document. For the native SQL control, use the connection options described above, set `OB_PASSWORD`, and run against the normal GPU-enabled observer.
+
+```sh
+"$P/bin/nvcc" -std=c++17 -O3 -arch=sm_75 -ccbin "$P/bin/g++" upstream_scale_oracle.cu \
+  -L"$P/lib" -lcublas -o "$WORK/oracle"
+"$WORK/oracle" "$WORK/docs.f32" "$WORK/q.f32" "$WORK" 1000000 128000000 608000000
+python upstream_scale_verify.py --documents "$WORK/docs.f32" --queries "$WORK/q.f32" \
+  --rows 608000000 --oracle "$WORK/oracle-608000000.tsv" --bridge "$WORK/bridge-608000000.json"
+python upstream_native_scale.py "${common[@]}" --corpus "$WORK/docs.f32" --queries "$WORK/q.f32" \
+  --rows 1000000 --load-method local --gpu-runs 7
+```
+
 ## Measured OceanSeek and direct Sirius SQL latency
 
 On one Quadro RTX 8000, OceanSeek returned all 640 neighbors for a newly arrived 64-probe batch in **2.13 ms median** on the primary fixture and **2.18 ms** on the held-out fixture. These times include packing the new FP32 vectors, sending the SQL request, exact cosine search of 32,768 × 768 vectors, fetching the result and decoding it. Both medians beat the historical **2.27 ms** direct Sirius SQL median with probes already in VRAM and the **2.73 ms** acceptance ceiling. Fresh-client p95 was **2.96 ms** and **3.92 ms**, respectively.

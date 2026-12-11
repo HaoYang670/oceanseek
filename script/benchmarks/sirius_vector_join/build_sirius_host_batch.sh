@@ -21,11 +21,18 @@ if [[ ! $arch =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 search_obj=$object_dir/brute_force_search.cu.o
+# A separately built capacity-test library may admit larger resident relations.
+# Default builds and the independent SQL per-session quota keep their normal limits.
+budget_gib=${SIRIUS_BENCH_RESIDENT_GIB:-1}
+if [[ ! $budget_gib =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]]; then
+  echo "SIRIUS_BENCH_RESIDENT_GIB must be a whole number from 1 through 64" >&2
+  exit 2
+fi
 "$prefix/bin/nvcc" --device-link "-arch=sm_$arch" -Xcompiler=-fPIC \
   "$search_obj" -o "$scratch/device_link.o"
 "$prefix/bin/nvcc" -ccbin "${NVCC_CCBIN:-$(command -v g++)}" -O2 "-arch=sm_$arch" -Xcompiler=-fPIC -c \
   "$bench_dir/sirius_row_cosine.cu" -o "$scratch/row_cosine.o"
-"$prefix/bin/g++" -std=c++20 -O2 -fPIC -shared -Wl,-z,defs \
+"$prefix/bin/g++" -std=c++20 -O2 -fPIC -shared -Wl,-z,defs "-DSIRIUS_BENCH_RESIDENT_GIB=$budget_gib" \
   -I"$source_dir/src" -I"$bench_dir/../../../src" \
   -I"$prefix/include/rapids" -I"$prefix/targets/x86_64-linux/include" \
   "$bench_dir/sirius_host_batch.cpp" "$bench_dir/sirius_resident.cpp" "$search_obj" "$scratch/device_link.o" "$scratch/row_cosine.o" \

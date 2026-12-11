@@ -1,0 +1,529 @@
+{
+  "workload": "Exact cosine Top-1; original 1,000 x 18 FP32 probes unchanged. Extended upstream document generator stream. Unique sequential signed document IDs are file row + 1. Original upstream published size is 1,000 documents; all larger cardinalities and timings are local scaling experiments.",
+  "upstream_revision": "55843803438a7d4fbf7a77fd038aab21ac2c3b4c",
+  "environment": {
+    "cpu": "Intel Core i7-10700K",
+    "gpu": "Quadro RTX 8000, 49152 MiB, SM 7.5",
+    "driver": "580.196.07",
+    "sirius_revision": "946eb4093b19b542d67366152732fb690fe74de1",
+    "cuda_toolkit": "12.9",
+    "native_observer": "5.7.25-OceanSeek-v4.6.3.1",
+    "installed_sql_bridge_sha256": "1caa715685325610d0c6244f2a636b6a078172e28dd81bc78ffdd8dccee51ac8",
+    "isolated_capacity_bridge_sha256": "8a083d01afa132cb4b6a92f96e687112a6fecf0997f5de4d983f0c273322aebf"
+  },
+  "fixture": {
+    "format": "little-endian raw FP32, row-major",
+    "rows_generated": 640000000,
+    "largest_gpu_tested_rows": 608000000,
+    "dimensions": 18,
+    "corpus_seed": 4294967295,
+    "probe_seed": 1804289383,
+    "corpus_bytes": 46080000000,
+    "corpus_prefix_sha256": {
+      "1000": "73ffefc3a41bdf5df20a59814f0884faa351ad70321ffd9889316cdeedc28dcb",
+      "100000": "9219a55c5bbef3f86ff94d4f58737ac1587087804ba122165eb1a02a1a06921c",
+      "1000000": "13dfb1a07d324c86c9f8b14e808cfe1158a32736c942676cb8d9cc5b71b6a5f4",
+      "128000000": "de0300bc9f613831623ee339f685dafcf3e6b6bb63729ea1bdccc17e6e3a1f14",
+      "608000000": "22f5fac28a5627324a7f16909ce80c40fb4feb32c38bbf5742aff5d8cb4c508e",
+      "640000000": "32269cee8bd6ef696ce92465b1aaa4ea10d434f2301daa72fde942b8eb400c3f"
+    },
+    "probe_rows": 1000,
+    "probe_bytes": 72000,
+    "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+    "generator_peak_and_elapsed": "generator_elapsed=913.04 seconds cpu=9% peakRSS_KiB=10668",
+    "verification": "File prefix checked against upload digest; its remaining rows were read from disk to finish the same SHA-256 state."
+  },
+  "methods": {
+    "native_sql": "One prepared SIRIUS_SEARCH_BATCH, including SQL, fresh 1,000-probe upload, full fetch/JSON decode, with immutable corpus pinned beforehand. Same full-query native CPU LATERAL control only at 100K. 100K had one first CPU sweep plus one warm CPU sweep; GPU has seven warm samples at each native size. SQL data provisioning/pinning, pre-encoding probes and FP64 checks are outside the warm timers.",
+    "capacity": "One synchronous resident.join_host C ABI call of the integration into its actual Sirius exact cuVS implementation. Explicit lab-only 64-GiB compiled bridge quota (device+host admission); original native observer still has 512 MiB/session and original 1 GiB process bridge. No SQL dispatch/scan/ingestion at 128M or 608M. One first and three warm calls per size, including uploading original queries, GPU query work, returning IDs and distances. Single live corpus per process. Each stage released the GPU before the next. At 608M SHA-256 of uploaded corpus bytes was computed in a separate setup phase. Query timing does not include copying/pinning the corpus or the independent oracle.",
+    "verification": "Independent FP64 conversion and normalization, tiled cuBLAS DGEMM over all documents and all 1000 queries, and independent Top-1 reduction (ties prefer lowest native ID). Reference implemented separately from Sirius; max stage compared 608 billion pairs. Verified its generator stream SHA matches actual uploaded bytes. An independent CPU FP64 implementation checked the reference at 1K and 100K. All generated full rows and outputs use little-endian FP32. NVML sampled at 25 ms; peaks are observed minima/maxima, not an allocation trace."
+  },
+  "native_sql_stages": [
+    {
+      "documents": 100000,
+      "dimension": 18,
+      "queries": 1000,
+      "top_k": 1,
+      "corpus_bytes": 7200000,
+      "corpus_sha256": "9219a55c5bbef3f86ff94d4f58737ac1587087804ba122165eb1a02a1a06921c",
+      "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+      "corpus_ids": "physical row + 1",
+      "all_native_input_coordinates_verified": true,
+      "oracle": "Exhaustive, chunked FP64 cosine over every query and document.",
+      "oracle_ms": 345.174482,
+      "server": "5.7.25-OceanSeek-v4.6.3.1",
+      "load_corpus_ms": 93033.920759,
+      "load_probes_ms": 55.710142,
+      "pin_ms": 826.354786,
+      "query_payload_bytes": 80012,
+      "gpu_single_sql": {
+        "first_ms": 217.931275,
+        "warm_ms": [
+          5.506449,
+          8.413449,
+          7.430442,
+          8.11965,
+          7.921987,
+          7.483284,
+          6.624929
+        ],
+        "warm_median_ms": 7.483284,
+        "checks": [
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8220850472465697e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8220850472465697e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8220850472465697e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8220850472465697e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8220850472465697e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8220850472465697e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8220850472465697e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8220850472465697e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          }
+        ]
+      },
+      "cpu_single_sql": {
+        "first_ms": 50703.228198,
+        "warm_ms": [
+          55546.152134
+        ],
+        "warm_median_ms": 55546.152134,
+        "checks": [
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 1.7710479072174934e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 1.7710479072174934e-07,
+            "max_top1_distance_gap": 4.440892098500626e-16
+          }
+        ],
+        "plan": "===========================================\n|ID|OPERATOR                         |NAME|\n-------------------------------------------\n|0 |NESTED-LOOP JOIN                 |    |\n|1 |\u251c\u2500TABLE FULL SCAN                |p   |\n|2 |\u2514\u2500SUBPLAN SCAN                   |n   |\n|3 |  \u2514\u2500TOP-N SORT                   |    |\n|4 |    \u2514\u2500DISTRIBUTED TABLE FULL SCAN|c   |\n==========================================="
+      },
+      "load_method": "insert"
+    },
+    {
+      "documents": 1000000,
+      "dimension": 18,
+      "queries": 1000,
+      "top_k": 1,
+      "corpus_bytes": 72000000,
+      "corpus_sha256": "13dfb1a07d324c86c9f8b14e808cfe1158a32736c942676cb8d9cc5b71b6a5f4",
+      "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+      "corpus_ids": "physical row + 1",
+      "load_method": "local",
+      "all_native_input_coordinates_verified": true,
+      "oracle": "Exhaustive, chunked FP64 cosine over every query and document.",
+      "oracle_ms": 3417.058068,
+      "server": "5.7.25-OceanSeek-v4.6.3.1",
+      "load_corpus_ms": 447317.420469,
+      "load_probes_ms": 28.102682,
+      "pin_ms": 372.257746,
+      "query_payload_bytes": 80012,
+      "gpu_single_sql": {
+        "first_ms": 42.341445,
+        "warm_ms": [
+          40.081339,
+          43.168637,
+          39.945728,
+          41.918733,
+          40.288655,
+          40.967143,
+          40.223584
+        ],
+        "warm_median_ms": 40.288655,
+        "checks": [
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8658041084997365e-07,
+            "max_top1_distance_gap": 3.3306690738754696e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8658041084997365e-07,
+            "max_top1_distance_gap": 3.3306690738754696e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8658041084997365e-07,
+            "max_top1_distance_gap": 3.3306690738754696e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8658041084997365e-07,
+            "max_top1_distance_gap": 3.3306690738754696e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8658041084997365e-07,
+            "max_top1_distance_gap": 3.3306690738754696e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8658041084997365e-07,
+            "max_top1_distance_gap": 3.3306690738754696e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8658041084997365e-07,
+            "max_top1_distance_gap": 3.3306690738754696e-16
+          },
+          {
+            "exact_fp64_ids": 1000,
+            "max_returned_distance_error": 2.8658041084997365e-07,
+            "max_top1_distance_gap": 3.3306690738754696e-16
+          }
+        ]
+      }
+    }
+  ],
+  "resident_bridge_stages": [
+    {
+      "scope": "One fresh-probe resident C ABI call, k=1; GPU coordinates and norms already resident",
+      "rows": 1000000,
+      "probes": 1000,
+      "dimensions": 18,
+      "k": 1,
+      "doc_id_first": 1,
+      "doc_id_last": 1000000,
+      "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+      "comparisons": 1000000000,
+      "corpus_fp32_bytes": 72000000,
+      "device_norm_bytes": 4000000,
+      "host_id_bytes": 8000000,
+      "keep_free_mib": 2048,
+      "workspace_mib": 768,
+      "nvml_before": {
+        "total": 51539607552,
+        "used": 1334444032,
+        "free": 49394155520,
+        "reserved": 811008000,
+        "process_used": 0
+      },
+      "nvml_initialized": {
+        "total": 51539607552,
+        "used": 1506410496,
+        "free": 49222189056,
+        "reserved": 811008000,
+        "process_used": 171966464
+      },
+      "nvml_pinned": {
+        "total": 51539607552,
+        "used": 1586102272,
+        "free": 49142497280,
+        "reserved": 811008000,
+        "process_used": 251658240
+      },
+      "cuda_pinned": {
+        "free": 49142497280,
+        "total": 50728599552
+      },
+      "nvml_released": {
+        "total": 51539607552,
+        "used": 1508507648,
+        "free": 49220091904,
+        "reserved": 811008000,
+        "process_used": 174063616
+      },
+      "nvml_sampling_interval_ms": 25.0,
+      "nvml_sampled": {
+        "samples": 125,
+        "peak_used": 2125070336,
+        "peak_process_used": 790626304,
+        "minimum_free": 48603529216
+      },
+      "host_peak_rss_bytes": 594386944,
+      "allocate_ms": 53.316560050006956,
+      "host_read_and_ids_ms": 1869.2309670732357,
+      "upload_and_validation_ms": 29.167014930862933,
+      "finalize_ms": 704.6752310125157,
+      "first_search_ms": 122.19662696588784,
+      "warm_ms": [
+        42.08726395154372,
+        43.0351989925839,
+        42.40445198956877
+      ],
+      "median_ms": 42.40445198956877,
+      "winner_distance_max_fp64_error": 2.865879181745967e-07,
+      "verified_input_prefix_sha256": "13dfb1a07d324c86c9f8b14e808cfe1158a32736c942676cb8d9cc5b71b6a5f4",
+      "output_ids_le_i64_sha256": "e6c7ab0d9e2304a77479120c3abdafae3c5db28ff0e8158b328750b7a5bbc1ae",
+      "output_distances_le_f32_sha256": "ecd7dc4901aed9de2b922415c650c91cc64ed849bf78c7982f73d5518b36d9ea",
+      "full_fp64_oracle_check": {
+        "rows": 1000000,
+        "queries": 1000,
+        "dimensions": 18,
+        "top_k": 1,
+        "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+        "oracle_tsv_sha256": "00dd8863e8a9d056250c410ff81a3933e29b3c43635c09b0c6ada320c46abff7",
+        "bridge_check": {
+          "matching_fp64_ids": 1000,
+          "top1_recall": 1.0,
+          "max_reported_distance_error": 2.865879181745967e-07,
+          "max_fp64_distance_above_optimum": 4.440892098500626e-16,
+          "distinct_id_mismatches": []
+        }
+      }
+    },
+    {
+      "scope": "One fresh-probe resident C ABI call, k=1; GPU coordinates and norms already resident",
+      "rows": 128000000,
+      "probes": 1000,
+      "dimensions": 18,
+      "k": 1,
+      "doc_id_first": 1,
+      "doc_id_last": 128000000,
+      "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+      "comparisons": 128000000000,
+      "corpus_fp32_bytes": 9216000000,
+      "device_norm_bytes": 512000000,
+      "host_id_bytes": 1024000000,
+      "keep_free_mib": 2048,
+      "workspace_mib": 768,
+      "nvml_before": {
+        "total": 51539607552,
+        "used": 1345323008,
+        "free": 49383276544,
+        "reserved": 811008000,
+        "process_used": 0
+      },
+      "nvml_initialized": {
+        "total": 51539607552,
+        "used": 1517289472,
+        "free": 49211310080,
+        "reserved": 811008000,
+        "process_used": 171966464
+      },
+      "nvml_pinned": {
+        "total": 51539607552,
+        "used": 11239948288,
+        "free": 39488651264,
+        "reserved": 811008000,
+        "process_used": 9904848896
+      },
+      "cuda_pinned": {
+        "free": 39488651264,
+        "total": 50728599552
+      },
+      "nvml_released": {
+        "total": 51539607552,
+        "used": 1508835328,
+        "free": 49219764224,
+        "reserved": 811008000,
+        "process_used": 174063616
+      },
+      "nvml_sampling_interval_ms": 25.0,
+      "nvml_sampled": {
+        "samples": 10362,
+        "peak_used": 11791499264,
+        "peak_process_used": 10456399872,
+        "minimum_free": 38937100288
+      },
+      "host_peak_rss_bytes": 1761189888,
+      "allocate_ms": 293.31700602779165,
+      "host_read_and_ids_ms": 232562.5892629032,
+      "upload_and_validation_ms": 4947.2135148826055,
+      "finalize_ms": 59.546386008150876,
+      "first_search_ms": 4729.39019597834,
+      "warm_ms": [
+        4839.842030021828,
+        4694.769938010722,
+        4729.9176039523445
+      ],
+      "median_ms": 4729.9176039523445,
+      "winner_distance_max_fp64_error": 3.6210142728698713e-07,
+      "verified_input_prefix_sha256": "de0300bc9f613831623ee339f685dafcf3e6b6bb63729ea1bdccc17e6e3a1f14",
+      "output_ids_le_i64_sha256": "f695fe8b78f6eb23740eaf3be297656989113879d17513e035da0b31a928d651",
+      "output_distances_le_f32_sha256": "0c235adaeeae74b4bb1eb0011eb4fc4e95ba43c10c31e34e53fc1a2f81129f58",
+      "full_fp64_oracle_check": {
+        "rows": 128000000,
+        "queries": 1000,
+        "dimensions": 18,
+        "top_k": 1,
+        "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+        "oracle_tsv_sha256": "6ad17031d17c56b18553f0a6db95998d34d0b90734bac083263138e21e274392",
+        "bridge_check": {
+          "matching_fp64_ids": 1000,
+          "top1_recall": 1.0,
+          "max_reported_distance_error": 3.6210142739800943e-07,
+          "max_fp64_distance_above_optimum": 5.551115123125783e-16,
+          "distinct_id_mismatches": []
+        }
+      }
+    },
+    {
+      "scope": "One fresh-probe resident C ABI call, k=1; GPU coordinates and norms already resident",
+      "rows": 608000000,
+      "probes": 1000,
+      "dimensions": 18,
+      "k": 1,
+      "doc_id_first": 1,
+      "doc_id_last": 608000000,
+      "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+      "comparisons": 608000000000,
+      "corpus_sha256": "22f5fac28a5627324a7f16909ce80c40fb4feb32c38bbf5742aff5d8cb4c508e",
+      "corpus_fp32_bytes": 43776000000,
+      "device_norm_bytes": 2432000000,
+      "host_id_bytes": 4864000000,
+      "keep_free_mib": 2048,
+      "workspace_mib": 640,
+      "nvml_before": {
+        "total": 51539607552,
+        "used": 1332543488,
+        "free": 49396056064,
+        "reserved": 811008000,
+        "process_used": 0
+      },
+      "nvml_initialized": {
+        "total": 51539607552,
+        "used": 1504509952,
+        "free": 49224089600,
+        "reserved": 811008000,
+        "process_used": 171966464
+      },
+      "nvml_pinned": {
+        "total": 51539607552,
+        "used": 47717941248,
+        "free": 3010658304,
+        "reserved": 811008000,
+        "process_used": 46384807936
+      },
+      "cuda_pinned": {
+        "free": 3010658304,
+        "total": 50728599552
+      },
+      "nvml_released": {
+        "total": 51539607552,
+        "used": 1506934784,
+        "free": 49221664768,
+        "reserved": 811008000,
+        "process_used": 174063616
+      },
+      "nvml_sampling_interval_ms": 25.0,
+      "nvml_sampled": {
+        "samples": 11388,
+        "peak_used": 48313794560,
+        "peak_process_used": 46980399104,
+        "minimum_free": 2414804992
+      },
+      "host_peak_rss_bytes": 5498494976,
+      "allocate_ms": 1425.2041860017926,
+      "host_read_and_ids_ms": 109158.9920342085,
+      "corpus_hash_ms": 74776.20217262302,
+      "upload_and_validation_ms": 16822.481829090975,
+      "finalize_ms": 124.38002700218931,
+      "first_search_ms": 22103.024072013795,
+      "warm_ms": [
+        22206.214423000347,
+        22440.17563399393,
+        22289.710290031508
+      ],
+      "median_ms": 22289.710290031508,
+      "winner_distance_max_fp64_error": 2.855074290319948e-07,
+      "verified_input_prefix_sha256": "22f5fac28a5627324a7f16909ce80c40fb4feb32c38bbf5742aff5d8cb4c508e",
+      "output_ids_le_i64_sha256": "32dea86734ade7f775a1b8305dc5402d7e67d4d0b308daff33eb2c0ce2b7421c",
+      "output_distances_le_f32_sha256": "78d3a628a9c87be3e36afb4789029f338b076e3fa7f57f1be2d26cca126e93fc",
+      "full_fp64_oracle_check": {
+        "rows": 608000000,
+        "queries": 1000,
+        "dimensions": 18,
+        "top_k": 1,
+        "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+        "oracle_tsv_sha256": "1b975e2c2a8e860d321ee65f8389e88edd5f01b43b49b9d1b7c848012341af0b",
+        "bridge_check": {
+          "matching_fp64_ids": 1000,
+          "top1_recall": 1.0,
+          "max_reported_distance_error": 2.8550742880995017e-07,
+          "max_fp64_distance_above_optimum": 5.551115123125783e-16,
+          "distinct_id_mismatches": []
+        }
+      }
+    }
+  ],
+  "largest_stage": {
+    "docs": 608000000,
+    "corpus_fp32_gib": 40.76957702636719,
+    "cosine_norms_gib": 2.2649765014648438,
+    "corpus_plus_norms_gib": 43.03455352783203,
+    "host_document_ids_gib": 4.5299530029296875,
+    "process_peak_gib": 43.75390625,
+    "board_used_peak_gib": 44.9957275390625,
+    "board_minimum_free_gib": 2.24896240234375,
+    "board_reserved_gib": 0.75531005859375,
+    "board_total_gib": 48.0,
+    "board_peak_pct_physical": 93.74109903971355,
+    "board_peak_pct_usable": 95.2397562453411,
+    "median_warm_s": 22.289710290031508,
+    "pairs_per_second": 27277160272.10601
+  },
+  "oracle_fingerprints": {
+    "verified_source_bytes": 43776000000,
+    "fp64_stream_seconds": 171.86571403202834,
+    "sha256_at_document_counts": {
+      "1000": "73ffefc3a41bdf5df20a59814f0884faa351ad70321ffd9889316cdeedc28dcb",
+      "100000": "9219a55c5bbef3f86ff94d4f58737ac1587087804ba122165eb1a02a1a06921c",
+      "1000000": "13dfb1a07d324c86c9f8b14e808cfe1158a32736c942676cb8d9cc5b71b6a5f4",
+      "128000000": "de0300bc9f613831623ee339f685dafcf3e6b6bb63729ea1bdccc17e6e3a1f14",
+      "608000000": "22f5fac28a5627324a7f16909ce80c40fb4feb32c38bbf5742aff5d8cb4c508e"
+    },
+    "max_scale_upload_hash_verified": true,
+    "stored_640M_fp32_sha256": "32269cee8bd6ef696ce92465b1aaa4ea10d434f2301daa72fde942b8eb400c3f",
+    "stored_640M_verification": "File prefix checked against upload digest; its remaining rows were read from disk to finish the same SHA-256 state."
+  },
+  "reference_cpu_cross_checks": [
+    {
+      "rows": 1000,
+      "queries": 1000,
+      "dimensions": 18,
+      "top_k": 1,
+      "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+      "oracle_tsv_sha256": "aa23676529fd9fdc405b92d07190101b105c8bef8304cd4c26a8ae2b9119da16",
+      "cpu_oracle_check": {
+        "queries_matching_ids": 1000,
+        "max_abs_distance_error": 4.440892098500626e-16
+      }
+    },
+    {
+      "rows": 100000,
+      "queries": 1000,
+      "dimensions": 18,
+      "top_k": 1,
+      "queries_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+      "oracle_tsv_sha256": "e49fa2da192313e00b29ab0ee9ae1f87197827b13df2357c167bbedb62f47bfc",
+      "cpu_oracle_check": {
+        "queries_matching_ids": 1000,
+        "max_abs_distance_error": 5.551115123125783e-16
+      }
+    }
+  ]
+}

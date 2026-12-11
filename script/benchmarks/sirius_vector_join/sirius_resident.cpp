@@ -24,7 +24,11 @@ namespace {
 thread_local char last_error[1024];
 std::mutex budget_mutex;
 size_t charged_bytes = 0, charged_relations = 0;
-constexpr size_t process_bytes = size_t{1} << 30;
+#ifndef SIRIUS_BENCH_RESIDENT_GIB
+#define SIRIUS_BENCH_RESIDENT_GIB 1
+#endif
+static_assert(SIRIUS_BENCH_RESIDENT_GIB >= 1 && SIRIUS_BENCH_RESIDENT_GIB <= 64);
+constexpr size_t process_bytes = size_t{SIRIUS_BENCH_RESIDENT_GIB} << 30;
 constexpr size_t process_relations = 64;
 
 struct InvalidVector : std::invalid_argument {
