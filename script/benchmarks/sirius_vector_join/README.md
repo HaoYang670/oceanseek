@@ -2,6 +2,46 @@
 
 This experiment evaluates an explicit batch of independent searches over one eligible set of documents. For 64 probes and top-10 retrieval, the result contains up to 640 triples of probe ID, document ID and distance. Each probe gets its own ranking.
 
+## Largest tested corpus with the CPU and GPU searches fully in memory
+
+We replayed the exact-search arm of OceanSeek’s `TestVectorIndexFreeze.with_base` loop. We kept its 1,000 query vectors, 18 FP32 coordinates, cosine distance and Top-1 result, then extended its seeded document generator. [Upstream workload](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_freeze.cpp#L890-L947)
+
+- **331,000,000 documents** fit simultaneously in the optimized CPU worker's host-memory budget and the GPU's device-memory budget, with each worker tested separately. We chose this size using available RAM on the 31.19 GiB host, subtracting 4 GiB for the system and 256 MiB for the runner, then rounding down to a million rows. The desktop RTX 8000 has 48 GiB. Host RAM set the common test size.
+- **6,391,320 documents** fit one GPU snapshot in the current OceanSeek SQL integration. Its 512 MiB per-session budget charges 84 bytes per row at 18 dimensions. That covers 72 bytes of coordinates and a 4-byte cosine norm in VRAM plus an 8-byte document ID in host memory. At this size the comparison includes the original OceanSeek SQL loop.
+
+### 6,391,320 documents through native OceanSeek SQL
+
+| Exact path for the same 1,000 queries | Cold | Next warm | Fresh cold/warm pairs |
+| --- | ---: | ---: | ---: |
+| Original OceanSeek CPU, 1,000 sequential SQL statements | 875.500 s | 870.961 s | 1 |
+| Optimized eight-core CPU, one batch outside SQL | **0.743 s** | 0.549 s | 3 |
+| OceanSeek + Sirius, one batch SQL after snapshot pin | 2.290 s | **0.235 s** | 3 |
+
+Three-pair values are medians. Warm GPU SQL was **2.34×** faster than the optimized CPU batch and **3,705×** faster than the original exact CPU loop. Cold GPU SQL was **382×** faster than the original loop. The standalone CPU batch finished its cold request **3.08×** faster than GPU SQL. The GPU's cold timer includes the native snapshot scan and pin, which took a median **2.006 s**. All exact paths matched all 1,000 FP64 reference document IDs in every sweep.
+
+The original CPU plan used a table full scan and Top-N sort for each query. Both full sweeps examined **6,391,320,000** document rows. The audit captured all 1,000 SQL statements in each sweep. It recorded 26,995 physical reads cold and **zero** warm, with 26,777,000 warm data-block cache hits. SQL workarea counters recorded zero one-pass and multipass executions. The optimized CPU used 457.3 MiB peak RSS, retained every corpus page in RAM and read zero document bytes warm.
+
+Each warm GPU SQL sweep recorded one statement, zero physical or logical table-block reads, zero table rows scanned and zero workarea spills. The observer's measured GPU-process peak was 1.12 GiB. A separate replay using the exact installed shared library confirmed a 72,000-byte query upload, 12,000 bytes downloaded and exclusively device-backed GPU workspace. The snapshot includes 438.86 MiB of FP32 coordinates plus its norms in VRAM. Host staging during the initial pin and the host ID map are included in the implementation.
+
+The SQL CPU and GPU results use independent restarts of the dedicated observer, with database files persisted and the host filesystem cache retained. Each warm request immediately follows the cold one on the same connection. The standalone CPU used a fresh process with the input file evicted and enough host memory for the full normalized matrix. The machine had eight physical CPU cores and 31.19 GiB RAM. The SQL tenant had four CPU units and 5 GiB effective memory during these searches (6 GiB aggregate unit). Swap was disabled for the observer and each worker. Cold reads of the persisted source tables are recorded separately from search spill.
+
+To replay, use the 300,000-row native preparation example below with `--rows 6391320 --exact-only` and the full fixture file. Run the `point-exact` and `gpu` arms after independent observer restarts. For complete SQL audit coverage across the long point-query loop, use `--workarea-stats --audit-poll-seconds 75`. The optional poller reads the audit view on a separate SQL connection. Run the CPU comparator with `6391320 1 439 8 "$WORK/cpu-small.json" --require-resident`. [Raw cold/warm samples, SQL audits and CUDA evidence](upstream-max-no-spill-results.json)
+
+### 331 million documents through the CPU and GPU backends
+
+| Exact search, 1,000 queries | Cold median (range) | Next warm median (range) |
+| --- | ---: | ---: |
+| Optimized eight-core CPU outside SQL | 37.71 s (37.36–44.28) | 27.95 s (27.68–32.37) |
+| OceanSeek integration's Sirius GPU bridge, capacity build | 41.15 s (40.84–41.62) | 12.12 s (12.10–12.22) |
+
+The CPU completed the median cold request **1.09× faster**. The GPU completed the median warm request **2.31× faster**. Each row summarizes three fresh processes. Cold starts with zero source pages in the operating system's file cache and includes loading, preparation and the first search through result return. Warm repeats the same 1,000 queries against the resident corpus. These measurements call the CPU worker and GPU bridge directly. Native OceanSeek SQL timings belong to the smaller, session-limited comparison.
+
+The CPU worker peaked at **22.21 GiB RSS**. All 5,818,360 pages of the normalized 22.20 GiB corpus were resident after each sweep. Every warm sweep had zero logical corpus reads, physical disk reads and major page faults. Linux swap was disabled for each benchmark process and measured peak swap was zero. At least **4.77 GiB** of host memory remained available during the CPU trials.
+
+The GPU held **23.43 GiB** of coordinates and norms in VRAM. Peak process use including workspace and runtime was **24.12 GiB**. The separate 2.47 GiB host ID map translates returned row numbers to document IDs. Warm disk reads and writes were zero. A separate Nsight Systems capture of a complete warm request saw one 72,000-byte query upload and two result downloads totaling 12,000 bytes. All captured temporary GPU allocations used device memory. The independent streamed FP64 reference checked every returned Top-1 ID. [Per-trial timings, residency checks, profiler counters and reference validation](upstream-max-no-spill-results.json)
+
+For reproduction, use the fixture, OpenBLAS worker, capacity bridge and FP64 oracle build commands in the scaling section below. Evict the source prefix with `upstream_scale_file_cache.py --rows 331000000 --evict` and verify that its `after.resident_pages` is zero before each cold process. Pass `331000000 1 22728 8 "$WORK/cpu.json" --require-resident` after the input filenames to the CPU worker. Use `--rows 331000000 --runs 1 --measure-cold --workspace-mib 768 --keep-free-mib 2048` for the GPU driver. We ran the timed processes in separate cgroup v2 units with `MemorySwapMax=0`. For the separate transfer audit, use `nsys profile --trace=cuda --capture-range=cudaProfilerApi --capture-range-end=stop --cuda-memory-usage=true --cuda-um-cpu-page-faults=true --cuda-um-gpu-page-faults=true` and pass `--profile-warm` to the driver.
+
 ## Replaying a search loop from upstream OceanSeek
 
 OceanSeek's `TestVectorIndexFreeze.with_base` preloads 1,000 18-dimensional vectors into a heap table, builds a cosine HNSW_SQ index, then issues 1,000 individual Top-1 searches before it starts concurrent writers. Each SQL statement computes the set difference between an exact Top-1 search and an approximate Top-1 search. An empty result means they returned the same ID. Upstream uses this to exercise its index; it does not publish latency or a speedup for this loop. [Table, index and read-only phase](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_freeze.cpp#L890-L947) · [Loop count](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_freeze.cpp#L161) · [Data generator and original SQL](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_utils.cpp#L44-L130)
@@ -57,46 +97,6 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python upstream_freeze_search.py \
 ```
 
 A second upstream test, `disk_bbq_sstable_10k_512d_cosine_recall_at_10`, checks 100 separate Top-10 queries over 10,000 synthetic 512-dimensional documents. Upstream compares its DiskBBQ index (`nprobe=1`) with a full-scan oracle and requires average recall of at least 0.95. On the RTX 8000 we compiled the original FP32 fixture generator functions, pinned the resulting corpus in OceanSeek, and submitted its 100 queries in two exact GPU calls (64 + 36). All 1,000 GPU output IDs matched the FP64 oracle in order. The original native DiskBBQ GTest also passed locally with recall@10 = 1.00. Its sources were unchanged; the local-only test build supplied a fail-fast stub for a missing object-storage test header. Its 591 ms case duration includes creating the SSTable, building the index, computing ground truth, searching and asserting correctness. Only recall is comparable across these two checks. [Original generator](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/unittest/storage/blocksstable/vector_index/test_disk_bbq_searcher.cpp#L1747-L1832) · [Original recall loop](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/unittest/storage/blocksstable/vector_index/test_disk_bbq_searcher.cpp#L1888-L1955)
-
-## Largest tested corpus with the CPU and GPU searches fully in memory
-
-We kept the 1,000 query vectors, 18 FP32 coordinates, cosine distance and Top-1 result from the upstream loop. Two limits determine how much of the generated document sequence can be tested on this machine.
-
-- **331,000,000 documents** fit simultaneously in the optimized CPU worker's host-memory budget and the GPU's device-memory budget, with each worker tested separately. We chose this size using available RAM on the 31.19 GiB host, subtracting 4 GiB for the system and 256 MiB for the runner, then rounding down to a million rows. The desktop RTX 8000 has 48 GiB. Host RAM set the common test size.
-- **6,391,320 documents** fit one GPU snapshot in the current OceanSeek SQL integration. Its 512 MiB per-session budget charges 84 bytes per row at 18 dimensions. That covers 72 bytes of coordinates and a 4-byte cosine norm in VRAM plus an 8-byte document ID in host memory. At this size the comparison includes the original OceanSeek SQL loop.
-
-### 6,391,320 documents through native OceanSeek SQL
-
-| Exact path for the same 1,000 queries | Cold | Next warm | Fresh cold/warm pairs |
-| --- | ---: | ---: | ---: |
-| Original OceanSeek CPU, 1,000 sequential SQL statements | 875.500 s | 870.961 s | 1 |
-| Optimized eight-core CPU, one batch outside SQL | **0.743 s** | 0.549 s | 3 |
-| OceanSeek + Sirius, one batch SQL after snapshot pin | 2.290 s | **0.235 s** | 3 |
-
-Three-pair values are medians. Warm GPU SQL was **2.34×** faster than the optimized CPU batch and **3,705×** faster than the original exact CPU loop. Cold GPU SQL was **382×** faster than the original loop. The standalone CPU batch finished its cold request **3.08×** faster than GPU SQL. The GPU's cold timer includes the native snapshot scan and pin, which took a median **2.006 s**. All exact paths matched all 1,000 FP64 reference document IDs in every sweep.
-
-The original CPU plan used a table full scan and Top-N sort for each query. Both full sweeps examined **6,391,320,000** document rows. The audit captured all 1,000 SQL statements in each sweep. It recorded 26,995 physical reads cold and **zero** warm, with 26,777,000 warm data-block cache hits. SQL workarea counters recorded zero one-pass and multipass executions. The optimized CPU used 457.3 MiB peak RSS, retained every corpus page in RAM and read zero document bytes warm.
-
-Each warm GPU SQL sweep recorded one statement, zero physical or logical table-block reads, zero table rows scanned and zero workarea spills. The observer's measured GPU-process peak was 1.12 GiB. A separate replay using the exact installed shared library confirmed a 72,000-byte query upload, 12,000 bytes downloaded and exclusively device-backed GPU workspace. The snapshot includes 438.86 MiB of FP32 coordinates plus its norms in VRAM. Host staging during the initial pin and the host ID map are included in the implementation.
-
-The SQL CPU and GPU results use independent restarts of the dedicated observer, with database files persisted and the host filesystem cache retained. Each warm request immediately follows the cold one on the same connection. The standalone CPU used a fresh process with the input file evicted and enough host memory for the full normalized matrix. The machine had eight physical CPU cores and 31.19 GiB RAM. The SQL tenant had four CPU units and 5 GiB effective memory during these searches (6 GiB aggregate unit). Swap was disabled for the observer and each worker. Source table reads during cold startup and disk use while loading tables or building an index are reported separately from search spill.
-
-To replay, use the 300,000-row native preparation example below with `--rows 6391320` and the full fixture file. Run the `point-exact` and `gpu` arms after independent observer restarts. For complete SQL audit coverage across the long point-query loop, use `--workarea-stats --audit-poll-seconds 75`. The optional poller reads the audit view on a separate SQL connection. Run the CPU comparator with `6391320 1 439 8 "$WORK/cpu-small.json" --require-resident`. [Raw cold/warm samples, SQL audits and CUDA evidence](upstream-max-no-spill-results.json)
-
-### 331 million documents through the CPU and GPU backends
-
-| Exact search, 1,000 queries | Cold median (range) | Next warm median (range) |
-| --- | ---: | ---: |
-| Optimized eight-core CPU outside SQL | 37.71 s (37.36–44.28) | 27.95 s (27.68–32.37) |
-| OceanSeek integration's Sirius GPU bridge, capacity build | 41.15 s (40.84–41.62) | 12.12 s (12.10–12.22) |
-
-The CPU completed the median cold request **1.09× faster**. The GPU completed the median warm request **2.31× faster**. Each row summarizes three fresh processes. Cold starts with zero source pages in the operating system's file cache and includes loading, preparation and the first search through result return. Warm repeats the same 1,000 queries against the resident corpus. These measurements call the CPU worker and GPU bridge directly. Native OceanSeek SQL timings belong to the smaller, session-limited comparison.
-
-The CPU worker peaked at **22.21 GiB RSS**. All 5,818,360 pages of the normalized 22.20 GiB corpus were resident after each sweep. Every warm sweep had zero logical corpus reads, physical disk reads and major page faults. Linux swap was disabled for each benchmark process and measured peak swap was zero. At least **4.77 GiB** of host memory remained available during the CPU trials.
-
-The GPU held **23.43 GiB** of coordinates and norms in VRAM. Peak process use including workspace and runtime was **24.12 GiB**. The separate 2.47 GiB host ID map translates returned row numbers to document IDs. Warm disk reads and writes were zero. A separate Nsight Systems capture of a complete warm request saw one 72,000-byte query upload and two result downloads totaling 12,000 bytes. All captured temporary GPU allocations used device memory. The independent streamed FP64 reference checked every returned Top-1 ID. [Per-trial timings, residency checks, profiler counters and reference validation](upstream-max-no-spill-results.json)
-
-For reproduction, use the fixture, OpenBLAS worker, capacity bridge and FP64 oracle build commands in the scaling section below. Evict the source prefix with `upstream_scale_file_cache.py --rows 331000000 --evict` and verify that its `after.resident_pages` is zero before each cold process. Pass `331000000 1 22728 8 "$WORK/cpu.json" --require-resident` after the input filenames to the CPU worker. Use `--rows 331000000 --runs 1 --measure-cold --workspace-mib 768 --keep-free-mib 2048` for the GPU driver. We ran the timed processes in separate cgroup v2 units with `MemorySwapMax=0`. For the separate transfer audit, use `nsys profile --trace=cuda --capture-range=cudaProfilerApi --capture-range-end=stop --cuda-memory-usage=true --cuda-um-cpu-page-faults=true --cuda-um-gpu-page-faults=true` and pass `--profile-warm` to the driver.
 
 ## RAM-fit comparison: original OceanSeek CPU, optimized CPU, and integrated GPU
 

@@ -119,14 +119,15 @@ def prepare(args, cur, ps):
                 ids.append(int(cur.lastrowid))
             if len(set(ids)) != COUNT:
                 raise ValueError('Expected a unique auto-increment ID per document')
-        cur.execute(f'CREATE VECTOR INDEX vec_idx1 ON {native}(embedding) '
-                    'WITH (distance=cosine,type=hnsw_sq,lib=vsag)')
+        if not args.exact_only:
+            cur.execute(f'CREATE VECTOR INDEX vec_idx1 ON {native}(embedding) '
+                        'WITH (distance=cosine,type=hnsw_sq,lib=vsag)')
         create(mirror, '(c1 BIGINT PRIMARY KEY, embedding VECTOR(18))')
         cur.execute(f'INSERT INTO {mirror} SELECT c1,embedding FROM {native}')
         create(probe, '(qid BIGINT PRIMARY KEY, embedding VECTOR(18))')
         cur.executemany(f'INSERT INTO {probe} VALUES (?,?)', list(enumerate(probes_text)))
         manifest = dict(tag=args.tag, database=args.database, upstream=UPSTREAM,
-                        query_seed=args.query_seed, corpus_rows=len(docs),
+                        query_seed=args.query_seed, corpus_rows=len(docs), exact_only=args.exact_only,
                         corpus_f32_sha256=sha256(docs).hexdigest(),
                         probes_f32_sha256=sha256(probes).hexdigest())
         if scaled:
@@ -146,7 +147,7 @@ def prepare(args, cur, ps):
             json.dump(manifest, f, indent=2)
             f.write('\n')
         on_error.pop_all()
-    return dict(phase='prepare', tag=args.tag, rows=len(docs), dims=DIMS,
+    return dict(phase='prepare', tag=args.tag, rows=len(docs), dims=DIMS, exact_only=args.exact_only,
                 source_mirror_probe_tables_verified_fp32=True,
                 corpus_f32_sha256=manifest['corpus_f32_sha256'], probes_f32_sha256=manifest['probes_f32_sha256'])
 
@@ -276,6 +277,8 @@ def connect(args):
 
 
 def measure(args, cur, ps, manifest, sampler=None, telemetry=None):
+    if args.arm == 'point-ann' and manifest.get('exact_only', False):
+        raise ValueError('point-ann requires an HNSW_SQ index, but this fixture was prepared with --exact-only')
     native, mirror, probe = table_names(args.tag)
     docs_text, probes_text = fixture(manifest['query_seed'])
     docs, probes = matrix(docs_text), matrix(probes_text)
@@ -417,6 +420,8 @@ def main():
     parser.add_argument('--query-seed', type=int, default=1804289383, help='Used during prepare')
     parser.add_argument('--corpus', type=Path, help='Prepare the specified prefix of an upstream 18D FP32 file')
     parser.add_argument('--rows', type=int, default=COUNT, help='Number of documents during prepare')
+    parser.add_argument('--exact-only', action='store_true',
+                        help='Prepare the native, GPU mirror and probe tables without building the HNSW_SQ index')
     parser.add_argument('--load-method', choices=('local', 'insert'), default='local',
                         help='Scaled prepare only: LOAD DATA LOCAL INFILE or batched INSERT')
     parser.add_argument('--timeout-s', type=int, default=600)
@@ -428,6 +433,8 @@ def main():
                         help='Measure only: poll SQL audit on a separate connection during long sweeps '
                              'and collect workarea deltas; default 0 disables polling')
     args = parser.parse_args()
+    if args.exact_only and args.phase != 'prepare':
+        parser.error('--exact-only applies only during prepare')
     if (not math.isfinite(args.audit_poll_seconds) or args.audit_poll_seconds < 0
             or (args.audit_poll_seconds and args.phase != 'measure')):
         parser.error('--audit-poll-seconds requires a nonnegative finite interval and is used only during measure')
