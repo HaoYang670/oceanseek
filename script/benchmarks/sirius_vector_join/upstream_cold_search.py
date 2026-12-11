@@ -9,9 +9,11 @@ import argparse
 from contextlib import ExitStack
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
+from threading import Event, Thread
 from time import perf_counter_ns, time_ns
 
 import mariadb
@@ -178,19 +180,102 @@ def audit_native_queries(cur, windows):
                                       if all(s['audited_disk_reads'] is not None for s in samples) else None),
                   sql_ids_observed=len(ids), cold_then_warm=samples)
     if ids:
-        ids = tuple(sorted(ids))
-        placeholders = ','.join('?' for _ in ids)
-        values = fetch(cur, 'SELECT OPERATION_TYPE,TOTAL_EXECUTIONS,ONEPASS_EXECUTIONS,'
-                       'MULTIPASSES_EXECUTIONS,MAX_TEMPSEG_SIZE,LAST_TEMPSEG_SIZE '
-                       f'FROM oceanbase.V$SQL_WORKAREA WHERE SQL_ID IN ({placeholders})', ids)
-        report['workareas'] = [dict(operation=row[0], executions=int(row[1] or 0),
-                                    onepass=int(row[2] or 0), multipass=int(row[3] or 0),
-                                    max_tempseg_bytes=int(row[4] or 0), last_tempseg_bytes=int(row[5] or 0))
-                               for row in values]
+        report['workareas'] = workareas_for_ids(cur, ids)
     return report
 
 
-def measure(args, cur, ps, manifest):
+def workareas_for_ids(cur, ids):
+    ids = tuple(sorted(ids))
+    placeholders = ','.join('?' for _ in ids)
+    values = fetch(cur, 'SELECT OPERATION_TYPE,TOTAL_EXECUTIONS,ONEPASS_EXECUTIONS,'
+                   'MULTIPASSES_EXECUTIONS,MAX_TEMPSEG_SIZE,LAST_TEMPSEG_SIZE '
+                   f'FROM oceanbase.V$SQL_WORKAREA WHERE SQL_ID IN ({placeholders})', ids)
+    return [dict(operation=row[0], executions=int(row[1] or 0), onepass=int(row[2] or 0),
+                 multipass=int(row[3] or 0), max_tempseg_bytes=int(row[4] or 0),
+                 last_tempseg_bytes=int(row[5] or 0)) for row in values]
+
+
+class AuditSampler:
+    counters = ('DISK_READS', 'MEMSTORE_READ_ROW_COUNT', 'SSSTORE_READ_ROW_COUNT', 'DATA_BLOCK_READ_CNT',
+                'DATA_BLOCK_CACHE_HIT', 'INDEX_BLOCK_READ_CNT', 'INDEX_BLOCK_CACHE_HIT', 'USER_IO_WAIT_TIME')
+
+    def __init__(self, args):
+        self.args = args
+        self.stop_event = Event()
+        self.thread = None
+        self.error = None
+        self.records = {}
+        self.reads = 0
+
+    def start(self, sid):
+        self.sid = sid
+        self.since = time_ns() // 1000
+        self.thread = Thread(target=self.poll)
+        self.thread.start()
+
+    def read(self, cur):
+        # ObExecuteMode in ob_sql_define.h: client text (2) and prepared execute (6).
+        # Prepared-statement setup, internal SQL and distributed subtasks have their own audit rows.
+        cols = ','.join(self.counters)
+        rows = fetch(cur, f'SELECT REQUEST_TIME,REQUEST_ID,SQL_ID,{cols} FROM oceanbase.GV$OB_SQL_AUDIT '
+                     'WHERE SID=? AND REQUEST_TIME>=? AND REQUEST_TYPE IN (2,6) '
+                     'AND IS_INNER_SQL=0 AND IS_EXECUTOR_RPC=0', (self.sid, self.since))
+        for start, request_id, sql_id, *counts in rows:
+            self.records[(int(start), int(request_id))] = (sql_id, counts)
+        self.reads += 1
+
+    def poll(self):
+        try:
+            with connect(self.args) as con, con.cursor() as cur:
+                while not self.stop_event.wait(self.args.audit_poll_seconds):
+                    self.read(cur)
+        except mariadb.Error as exc:
+            self.error = str(exc)
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join()
+
+    def report(self, cur, windows, arm):
+        self.stop()
+        if cur is not None and self.thread is not None:
+            try:
+                self.read(cur)  # Include requests that finished after the last background poll.
+            except mariadb.Error as exc:
+                self.error = str(exc)
+        ids = set()
+        samples = []
+        for i, (begin, end) in enumerate(windows):
+            rows = [row for (start, _), row in self.records.items() if begin <= start <= end]
+            ids.update(sql_id for sql_id, _ in rows if sql_id)
+            counts = {key.lower(): (sum(int(row[1][j]) for row in rows)
+                                    if rows and all(row[1][j] is not None for row in rows) else None)
+                      for j, key in enumerate(self.counters)}
+            expected = COUNT if arm.startswith('point-') else (3 if arm == 'gpu' and i == 0 else 1)
+            samples.append(dict(audited_statements=len(rows), expected_statements=expected,
+                                complete=len(rows) == expected, audited_disk_reads=counts.pop('disk_reads'), **counts))
+        observed_io = [s['audited_disk_reads'] for s in samples]
+        report = dict(audited_statements=sum(s['audited_statements'] for s in samples),
+                      audited_disk_reads=sum(observed_io) if all(x is not None for x in observed_io) else None,
+                      sql_ids_observed=len(ids), cold_then_warm=samples, complete=all(s['complete'] for s in samples),
+                      successful_reads=self.reads, poll_interval_seconds=self.args.audit_poll_seconds)
+        if self.error is not None:
+            report['unavailable'] = self.error
+        if ids and cur is not None:
+            try:
+                report['workareas'] = workareas_for_ids(cur, ids)
+            except mariadb.Error as exc:
+                report['workareas_unavailable'] = str(exc)
+        return report
+
+
+def connect(args):
+    return mariadb.connect(host=args.host, port=args.port, user=args.user, database=args.database,
+                           password=os.getenv('OB_PASSWORD', ''), autocommit=True)
+
+
+def measure(args, cur, ps, manifest, sampler=None, telemetry=None):
     native, mirror, probe = table_names(args.tag)
     docs_text, probes_text = fixture(manifest['query_seed'])
     docs, probes = matrix(docs_text), matrix(probes_text)
@@ -246,13 +331,14 @@ def measure(args, cur, ps, manifest):
         return dict(matching_top1=COUNT, queries=COUNT, recall_at_1=1.0, max_abs_distance_error=error)
 
     snapshots = []
-    counter_error = None
+    counter_error = sampler.error if sampler and telemetry is None else None
+    collect_workarea = args.workarea_stats or sampler is not None
 
     def sample_workarea():
         nonlocal counter_error
-        if args.workarea_stats and counter_error is None:
+        if collect_workarea and counter_error is None:
             try:
-                snapshots.append(workarea_counters(cur))
+                snapshots.append(workarea_counters(telemetry if sampler else cur))
             except (mariadb.Error, ValueError) as exc:
                 counter_error = str(exc)
 
@@ -288,7 +374,7 @@ def measure(args, cur, ps, manifest):
                         'lateral': ('NESTED-LOOP JOIN', 'TOP-N SORT', 'TABLE FULL SCAN')}[args.arm]
             if not all(op in plan for op in required):
                 raise ValueError(f'Unexpected {args.arm} plan: {plan}')
-            if args.workarea_stats:
+            if args.workarea_stats and sampler is None:
                 try:
                     audit = audit_native_queries(cur, windows)
                 except mariadb.Error as exc:
@@ -297,12 +383,17 @@ def measure(args, cur, ps, manifest):
         if handle is not None:
             fetch(ps, 'SELECT DBMS_VECTOR.SIRIUS_UNPIN(?)', (handle,))
     evidence = {}
-    if args.workarea_stats:
+    if collect_workarea:
         evidence['workarea'] = dict(scope='Local observer, tenant-wide, outside timed sections',
                                     snapshots=snapshots, error=counter_error,
                                     deltas=[{key: right[key] - left[key] for key in left}
                                             for left, right in zip(snapshots, snapshots[1:])])
-        if plan_sql:
+        if sampler is not None:
+            audit = sampler.report(telemetry, windows, args.arm)
+            for i, sample in enumerate(audit['cold_then_warm']):
+                deltas = evidence['workarea']['deltas']
+                sample['tenant_workarea_delta'] = deltas[i] if i < len(deltas) else None
+        if plan_sql or sampler is not None:
             evidence['query_audit'] = audit
     return dict(phase='measure', upstream=UPSTREAM, arm=args.arm, rows=len(manifest['doc_ids']), queries=COUNT, dims=DIMS, k=1,
                 query_seed=manifest['query_seed'], corpus_f32_sha256=manifest['corpus_f32_sha256'],
@@ -333,22 +424,38 @@ def main():
     parser.add_argument('--warm-runs', type=int, default=1)
     parser.add_argument('--workarea-stats', action='store_true',
                         help='Collect optional tenant workarea spill deltas and native query audit outside timing')
+    parser.add_argument('--audit-poll-seconds', type=float, default=0,
+                        help='Measure only: poll SQL audit on a separate connection during long sweeps '
+                             'and collect workarea deltas; default 0 disables polling')
     args = parser.parse_args()
+    if (not math.isfinite(args.audit_poll_seconds) or args.audit_poll_seconds < 0
+            or (args.audit_poll_seconds and args.phase != 'measure')):
+        parser.error('--audit-poll-seconds requires a nonnegative finite interval and is used only during measure')
     if (args.timeout_s <= 0 or not COUNT <= args.rows <= np.iinfo(np.int32).max
             or (args.rows != COUNT and not args.corpus) or (args.corpus and args.phase != 'prepare')):
         parser.error('--corpus and --rows are prepare options; rows must fit the native INT primary key')
     names = table_names(args.tag)
     if not 0 <= args.query_seed < 2**32 or args.warm_runs < 0 or (args.phase == 'measure' and not args.arm):
         parser.error('Use a uint32 seed, a nonnegative --warm-runs and an --arm for measure')
-    with mariadb.connect(host=args.host, port=args.port, user=args.user, database=args.database,
-                         password=os.getenv('OB_PASSWORD', ''), autocommit=True) as con, con.cursor() as cur, con.cursor(binary=True) as ps:
+    with connect(args) as con, con.cursor() as cur, con.cursor(binary=True) as ps:
         cur.execute(f'SET ob_query_timeout={args.timeout_s * 1000000}')
         if args.phase == 'prepare':
             result = prepare(args, cur, ps)
         else:
             manifest = load_manifest(args.manifest, args.tag, args.database)
             if args.phase == 'measure':
-                result = measure(args, cur, ps, manifest)
+                with ExitStack() as stack:
+                    sampler = telemetry = None
+                    if args.audit_poll_seconds:
+                        sampler = AuditSampler(args)
+                        try:
+                            audit_con = stack.enter_context(connect(args))
+                            telemetry = stack.enter_context(audit_con.cursor())
+                            sampler.start(int(fetch(cur, 'SELECT CONNECTION_ID()')[0][0]))
+                            stack.callback(sampler.stop)
+                        except mariadb.Error as exc:
+                            sampler.error = str(exc)
+                    result = measure(args, cur, ps, manifest, sampler, telemetry)
             else:
                 for table in reversed(names):
                     cur.execute(f'DROP TABLE IF EXISTS {table}')

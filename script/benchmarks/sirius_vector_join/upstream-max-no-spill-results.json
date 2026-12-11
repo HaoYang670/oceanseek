@@ -12,7 +12,10 @@
     "cpu_physical_cores": 8,
     "cpu_logical_processors": 16,
     "native_tenant_cpu_units": 4,
-    "native_tenant_memory_gib": 4,
+    "native_observer_memory_gib": 13,
+    "native_original_effective_user_tenant_gib": 4,
+    "native_measured_effective_user_tenant_gib": 5,
+    "native_measured_aggregate_unit_gib": 6,
     "word_size_bits": 64
   },
   "workload": {
@@ -912,7 +915,423 @@
     "warm_optimized_cpu_over_gpu": 2.305278253906703,
     "cold_optimized_cpu_over_gpu": 0.9162598770362141
   },
-  "native_sql": {},
+  "native_sql": {
+    "point-exact": {
+      "cold_median_ms": 875499.704178,
+      "next_warm_median_ms": 870961.19237,
+      "trials": [
+        {
+          "rows": 6391320,
+          "queries": 1000,
+          "arm": "point-exact",
+          "process_started_at": "2026-12-11T08:30:43.262004866Z",
+          "restart_s_excluded": 34.41174831800163,
+          "corpus_sha256": "9c32514f0f6688ef077d38af4cc8cfec6f9c4a0e3235518a6aa9f157918f95a2",
+          "query_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+          "sweeps": [
+            {
+              "sweep": "cold",
+              "total_ms": 875499.704178,
+              "search_ms": 875499.703669,
+              "query_audit": {
+                "statements": 1000,
+                "disk_reads": 26995,
+                "memstore_read_row_count": 0,
+                "ssstore_read_row_count": 6391320000,
+                "data_block_read_cnt": 26777,
+                "data_block_cache_hit": 26750223,
+                "index_block_read_cnt": 217,
+                "index_block_cache_hit": 216783,
+                "user_io_wait_time": 0
+              },
+              "workarea_deltas": {
+                "optimal": 824,
+                "onepass": 0,
+                "multipass": 0
+              },
+              "checks": {
+                "queries": 1000,
+                "fp64_top1_matches": 1000,
+                "max_excess_cosine_distance": 6.661338147750939e-16
+              }
+            },
+            {
+              "sweep": "warm1",
+              "total_ms": 870961.19237,
+              "search_ms": 870961.190922,
+              "query_audit": {
+                "statements": 1000,
+                "disk_reads": 0,
+                "memstore_read_row_count": 0,
+                "ssstore_read_row_count": 6391320000,
+                "data_block_read_cnt": 0,
+                "data_block_cache_hit": 26777000,
+                "index_block_read_cnt": 0,
+                "index_block_cache_hit": 217000,
+                "user_io_wait_time": 0
+              },
+              "workarea_deltas": {
+                "optimal": 807,
+                "onepass": 0,
+                "multipass": 0
+              },
+              "checks": {
+                "queries": 1000,
+                "fp64_top1_matches": 1000,
+                "max_excess_cosine_distance": 6.661338147750939e-16
+              }
+            }
+          ],
+          "cold_components_ms": {},
+          "plan": "==========================================\n|ID|OPERATOR         |NAME               |\n------------------------------------------\n|0 |TOP-N SORT       |                   |\n|1 |\u2514\u2500TABLE FULL SCAN|cold_doc_cap6391320|\n==========================================",
+          "workarea_rows": [],
+          "cgroup_nvml_peaks": {
+            "ready": {
+              "samples": 1,
+              "observer_vram": 0,
+              "board_used": 1143209984,
+              "cgroup_host_bytes": 4299022336,
+              "cgroup_swap_bytes": 0
+            },
+            "cold-search": {
+              "samples": 17306,
+              "observer_vram": 0,
+              "board_used": 1150877696,
+              "cgroup_host_bytes": 5871329280,
+              "cgroup_swap_bytes": 0
+            },
+            "warm1-search": {
+              "samples": 17218,
+              "observer_vram": 0,
+              "board_used": 1157038080,
+              "cgroup_host_bytes": 6142894080,
+              "cgroup_swap_bytes": 0
+            }
+          },
+          "audit_error": null
+        }
+      ]
+    },
+    "gpu": {
+      "cold_median_ms": 2289.920928,
+      "next_warm_median_ms": 235.097477,
+      "trials": [
+        {
+          "rows": 6391320,
+          "queries": 1000,
+          "arm": "gpu",
+          "process_started_at": "2026-12-11T08:30:05.543197606Z",
+          "restart_s_excluded": 34.51650439098012,
+          "corpus_sha256": "9c32514f0f6688ef077d38af4cc8cfec6f9c4a0e3235518a6aa9f157918f95a2",
+          "query_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+          "sweeps": [
+            {
+              "sweep": "cold",
+              "total_ms": 2407.953684,
+              "search_ms": 316.15214,
+              "query_audit": {
+                "statements": 7,
+                "disk_reads": 26133,
+                "memstore_read_row_count": 0,
+                "ssstore_read_row_count": 19173960,
+                "data_block_read_cnt": 25918,
+                "data_block_cache_hit": 261,
+                "index_block_read_cnt": 214,
+                "index_block_cache_hit": 7,
+                "user_io_wait_time": 0
+              },
+              "workarea_deltas": {
+                "optimal": 7,
+                "onepass": 0,
+                "multipass": 0
+              },
+              "checks": {
+                "queries": 1000,
+                "fp64_top1_matches": 1000,
+                "max_excess_cosine_distance": 6.661338147750939e-16,
+                "max_reported_distance_error": 3.147443224590929e-07
+              }
+            },
+            {
+              "sweep": "warm1",
+              "total_ms": 229.26975,
+              "search_ms": 229.268335,
+              "query_audit": {
+                "statements": 1,
+                "disk_reads": 0,
+                "memstore_read_row_count": 0,
+                "ssstore_read_row_count": 0,
+                "data_block_read_cnt": 0,
+                "data_block_cache_hit": 0,
+                "index_block_read_cnt": 0,
+                "index_block_cache_hit": 0,
+                "user_io_wait_time": 0
+              },
+              "workarea_deltas": {
+                "optimal": 0,
+                "onepass": 0,
+                "multipass": 0
+              },
+              "checks": {
+                "queries": 1000,
+                "fp64_top1_matches": 1000,
+                "max_excess_cosine_distance": 6.661338147750939e-16,
+                "max_reported_distance_error": 3.147443224590929e-07
+              }
+            }
+          ],
+          "cold_components_ms": {
+            "get_scn": 1.65165,
+            "pin": 2090.142718
+          },
+          "workarea_rows": [],
+          "cgroup_nvml_peaks": {
+            "ready": {
+              "samples": 1,
+              "observer_vram": 0,
+              "board_used": 1143537664,
+              "cgroup_host_bytes": 4413181952,
+              "cgroup_swap_bytes": 0
+            },
+            "cold-pin": {
+              "samples": 40,
+              "observer_vram": 660602880,
+              "board_used": 1807024128,
+              "cgroup_host_bytes": 5049217024,
+              "cgroup_swap_bytes": 0
+            },
+            "cold-search": {
+              "samples": 7,
+              "observer_vram": 1201668096,
+              "board_used": 2348089344,
+              "cgroup_host_bytes": 5140525056,
+              "cgroup_swap_bytes": 0
+            },
+            "warm1-search": {
+              "samples": 4,
+              "observer_vram": 1201668096,
+              "board_used": 2348089344,
+              "cgroup_host_bytes": 5141811200,
+              "cgroup_swap_bytes": 0
+            }
+          },
+          "audit_error": null
+        },
+        {
+          "rows": 6391320,
+          "queries": 1000,
+          "arm": "gpu",
+          "process_started_at": "2026-12-11T09:00:24.682555638Z",
+          "restart_s_excluded": 34.418570182984695,
+          "corpus_sha256": "9c32514f0f6688ef077d38af4cc8cfec6f9c4a0e3235518a6aa9f157918f95a2",
+          "query_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+          "sweeps": [
+            {
+              "sweep": "cold",
+              "total_ms": 2289.920928,
+              "search_ms": 282.715198,
+              "query_audit": {
+                "statements": 7,
+                "disk_reads": 26133,
+                "memstore_read_row_count": 0,
+                "ssstore_read_row_count": 19173960,
+                "data_block_read_cnt": 25918,
+                "data_block_cache_hit": 261,
+                "index_block_read_cnt": 214,
+                "index_block_cache_hit": 7,
+                "user_io_wait_time": 0
+              },
+              "workarea_deltas": {
+                "optimal": 6,
+                "onepass": 0,
+                "multipass": 0
+              },
+              "checks": {
+                "queries": 1000,
+                "fp64_top1_matches": 1000,
+                "max_excess_cosine_distance": 6.661338147750939e-16,
+                "max_reported_distance_error": 3.147443224590929e-07
+              }
+            },
+            {
+              "sweep": "warm1",
+              "total_ms": 235.381288,
+              "search_ms": 235.380166,
+              "query_audit": {
+                "statements": 1,
+                "disk_reads": 0,
+                "memstore_read_row_count": 0,
+                "ssstore_read_row_count": 0,
+                "data_block_read_cnt": 0,
+                "data_block_cache_hit": 0,
+                "index_block_read_cnt": 0,
+                "index_block_cache_hit": 0,
+                "user_io_wait_time": 0
+              },
+              "workarea_deltas": {
+                "optimal": 0,
+                "onepass": 0,
+                "multipass": 0
+              },
+              "checks": {
+                "queries": 1000,
+                "fp64_top1_matches": 1000,
+                "max_excess_cosine_distance": 6.661338147750939e-16,
+                "max_reported_distance_error": 3.147443224590929e-07
+              }
+            }
+          ],
+          "cold_components_ms": {
+            "get_scn": 1.207575,
+            "pin": 2005.991336
+          },
+          "workarea_rows": [],
+          "cgroup_nvml_peaks": {
+            "ready": {
+              "samples": 1,
+              "observer_vram": 0,
+              "board_used": 1141047296,
+              "cgroup_host_bytes": 4417220608,
+              "cgroup_swap_bytes": 0
+            },
+            "cold-pin": {
+              "samples": 39,
+              "observer_vram": 660602880,
+              "board_used": 1804533760,
+              "cgroup_host_bytes": 5068255232,
+              "cgroup_swap_bytes": 0
+            },
+            "cold-search": {
+              "samples": 5,
+              "observer_vram": 1201668096,
+              "board_used": 2345598976,
+              "cgroup_host_bytes": 5115875328,
+              "cgroup_swap_bytes": 0
+            },
+            "warm1-search": {
+              "samples": 5,
+              "observer_vram": 1201668096,
+              "board_used": 2345598976,
+              "cgroup_host_bytes": 5116674048,
+              "cgroup_swap_bytes": 0
+            }
+          },
+          "audit_error": null
+        },
+        {
+          "rows": 6391320,
+          "queries": 1000,
+          "arm": "gpu",
+          "process_started_at": "2026-12-11T09:01:02.384535148Z",
+          "restart_s_excluded": 34.49236825900152,
+          "corpus_sha256": "9c32514f0f6688ef077d38af4cc8cfec6f9c4a0e3235518a6aa9f157918f95a2",
+          "query_sha256": "8ddec2c8463933bb93d9cf78a5718cc20d13b4ec1eadc3fecc60a9d7417e5869",
+          "sweeps": [
+            {
+              "sweep": "cold",
+              "total_ms": 2270.139255,
+              "search_ms": 273.459246,
+              "query_audit": {
+                "statements": 7,
+                "disk_reads": 26133,
+                "memstore_read_row_count": 0,
+                "ssstore_read_row_count": 19173960,
+                "data_block_read_cnt": 25918,
+                "data_block_cache_hit": 261,
+                "index_block_read_cnt": 214,
+                "index_block_cache_hit": 7,
+                "user_io_wait_time": 0
+              },
+              "workarea_deltas": {
+                "optimal": 10,
+                "onepass": 0,
+                "multipass": 0
+              },
+              "checks": {
+                "queries": 1000,
+                "fp64_top1_matches": 1000,
+                "max_excess_cosine_distance": 6.661338147750939e-16,
+                "max_reported_distance_error": 3.147443224590929e-07
+              }
+            },
+            {
+              "sweep": "warm1",
+              "total_ms": 235.097477,
+              "search_ms": 235.096501,
+              "query_audit": {
+                "statements": 1,
+                "disk_reads": 0,
+                "memstore_read_row_count": 0,
+                "ssstore_read_row_count": 0,
+                "data_block_read_cnt": 0,
+                "data_block_cache_hit": 0,
+                "index_block_read_cnt": 0,
+                "index_block_cache_hit": 0,
+                "user_io_wait_time": 0
+              },
+              "workarea_deltas": {
+                "optimal": 0,
+                "onepass": 0,
+                "multipass": 0
+              },
+              "checks": {
+                "queries": 1000,
+                "fp64_top1_matches": 1000,
+                "max_excess_cosine_distance": 6.661338147750939e-16,
+                "max_reported_distance_error": 3.147443224590929e-07
+              }
+            }
+          ],
+          "cold_components_ms": {
+            "get_scn": 1.592282,
+            "pin": 1995.080948
+          },
+          "workarea_rows": [],
+          "cgroup_nvml_peaks": {
+            "ready": {
+              "samples": 1,
+              "observer_vram": 0,
+              "board_used": 1141112832,
+              "cgroup_host_bytes": 4275847168,
+              "cgroup_swap_bytes": 0
+            },
+            "cold-pin": {
+              "samples": 38,
+              "observer_vram": 633339904,
+              "board_used": 1777336320,
+              "cgroup_host_bytes": 4889554944,
+              "cgroup_swap_bytes": 0
+            },
+            "cold-search": {
+              "samples": 6,
+              "observer_vram": 1201668096,
+              "board_used": 2345664512,
+              "cgroup_host_bytes": 4958154752,
+              "cgroup_swap_bytes": 0
+            },
+            "warm1-search": {
+              "samples": 5,
+              "observer_vram": 1201668096,
+              "board_used": 2345664512,
+              "cgroup_host_bytes": 4959150080,
+              "cgroup_swap_bytes": 0
+            }
+          },
+          "audit_error": null
+        }
+      ]
+    }
+  },
+  "ratios_6391320": {
+    "optimized_cpu_over_integrated_gpu": {
+      "cold": 0.32468111842157027,
+      "warm": 2.336337224920538
+    },
+    "point-exact_over_integrated_gpu": {
+      "cold": 382.3274827845933,
+      "warm": 3704.6811538943057
+    }
+  },
   "native_preparation_seconds": {
     "native_create": 0.054649879049975425,
     "native_load": 354.2519386379863,
@@ -929,6 +1348,260 @@
     "previous_memory_plus_swap_bytes": 34359738368,
     "applied_memory_plus_swap_bytes": 17179869184,
     "cgroup_swap_max_bytes": 0
+  },
+  "native_unit_change": {
+    "original": {
+      "unit": "sirius_unit",
+      "pool": "sirius_pool",
+      "tenant": "sirius_gpu",
+      "memory_bytes": 5368709120,
+      "max_cpu": 4.0,
+      "min_cpu": 4.0,
+      "log_disk_bytes": 4294967296
+    },
+    "events": [
+      {
+        "epoch_s": 1796977762.530887,
+        "operation": "raise",
+        "before": {
+          "unit": "sirius_unit",
+          "pool": "sirius_pool",
+          "tenant": "sirius_gpu",
+          "memory_bytes": 5368709120,
+          "max_cpu": 4.0,
+          "min_cpu": 4.0,
+          "log_disk_bytes": 4294967296
+        },
+        "after": {
+          "unit": "sirius_unit",
+          "pool": "sirius_pool",
+          "tenant": "sirius_gpu",
+          "memory_bytes": 6442450944,
+          "max_cpu": 4.0,
+          "min_cpu": 4.0,
+          "log_disk_bytes": 4294967296
+        }
+      }
+    ],
+    "reason": "Provide retry headroom after a confirmed module-quota rejection in VSAG graph append and near-zero observed total user-tenant free memory.",
+    "first_build_failure": {
+      "phase": "VSAG graph append after auxiliary DDL pipeline reported all input rows inserted",
+      "errors": [
+        {
+          "task_id": 43065986,
+          "ret_code": -4013,
+          "message": "No memory or reach tenant memory limit",
+          "gmt_modified": "2026-12-11 16:28:23.611123"
+        },
+        {
+          "task_id": 43065997,
+          "ret_code": -4013,
+          "message": "No memory or reach tenant memory limit",
+          "gmt_modified": "2026-12-11 16:27:48.129472"
+        }
+      ],
+      "seen_epoch_s": 1796977793.5913737,
+      "resource": {
+        "configured_percentage": 85,
+        "effective_limit_bytes": 4563402735,
+        "held_bytes": 33554432,
+        "used_bytes": 0,
+        "effective_user_tenant_ram_bytes": 5368709120,
+        "time_epoch_s": 1796977793.6219952
+      },
+      "pipeline_rows_reported_inserted": 6391320,
+      "failing_vid": 5734401,
+      "dimension": 18,
+      "append_batch_rows": 1,
+      "source": "observer.log.20261211083048349 lines 146564\u2013146571 at 08:27:38.993 UTC",
+      "error_chain": [
+        "VSAG add_index",
+        "inner_add_snap_index",
+        "ObHNSWIndexAppendOperator::append_row"
+      ],
+      "first_rejected_vector_allocation": {
+        "module_reserved_bytes": 3219238912,
+        "requested_bytes": 2097160,
+        "module_limit_bytes": 3221225400,
+        "excess_bytes": 110672
+      },
+      "scope": "The vector-module limit rejected the graph append. The tenant also showed near-zero total free bytes, which motivated headroom for a retry."
+    }
+  },
+  "native_index_memory": {
+    "tenant": "sirius_gpu",
+    "tenant_ram_bytes": 4294967296,
+    "observer_limit_bytes": 13958643712,
+    "container_ram_bytes": 17179869184,
+    "container_swap_bytes": 0,
+    "configured_original": 0,
+    "original_effective_limit_bytes": 1717986880,
+    "parameter": "ob_vector_memory_limit_percentage",
+    "reason": "The native HNSW_SQ builder checks reserved VECTOR_MEM_HOLD plus its next allocation. The projected allocation would exceed the original limit before all rows were indexed.",
+    "events": [
+      {
+        "event": "build_failed",
+        "resource": {
+          "configured_percentage": 85,
+          "effective_limit_bytes": 4563402735,
+          "held_bytes": 33554432,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796977794.1388316
+        }
+      },
+      {
+        "event": "configuration",
+        "reason": "Restore default for measured searches after the HNSW build",
+        "before": {
+          "configured_percentage": 85,
+          "effective_limit_bytes": 4563402735,
+          "held_bytes": 33554432,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796977794.1695561
+        },
+        "after": {
+          "configured_percentage": 0,
+          "effective_limit_bytes": 2147483640,
+          "held_bytes": 33554432,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796977794.2320154
+        }
+      },
+      {
+        "event": "search_completed",
+        "arm": "gpu",
+        "trial": "1",
+        "resource": {
+          "configured_percentage": 0,
+          "effective_limit_bytes": 2147483640,
+          "held_bytes": 0,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796977832.109512
+        }
+      },
+      {
+        "event": "search_completed",
+        "arm": "point-exact",
+        "trial": "1",
+        "resource": {
+          "configured_percentage": 0,
+          "effective_limit_bytes": 2147483640,
+          "held_bytes": 0,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796979613.6356
+        }
+      },
+      {
+        "event": "search_completed",
+        "arm": "gpu",
+        "trial": "2",
+        "resource": {
+          "configured_percentage": 0,
+          "effective_limit_bytes": 2147483640,
+          "held_bytes": 0,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796979651.2112298
+        }
+      },
+      {
+        "event": "search_completed",
+        "arm": "gpu",
+        "trial": "3",
+        "resource": {
+          "configured_percentage": 0,
+          "effective_limit_bytes": 2147483640,
+          "held_bytes": 0,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796979688.8338935
+        }
+      },
+      {
+        "event": "configuration",
+        "reason": "Final restoration after native search measurements",
+        "before": {
+          "configured_percentage": 0,
+          "effective_limit_bytes": 2147483640,
+          "held_bytes": 0,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796979688.8650053
+        },
+        "after": {
+          "configured_percentage": 0,
+          "effective_limit_bytes": 2147483640,
+          "held_bytes": 0,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796979688.8650053
+        }
+      },
+      {
+        "event": "configuration",
+        "reason": "Begin full HNSW graph rebuild on 6 GiB aggregate unit",
+        "before": {
+          "configured_percentage": 0,
+          "effective_limit_bytes": 2147483640,
+          "held_bytes": 0,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796979689.4007063
+        },
+        "after": {
+          "configured_percentage": 85,
+          "effective_limit_bytes": 4563402735,
+          "held_bytes": 0,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796979689.4900322
+        }
+      },
+      {
+        "event": "full_index_retry_begin",
+        "resource": {
+          "configured_percentage": 85,
+          "effective_limit_bytes": 4563402735,
+          "held_bytes": 0,
+          "used_bytes": 0,
+          "effective_user_tenant_ram_bytes": 5368709120,
+          "time_epoch_s": 1796979689.5227005
+        }
+      }
+    ],
+    "build_quota_changes": [
+      {
+        "epoch_s": 1796975675.9565175,
+        "previous": "0",
+        "percentage": 65,
+        "held_bytes": 1455067558,
+        "limit": 1717986880,
+        "rows": 3458560
+      },
+      {
+        "epoch_s": 1796976674.7843192,
+        "previous": "65",
+        "percentage": 75,
+        "held_bytes": 2359280038,
+        "limit": 2791728680,
+        "rows": 5089280
+      },
+      {
+        "epoch_s": 1796977687.535036,
+        "previous": "75",
+        "percentage": 85,
+        "held_bytes": 3219247526,
+        "used_bytes": 1797803230,
+        "limit": 3221225400,
+        "rows": 6391320,
+        "reason": "During the VSAG graph-append stage, after the outer SQL build pipeline had reported all input rows inserted, reserved memory exhausted the old limits."
+      }
+    ]
   },
   "sql_size_same_library_cuda_replay": {
     "scope": "Independent warm C ABI replay of the exact one-GiB observer library at the SQL snapshot maximum, with a resident FP32 corpus and all 1,000 probes. SQL timing and SQL-level spill evidence are collected in separate native runs.",
@@ -1059,5 +1732,8 @@
     }
   },
   "native_rows_sql_limit": 6391320,
-  "complete_native_arms": []
+  "complete_native_arms": [
+    "gpu",
+    "point-exact"
+  ]
 }

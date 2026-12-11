@@ -63,7 +63,25 @@ A second upstream test, `disk_bbq_sstable_10k_512d_cosine_recall_at_10`, checks 
 We kept the 1,000 query vectors, 18 FP32 coordinates, cosine distance and Top-1 result from the upstream loop. Two limits determine how much of the generated document sequence can be tested on this machine.
 
 - **331,000,000 documents** fit simultaneously in the optimized CPU worker's host-memory budget and the GPU's device-memory budget, with each worker tested separately. We chose this size using available RAM on the 31.19 GiB host, subtracting 4 GiB for the system and 256 MiB for the runner, then rounding down to a million rows. The desktop RTX 8000 has 48 GiB. Host RAM set the common test size.
-- **6,391,320 documents** fit one GPU snapshot in the current OceanSeek SQL integration. Its 512 MiB per-session budget charges 84 bytes per row at 18 dimensions. That covers 72 bytes of coordinates and a 4-byte cosine norm in VRAM plus an 8-byte document ID in host memory. At this size the comparison can include the original OceanSeek SQL loop.
+- **6,391,320 documents** fit one GPU snapshot in the current OceanSeek SQL integration. Its 512 MiB per-session budget charges 84 bytes per row at 18 dimensions. That covers 72 bytes of coordinates and a 4-byte cosine norm in VRAM plus an 8-byte document ID in host memory. At this size the comparison includes the original OceanSeek SQL loop.
+
+### 6,391,320 documents through native OceanSeek SQL
+
+| Exact path for the same 1,000 queries | Cold | Next warm | Fresh cold/warm pairs |
+| --- | ---: | ---: | ---: |
+| Original OceanSeek CPU, 1,000 sequential SQL statements | 875.500 s | 870.961 s | 1 |
+| Optimized eight-core CPU, one batch outside SQL | **0.743 s** | 0.549 s | 3 |
+| OceanSeek + Sirius, one batch SQL after snapshot pin | 2.290 s | **0.235 s** | 3 |
+
+Three-pair values are medians. Warm GPU SQL was **2.34×** faster than the optimized CPU batch and **3,705×** faster than the original exact CPU loop. Cold GPU SQL was **382×** faster than the original loop. The standalone CPU batch finished its cold request **3.08×** faster than GPU SQL. The GPU's cold timer includes the native snapshot scan and pin, which took a median **2.006 s**. All exact paths matched all 1,000 FP64 reference document IDs in every sweep.
+
+The original CPU plan used a table full scan and Top-N sort for each query. Both full sweeps examined **6,391,320,000** document rows. The audit captured all 1,000 SQL statements in each sweep. It recorded 26,995 physical reads cold and **zero** warm, with 26,777,000 warm data-block cache hits. SQL workarea counters recorded zero one-pass and multipass executions. The optimized CPU used 457.3 MiB peak RSS, retained every corpus page in RAM and read zero document bytes warm.
+
+Each warm GPU SQL sweep recorded one statement, zero physical or logical table-block reads, zero table rows scanned and zero workarea spills. The observer's measured GPU-process peak was 1.12 GiB. A separate replay using the exact installed shared library confirmed a 72,000-byte query upload, 12,000 bytes downloaded and exclusively device-backed GPU workspace. The snapshot includes 438.86 MiB of FP32 coordinates plus its norms in VRAM. Host staging during the initial pin and the host ID map are included in the implementation.
+
+The SQL CPU and GPU results use independent restarts of the dedicated observer, with database files persisted and the host filesystem cache retained. Each warm request immediately follows the cold one on the same connection. The standalone CPU used a fresh process with the input file evicted and enough host memory for the full normalized matrix. The machine had eight physical CPU cores and 31.19 GiB RAM. The SQL tenant had four CPU units and 5 GiB effective memory during these searches (6 GiB aggregate unit). Swap was disabled for the observer and each worker. Source table reads during cold startup and disk use while loading tables or building an index are reported separately from search spill.
+
+To replay, use the 300,000-row native preparation example below with `--rows 6391320` and the full fixture file. Run the `point-exact` and `gpu` arms after independent observer restarts. For complete SQL audit coverage across the long point-query loop, use `--workarea-stats --audit-poll-seconds 75`. The optional poller reads the audit view on a separate SQL connection. Run the CPU comparator with `6391320 1 439 8 "$WORK/cpu-small.json" --require-resident`. [Raw cold/warm samples, SQL audits and CUDA evidence](upstream-max-no-spill-results.json)
 
 ### 331 million documents through the CPU and GPU backends
 
