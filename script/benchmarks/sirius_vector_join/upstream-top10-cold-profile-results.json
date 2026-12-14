@@ -1,0 +1,2027 @@
+{
+  "scope": "Process-cold OceanSeek integration GPU bridge, outside SQL, through the first synchronous return of 10,000 hits. No warm join in any profile.",
+  "reference_benchmark": "upstream-top10-dimensions-results.json",
+  "workload": {
+    "rows": 1597830,
+    "queries": 1000,
+    "k": 10,
+    "dimensions": [
+      768,
+      1024,
+      1536,
+      2048,
+      3072
+    ],
+    "comparisons": 1597830000,
+    "document_seed": 4294967295,
+    "query_seed": 1804289383,
+    "upstream": "oceanbase/oceanseek 55843803438a7d4fbf7a77fd038aab21ac2c3b4c TestVectorIndexFreeze.with_base generator",
+    "inputs": "Same six-decimal MT19937 streams, regrouped into rows of each width. Each backend reads identical bytes at that width. One-based document IDs, zero-based probe IDs."
+  },
+  "gpu": "NVIDIA Quadro RTX 8000, 48 GiB",
+  "driver": "580.196.07",
+  "gpu_build": {
+    "sirius_revision": "946eb4093b19b542d67366152732fb690fe74de1",
+    "archive_sha256": "4fc14b8a8596db97515c2f9ff7f31f7761cd9a5f937c890892e6ba908d0676f7",
+    "verified_source_sha256": {
+      "cuda/vss/brute_force_search.cu": "a7ad6fcc468ac11b37e97b7badb5bc4c104799091373666bc365b4ca186485c9",
+      "cuda/vss/brute_force_search.hpp": "953f126bdd4ace768f5deab5f4ba64b9b24584e1ea3e8c2d42fea6fc4a1a6d0c",
+      "cuda/vss/cudf_raft_interop.hpp": "774a8744515d4439b0006cbba9b121151771aa015d9337f7ad94e3b1341125b4",
+      "vss/size_limits.hpp": "260b78a267bee4ed6141a9c949fe12b12d67e8790a02c940d78f0ec5a839c104"
+    },
+    "gpu_architecture": "sm_75",
+    "build_method": "Compiled the unmodified Sirius brute_force_search.cu object with nvcc, then device-linked via build_sirius_host_batch.sh with SIRIUS_BENCH_RESIDENT_GIB=64 and SIRIUS_CUDA_ARCH=75.",
+    "brute_force_search_object_sha256": "9b5c11d9875aa8b313307829f165266d38f259767930ea640b62918a713f860a",
+    "capacity_bridge_sha256": "f7957a1447b5c1b0199ea08615eb3595739e97ec6b35695be9ef8668d8301f49",
+    "cuda_nvcc": "12.9.86",
+    "cublas": "12.9.2.10",
+    "cuvs": "27.02.00a44",
+    "cudf": "27.02.00a335",
+    "librmm": "27.02.00a9",
+    "library_loaded_with_hashlib_numpy": true
+  },
+  "profiler": "Nsight Systems 2025.5.2.266, CUDA runtime and activity tracing, CPU sampling disabled.",
+  "protocol": {
+    "order": [
+      "profile-1",
+      "plain",
+      "profile-2",
+      "host",
+      "profile-3",
+      "cached"
+    ],
+    "upload_batch_rows": 16384,
+    "timings": "Arithmetic means over three independent Nsight profiles per width. Percentages divide mean stage time by mean cold wall time. All durations in milliseconds unless stated.",
+    "file_read": "Sum of np.fromfile wall times incl. allocation, page faults, OS access and host memory copying. Calling-thread CPU time is nested within that interval. ID generation timed separately.",
+    "kernel": "Elapsed union of CUDA kernel intervals, including document norm construction before the single query upload and all first-search kernels after that upload. SGEMM is a subset.",
+    "copy": "Elapsed union of CUDA memcpy activity intervals, including the corpus, all probes and returned IDs and distances. The bridge waits after each upload. All CUDA correlations and byte totals checked.",
+    "other_wall": "Total less file reads, copies and kernels. Includes host validation, runtime setup, allocation, staging, launch and wait overhead. Overlapping phase or API timers must not be added again.",
+    "physical_io": "Linux worker storage counters include read-ahead, library reads and profiler activity. The measurement excludes reference validation, report export and process startup before the query matrix is ready.",
+    "read_off_cpu": "Wall time of document file reads minus the thread CPU time within those reads. Includes any scheduler delay. The cache control difference compares plain vs cached file reads at identical snapshot settings.",
+    "upload": "bridge_excluding_copy_sync_ms is the host-side bridge residual after subtracting each corpus copy API through its stream sync. It includes input checks and ID management. The synchronized interval already contains the measured device copy activity.",
+    "controls": "One extra process per control. Plain uses the original library with the file evicted. Cached repeats it with every source page resident but a fresh GPU snapshot. Host uses a separate diagnostic build with std::chrono::steady_clock around prepare_vectors and cudaMemcpyAsync through stream synchronization during corpus upload, with the file evicted.",
+    "correctness": "All cold outputs matched the corresponding prior GPU run IDs and distances exactly, including previously reported FP32 near ties. All workers used a dedicated zero-swap cgroup."
+  },
+  "host_diagnostic_build": {
+    "original_bridge_sha256": "f7957a1447b5c1b0199ea08615eb3595739e97ec6b35695be9ef8668d8301f49",
+    "original_cuda_object_sha256": "9b5c11d9875aa8b313307829f165266d38f259767930ea640b62918a713f860a",
+    "original_resident_sha256": "3d8c300077719dddacef89b9e272ad8ab1f87ae036d6eb83dda82afda02e6c7d",
+    "instrumented_resident_sha256": "7815596d32d3226037dbe4ebdc0e5cc5d87f0d97f214c65f947fb699ce7bd7c5",
+    "timed_bridge_sha256": "98551621ed664f08048d3e929ec763d8f9c61b12c0fc83cf37c3ccbfa24ea87f",
+    "clock": "std::chrono::steady_clock",
+    "counters": [
+      "prepare_vectors_ns",
+      "cudaMemcpyAsync_and_stream_sync_ns",
+      "internal_chunk_calls",
+      "coordinate_bytes",
+      "rows"
+    ]
+  },
+  "results": {
+    "768": {
+      "dimensions": 768,
+      "source": {
+        "rows": 1597830,
+        "dimensions": 768,
+        "docs_bytes": 4908533760,
+        "document_sha256": "cea632d0f0506c919bd560c07312260ae206be30137cf4aa9158a0cefff8308f",
+        "query_sha256": "1409961e165dffb5bef829e8285a97aa0efd8f4e0c6d2646541627d5544ff1a7"
+      },
+      "summary": {
+        "prior_unprofiled_median_ms": 5880.468688999827,
+        "profiled_median_ms": 6063.2322399997065,
+        "profiled_means": {
+          "cold_first_request_ms": 6059.952633000042,
+          "file_read_ms": 3672.319784328162,
+          "file_read_thread_cpu_ms": 1192.270643666668,
+          "id_generation_ms": 3.06566132834026,
+          "cuda_and_bridge_init_ms": 388.6614143339102,
+          "allocate_ms": 4.719418000604492,
+          "bridge_upload_ms": 1617.167476333634,
+          "buffer_release_ms": 17.763472328927794,
+          "finalize_ms": 42.95486433329643,
+          "first_search_ms": 311.82019933294214,
+          "kernel_ms": 297.25821933333333,
+          "build_kernel_ms": 8.571473333333333,
+          "search_kernel_ms": 288.686746,
+          "sgemm_ms": 241.19341666666668,
+          "h2d_ms": 809.8022963333333,
+          "d2h_ms": 0.016565333333333335,
+          "copy_ms": 809.8188616666666,
+          "corpus_h2d_ms": 809.1385536666667,
+          "query_h2d_ms": 0.6637426666666667,
+          "corpus_copy_sync_wall_ms": 934.257693,
+          "other_wall_ms": 1280.55576767188,
+          "overlap_ms": 0.0,
+          "bridge_excluding_copy_sync_ms": 682.9097833336341,
+          "measured_excess_copy_sync_over_dma_ms": 125.11913933333335,
+          "read_off_cpu_ms": 2480.0491406614938
+        },
+        "share_of_total_percent": {
+          "file_read": 60.59981004356699,
+          "copy": 13.363452005494596,
+          "kernel": 4.905289485508282,
+          "other_wall": 21.13144846543013
+        },
+        "mean_profiled_vs_prior_median_pct": 3.0522047389855755,
+        "plain_minus_cached_file_read_ms": 2866.4130519846367
+      },
+      "traces": [
+        {
+          "cold_first_request_ms": 6063.2322399997065,
+          "file_read_ms": 3656.546141997751,
+          "file_read_thread_cpu_ms": 1165.9296650000017,
+          "id_generation_ms": 3.0386369980988093,
+          "cuda_and_bridge_init_ms": 434.0075380005146,
+          "allocate_ms": 4.911167001409922,
+          "bridge_upload_ms": 1585.779659995751,
+          "buffer_release_ms": 17.111007000494283,
+          "finalize_ms": 48.80226000022958,
+          "first_search_ms": 311.2383089992363,
+          "cold_process_storage_read_bytes": 4908908544,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.4791756312027005e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 5664407552,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 294.196765,
+          "build_kernel_ms": 9.486504,
+          "search_kernel_ms": 284.710261,
+          "sgemm_ms": 236.985443,
+          "h2d_ms": 794.117477,
+          "d2h_ms": 0.014432,
+          "copy_ms": 794.131909,
+          "corpus_h2d_ms": 793.4895,
+          "query_h2d_ms": 0.627977,
+          "corpus_copy_sync_wall_ms": 913.608656,
+          "other_wall_ms": 1318.3574240019555,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 1269,
+              "total_ms": 794.117477,
+              "bytes": 4911605760
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.014432,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 236.985443
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 27.060711
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 20.614858
+            },
+            {
+              "name": "coalescedSumThinKernel",
+              "calls": 1,
+              "total_ms": 9.486504
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.03808
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 1,
+              "total_ms": 0.011169
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 672.171003995751,
+          "measured_excess_copy_sync_over_dma_ms": 120.11915599999998,
+          "read_off_cpu_ms": 2490.6164769977495
+        },
+        {
+          "cold_first_request_ms": 6149.56223900117,
+          "file_read_ms": 3703.1432689964277,
+          "file_read_thread_cpu_ms": 1241.2099930000018,
+          "id_generation_ms": 3.219726992028882,
+          "cuda_and_bridge_init_ms": 365.25677400095447,
+          "allocate_ms": 4.656062001231476,
+          "bridge_upload_ms": 1700.3300140004285,
+          "buffer_release_ms": 18.674569995710044,
+          "finalize_ms": 39.550739000333124,
+          "first_search_ms": 313.45695100026205,
+          "cold_process_storage_read_bytes": 4908908544,
+          "cold_process_storage_write_bytes": 20480,
+          "winner_distance_max_fp64_error": 1.4791756312027005e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 5664407552,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 298.577996,
+          "build_kernel_ms": 8.117174,
+          "search_kernel_ms": 290.460822,
+          "sgemm_ms": 243.81877,
+          "h2d_ms": 851.962468,
+          "d2h_ms": 0.021216,
+          "copy_ms": 851.983684,
+          "corpus_h2d_ms": 851.262202,
+          "query_h2d_ms": 0.700266,
+          "corpus_copy_sync_wall_ms": 988.900195,
+          "other_wall_ms": 1295.8572900047427,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 1269,
+              "total_ms": 851.962468,
+              "bytes": 4911605760
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.021216,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 243.81877
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 28.191609
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 18.39985
+            },
+            {
+              "name": "coalescedSumThinKernel",
+              "calls": 1,
+              "total_ms": 8.117174
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.041697
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 1,
+              "total_ms": 0.008896
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 711.4298190004284,
+          "measured_excess_copy_sync_over_dma_ms": 137.63799300000005,
+          "read_off_cpu_ms": 2461.933275996426
+        },
+        {
+          "cold_first_request_ms": 5967.063419999249,
+          "file_read_ms": 3657.2699419903074,
+          "file_read_thread_cpu_ms": 1169.672273000001,
+          "id_generation_ms": 2.938619994893088,
+          "cuda_and_bridge_init_ms": 366.71993100026157,
+          "allocate_ms": 4.5910249991720775,
+          "bridge_upload_ms": 1565.3927550047229,
+          "buffer_release_ms": 17.504839990579057,
+          "finalize_ms": 40.51159399932658,
+          "first_search_ms": 310.76533799932804,
+          "cold_process_storage_read_bytes": 4908908544,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.4791756312027005e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 5664407552,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 298.999897,
+          "build_kernel_ms": 8.110742,
+          "search_kernel_ms": 290.889155,
+          "sgemm_ms": 242.776037,
+          "h2d_ms": 783.326944,
+          "d2h_ms": 0.014048,
+          "copy_ms": 783.340992,
+          "corpus_h2d_ms": 782.663959,
+          "query_h2d_ms": 0.662985,
+          "corpus_copy_sync_wall_ms": 900.264228,
+          "other_wall_ms": 1227.4525890089417,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 1269,
+              "total_ms": 783.326944,
+              "bytes": 4911605760
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.014048,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 242.776037
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 29.111208
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 18.950164
+            },
+            {
+              "name": "coalescedSumThinKernel",
+              "calls": 1,
+              "total_ms": 8.110742
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.039458
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 1,
+              "total_ms": 0.012288
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 665.1285270047229,
+          "measured_excess_copy_sync_over_dma_ms": 117.60026900000003,
+          "read_off_cpu_ms": 2487.5976689903064
+        }
+      ],
+      "controls": {
+        "plain": {
+          "cold_first_request_ms": 5972.497761998966,
+          "file_read_ms": 3678.1682310011092,
+          "file_read_thread_cpu_ms": 1187.2785390000004,
+          "id_generation_ms": 3.039143010028056,
+          "cuda_and_bridge_init_ms": 293.6101689992938,
+          "allocate_ms": 4.646455001420691,
+          "bridge_upload_ms": 1623.9467890118249,
+          "buffer_release_ms": 17.168981996292132,
+          "finalize_ms": 36.39805700004217,
+          "first_search_ms": 314.06673200035584,
+          "cold_process_storage_read_bytes": 4908908544,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.4791756312027005e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 5635047424
+        },
+        "host": {
+          "cold_first_request_ms": 5840.898798000126,
+          "file_read_ms": 3654.886146005083,
+          "file_read_thread_cpu_ms": 1160.310297000003,
+          "id_generation_ms": 3.2365679981012363,
+          "cuda_and_bridge_init_ms": 270.6734339990362,
+          "allocate_ms": 4.536030999588547,
+          "bridge_upload_ms": 1547.875665995889,
+          "buffer_release_ms": 17.974236006921274,
+          "finalize_ms": 33.56522300055076,
+          "first_search_ms": 306.91285300054005,
+          "cold_process_storage_read_bytes": 4908908544,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.4791756312027005e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 5635047424,
+          "host_validation_ms": 658.287865,
+          "host_upload_sync_ms": 882.450469,
+          "host_upload_chunks": 1268
+        },
+        "cached": {
+          "cold_first_request_ms": 3022.7015119999123,
+          "file_read_ms": 811.7551790164725,
+          "file_read_thread_cpu_ms": 811.3030789999987,
+          "id_generation_ms": 2.1854949973203475,
+          "cuda_and_bridge_init_ms": 276.8907550016593,
+          "allocate_ms": 4.772341000716551,
+          "bridge_upload_ms": 1586.326354992707,
+          "buffer_release_ms": 16.780584986918257,
+          "finalize_ms": 35.306537998621934,
+          "first_search_ms": 287.2636859992781,
+          "cold_process_storage_read_bytes": 0,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.4791756312027005e-06,
+          "resident_file_pages_before_start": 1198373,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 5635047424
+        }
+      }
+    },
+    "1024": {
+      "dimensions": 1024,
+      "source": {
+        "rows": 1597830,
+        "dimensions": 1024,
+        "docs_bytes": 6544711680,
+        "document_sha256": "545360df5befeb56de081721ca4320447d9c08b47c612a7d07596289f1656932",
+        "query_sha256": "02b3ea914650ad9473e91ee35fb2e657b79f60a6fd1c5c6be34ab86e104f4fe7"
+      },
+      "summary": {
+        "prior_unprofiled_median_ms": 7660.392968000451,
+        "profiled_median_ms": 7734.500798998852,
+        "profiled_means": {
+          "cold_first_request_ms": 7740.167859665841,
+          "file_read_ms": 4874.702762334588,
+          "file_read_thread_cpu_ms": 1572.0798486666683,
+          "id_generation_ms": 3.0396253417469175,
+          "cuda_and_bridge_init_ms": 371.1882763327594,
+          "allocate_ms": 4.724590333353262,
+          "bridge_upload_ms": 2071.4653476679814,
+          "buffer_release_ms": 22.841550334608957,
+          "finalize_ms": 45.55599866701717,
+          "first_search_ms": 345.1265293333563,
+          "kernel_ms": 337.9359156666667,
+          "build_kernel_ms": 13.321387666666666,
+          "search_kernel_ms": 324.614528,
+          "sgemm_ms": 277.744442,
+          "h2d_ms": 1048.290339,
+          "d2h_ms": 0.015456666666666667,
+          "copy_ms": 1048.3057956666667,
+          "corpus_h2d_ms": 1047.5218476666666,
+          "query_h2d_ms": 0.7684913333333333,
+          "corpus_copy_sync_wall_ms": 1181.2524753333332,
+          "other_wall_ms": 1479.2233859979194,
+          "overlap_ms": 0.0,
+          "bridge_excluding_copy_sync_ms": 890.2128723346481,
+          "measured_excess_copy_sync_over_dma_ms": 133.73062766666666,
+          "read_off_cpu_ms": 3302.62291366792
+        },
+        "share_of_total_percent": {
+          "file_read": 62.97928999365447,
+          "copy": 13.54370880158049,
+          "kernel": 4.366002414852746,
+          "other_wall": 19.110998789912298
+        },
+        "mean_profiled_vs_prior_median_pct": 1.0413942469874815,
+        "plain_minus_cached_file_read_ms": 3798.454893007147
+      },
+      "traces": [
+        {
+          "cold_first_request_ms": 7708.232367000164,
+          "file_read_ms": 4873.523413003568,
+          "file_read_thread_cpu_ms": 1568.511311000001,
+          "id_generation_ms": 3.1210160086629912,
+          "cuda_and_bridge_init_ms": 378.9903670003696,
+          "allocate_ms": 4.657118000977789,
+          "bridge_upload_ms": 2046.6669600009482,
+          "buffer_release_ms": 21.449155996378977,
+          "finalize_ms": 45.116895000319346,
+          "first_search_ms": 333.2010000012815,
+          "cold_process_storage_read_bytes": 6545211392,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.4336025984107437e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 7300186112,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 326.172755,
+          "build_kernel_ms": 13.103775,
+          "search_kernel_ms": 313.06898,
+          "sgemm_ms": 267.823202,
+          "h2d_ms": 1034.666044,
+          "d2h_ms": 0.015552,
+          "copy_ms": 1034.681596,
+          "corpus_h2d_ms": 1033.878704,
+          "query_h2d_ms": 0.78734,
+          "corpus_copy_sync_wall_ms": 1164.382994,
+          "other_wall_ms": 1473.8546029965964,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 1562,
+              "total_ms": 1034.666044,
+              "bytes": 6548807680
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.015552,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 267.823202
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 26.389024
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 18.806481
+            },
+            {
+              "name": "coalescedSumThinKernel",
+              "calls": 1,
+              "total_ms": 13.103775
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.037377
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 1,
+              "total_ms": 0.012896
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 882.2839660009481,
+          "measured_excess_copy_sync_over_dma_ms": 130.50429000000008,
+          "read_off_cpu_ms": 3305.0121020035667
+        },
+        {
+          "cold_first_request_ms": 7734.500798998852,
+          "file_read_ms": 4875.090629004262,
+          "file_read_thread_cpu_ms": 1569.2783020000024,
+          "id_generation_ms": 2.926653003669344,
+          "cuda_and_bridge_init_ms": 349.37919299954956,
+          "allocate_ms": 4.449500998816802,
+          "bridge_upload_ms": 2083.6677250026696,
+          "buffer_release_ms": 23.703915006990428,
+          "finalize_ms": 45.31540999960271,
+          "first_search_ms": 348.46948700032954,
+          "cold_process_storage_read_bytes": 6545211392,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.4336025984107437e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 7300186112,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 341.3351,
+          "build_kernel_ms": 13.425827,
+          "search_kernel_ms": 327.909273,
+          "sgemm_ms": 281.426551,
+          "h2d_ms": 1053.50127,
+          "d2h_ms": 0.015937,
+          "copy_ms": 1053.517207,
+          "corpus_h2d_ms": 1052.763915,
+          "query_h2d_ms": 0.737355,
+          "corpus_copy_sync_wall_ms": 1189.70077,
+          "other_wall_ms": 1464.5578629945894,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 1562,
+              "total_ms": 1053.50127,
+              "bytes": 6548807680
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.015937,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 281.426551
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 27.272074
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 19.163095
+            },
+            {
+              "name": "coalescedSumThinKernel",
+              "calls": 1,
+              "total_ms": 13.425827
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.038817
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 1,
+              "total_ms": 0.008736
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 893.9669550026697,
+          "measured_excess_copy_sync_over_dma_ms": 136.93685499999992,
+          "read_off_cpu_ms": 3305.8123270042597
+        },
+        {
+          "cold_first_request_ms": 7777.770412998507,
+          "file_read_ms": 4875.494244995934,
+          "file_read_thread_cpu_ms": 1578.4499330000015,
+          "id_generation_ms": 3.071207012908417,
+          "cuda_and_bridge_init_ms": 385.1952689983591,
+          "allocate_ms": 5.067152000265196,
+          "bridge_upload_ms": 2084.0613580003264,
+          "buffer_release_ms": 23.37158000045747,
+          "finalize_ms": 46.23569100112945,
+          "first_search_ms": 353.70910099845787,
+          "cold_process_storage_read_bytes": 6545211392,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.4336025984107437e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 7300186112,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 346.299892,
+          "build_kernel_ms": 13.434561,
+          "search_kernel_ms": 332.865331,
+          "sgemm_ms": 283.983573,
+          "h2d_ms": 1056.703703,
+          "d2h_ms": 0.014881,
+          "copy_ms": 1056.718584,
+          "corpus_h2d_ms": 1055.922924,
+          "query_h2d_ms": 0.780779,
+          "corpus_copy_sync_wall_ms": 1189.673662,
+          "other_wall_ms": 1499.2576920025724,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 1562,
+              "total_ms": 1056.703703,
+              "bytes": 6548807680
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.014881,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 283.983573
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 28.800895
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 20.032446
+            },
+            {
+              "name": "coalescedSumThinKernel",
+              "calls": 1,
+              "total_ms": 13.434561
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.039681
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 1,
+              "total_ms": 0.008736
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 894.3876960003265,
+          "measured_excess_copy_sync_over_dma_ms": 133.75073799999996,
+          "read_off_cpu_ms": 3297.0443119959327
+        }
+      ],
+      "controls": {
+        "plain": {
+          "cold_first_request_ms": 7647.866579000038,
+          "file_read_ms": 4872.351230997083,
+          "file_read_thread_cpu_ms": 1579.2648560000007,
+          "id_generation_ms": 3.0583739917346975,
+          "cuda_and_bridge_init_ms": 280.2471519989922,
+          "allocate_ms": 4.75203400128521,
+          "bridge_upload_ms": 2070.8716489989456,
+          "buffer_release_ms": 23.338754996075295,
+          "finalize_ms": 38.86421499919379,
+          "first_search_ms": 352.8762700007064,
+          "cold_process_storage_read_bytes": 6545211392,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.4336025984107437e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 7270825984
+        },
+        "host": {
+          "cold_first_request_ms": 7661.10071500043,
+          "file_read_ms": 4883.617446010248,
+          "file_read_thread_cpu_ms": 1575.0833229999998,
+          "id_generation_ms": 3.0430510032601887,
+          "cuda_and_bridge_init_ms": 274.39538900034677,
+          "allocate_ms": 4.738751000331831,
+          "bridge_upload_ms": 2070.239248996586,
+          "buffer_release_ms": 22.80666299520817,
+          "finalize_ms": 36.677693999081384,
+          "first_search_ms": 364.1998559996864,
+          "cold_process_storage_read_bytes": 6545211392,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.4336025984107437e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 7270825984,
+          "host_validation_ms": 890.960992,
+          "host_upload_sync_ms": 1171.890951,
+          "host_upload_chunks": 1561
+        },
+        "cached": {
+          "cold_first_request_ms": 3744.3477799988614,
+          "file_read_ms": 1073.896337989936,
+          "file_read_thread_cpu_ms": 1073.4471159999994,
+          "id_generation_ms": 2.0751279989781324,
+          "cuda_and_bridge_init_ms": 273.1554869988031,
+          "allocate_ms": 4.607759999998962,
+          "bridge_upload_ms": 2003.2855000081327,
+          "buffer_release_ms": 18.846381006369484,
+          "finalize_ms": 37.597528998958296,
+          "first_search_ms": 329.7292329989432,
+          "cold_process_storage_read_bytes": 0,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.4336025984107437e-06,
+          "resident_file_pages_before_start": 1597830,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 7270825984
+        }
+      }
+    },
+    "1536": {
+      "dimensions": 1536,
+      "source": {
+        "rows": 1597830,
+        "dimensions": 1536,
+        "docs_bytes": 9817067520,
+        "document_sha256": "2e148bcee1976a810d9417fa68a7e908cfe4b66c3f1555dad6d7f6e681e2865c",
+        "query_sha256": "416bb6d5fadcf8b240a9e24feabcf45e98367abaf9a622c70d88fef0c68fe7d9"
+      },
+      "summary": {
+        "prior_unprofiled_median_ms": 11172.134344999904,
+        "profiled_median_ms": 11351.960043999497,
+        "profiled_means": {
+          "cold_first_request_ms": 11362.673521000639,
+          "file_read_ms": 7352.4703029967595,
+          "file_read_thread_cpu_ms": 2380.9343066666675,
+          "id_generation_ms": 3.172504000758636,
+          "cuda_and_bridge_init_ms": 368.29033833358454,
+          "allocate_ms": 4.650088333922516,
+          "bridge_upload_ms": 3051.1592393328706,
+          "buffer_release_ms": 34.97504833588513,
+          "finalize_ms": 52.339591666774744,
+          "first_search_ms": 494.2044430002473,
+          "kernel_ms": 492.41025566666667,
+          "build_kernel_ms": 19.925687666666665,
+          "search_kernel_ms": 472.484568,
+          "sgemm_ms": 426.1321516666667,
+          "h2d_ms": 1536.3612823333333,
+          "d2h_ms": 0.015094333333333335,
+          "copy_ms": 1536.3763766666668,
+          "corpus_h2d_ms": 1535.1671323333333,
+          "query_h2d_ms": 1.19415,
+          "corpus_copy_sync_wall_ms": 1730.2287959999999,
+          "other_wall_ms": 1981.4165856705472,
+          "overlap_ms": 0.0,
+          "bridge_excluding_copy_sync_ms": 1320.9304433328707,
+          "measured_excess_copy_sync_over_dma_ms": 195.06166366666662,
+          "read_off_cpu_ms": 4971.535996330092
+        },
+        "share_of_total_percent": {
+          "file_read": 64.70722131906571,
+          "copy": 13.521257772892236,
+          "kernel": 4.333577434541155,
+          "other_wall": 17.437943473500912
+        },
+        "mean_profiled_vs_prior_median_pct": 1.7054859001584655,
+        "plain_minus_cached_file_read_ms": 5652.471050987515
+      },
+      "traces": [
+        {
+          "cold_first_request_ms": 11317.915638001068,
+          "file_read_ms": 7354.85336500642,
+          "file_read_thread_cpu_ms": 2369.3640509999987,
+          "id_generation_ms": 3.24773799002287,
+          "cuda_and_bridge_init_ms": 364.1012000007322,
+          "allocate_ms": 4.519067000728683,
+          "bridge_upload_ms": 3009.7529769918765,
+          "buffer_release_ms": 37.86846001094091,
+          "finalize_ms": 52.949762999560335,
+          "first_search_ms": 489.1917389995797,
+          "cold_process_storage_read_bytes": 9817554944,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.6980602396410305e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 10575937536,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 488.510697,
+          "build_kernel_ms": 20.896619,
+          "search_kernel_ms": 467.614078,
+          "sgemm_ms": 419.012039,
+          "h2d_ms": 1509.982091,
+          "d2h_ms": 0.014625,
+          "copy_ms": 1509.996716,
+          "corpus_h2d_ms": 1508.757881,
+          "query_h2d_ms": 1.22421,
+          "corpus_copy_sync_wall_ms": 1699.939254,
+          "other_wall_ms": 1964.554859994648,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 2439,
+              "total_ms": 1509.982091,
+              "bytes": 9823211520
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.014625,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 419.012039
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 26.535773
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 22.008602
+            },
+            {
+              "name": "coalescedSumThinKernel",
+              "calls": 1,
+              "total_ms": 20.896619
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.039584
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 1,
+              "total_ms": 0.01808
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 1309.8137229918766,
+          "measured_excess_copy_sync_over_dma_ms": 191.1813729999999,
+          "read_off_cpu_ms": 4985.489314006421
+        },
+        {
+          "cold_first_request_ms": 11418.144881001353,
+          "file_read_ms": 7367.686158988363,
+          "file_read_thread_cpu_ms": 2405.3010740000045,
+          "id_generation_ms": 3.2958470055746147,
+          "cuda_and_bridge_init_ms": 376.71522600066965,
+          "allocate_ms": 4.918828999507241,
+          "bridge_upload_ms": 3079.283609011327,
+          "buffer_release_ms": 37.13282499484194,
+          "finalize_ms": 52.40692100051092,
+          "first_search_ms": 495.389272000466,
+          "cold_process_storage_read_bytes": 9817554944,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.6980602396410305e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 10575937536,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 492.599785,
+          "build_kernel_ms": 19.631572,
+          "search_kernel_ms": 472.968213,
+          "sgemm_ms": 426.25021,
+          "h2d_ms": 1546.948714,
+          "d2h_ms": 0.015105,
+          "copy_ms": 1546.963819,
+          "corpus_h2d_ms": 1545.772762,
+          "query_h2d_ms": 1.175952,
+          "corpus_copy_sync_wall_ms": 1746.01486,
+          "other_wall_ms": 2010.8951180129907,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 2439,
+              "total_ms": 1546.948714,
+              "bytes": 9823211520
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.015105,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 426.25021
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 25.201634
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 21.466319
+            },
+            {
+              "name": "coalescedSumThinKernel",
+              "calls": 1,
+              "total_ms": 19.631572
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.03885
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 1,
+              "total_ms": 0.0112
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 1333.268749011327,
+          "measured_excess_copy_sync_over_dma_ms": 200.24209799999994,
+          "read_off_cpu_ms": 4962.385084988358
+        },
+        {
+          "cold_first_request_ms": 11351.960043999497,
+          "file_read_ms": 7334.871384995495,
+          "file_read_thread_cpu_ms": 2368.137794999999,
+          "id_generation_ms": 2.973927006678423,
+          "cuda_and_bridge_init_ms": 364.05458899935184,
+          "allocate_ms": 4.512369001531624,
+          "bridge_upload_ms": 3064.441131995409,
+          "buffer_release_ms": 29.923860001872526,
+          "finalize_ms": 51.662091000252985,
+          "first_search_ms": 498.03231800069625,
+          "cold_process_storage_read_bytes": 9817554944,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.6980602396410305e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 10575937536,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 496.120285,
+          "build_kernel_ms": 19.248872,
+          "search_kernel_ms": 476.871413,
+          "sgemm_ms": 433.134206,
+          "h2d_ms": 1552.153042,
+          "d2h_ms": 0.015553,
+          "copy_ms": 1552.168595,
+          "corpus_h2d_ms": 1550.970754,
+          "query_h2d_ms": 1.182288,
+          "corpus_copy_sync_wall_ms": 1744.732274,
+          "other_wall_ms": 1968.7997790040026,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 2439,
+              "total_ms": 1552.153042,
+              "bytes": 9823211520
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.015553,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 433.134206
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 24.451886
+            },
+            {
+              "name": "coalescedSumThinKernel",
+              "calls": 1,
+              "total_ms": 19.248872
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 19.235592
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.038785
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 1,
+              "total_ms": 0.010944
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 1319.7088579954088,
+          "measured_excess_copy_sync_over_dma_ms": 193.76152000000002,
+          "read_off_cpu_ms": 4966.733589995496
+        }
+      ],
+      "controls": {
+        "plain": {
+          "cold_first_request_ms": 11190.91859100081,
+          "file_read_ms": 7333.9023439984885,
+          "file_read_thread_cpu_ms": 2375.782550000003,
+          "id_generation_ms": 2.9762649901385885,
+          "cuda_and_bridge_init_ms": 267.58874300139723,
+          "allocate_ms": 4.714942999271443,
+          "bridge_upload_ms": 3016.404286996476,
+          "buffer_release_ms": 30.736536005861126,
+          "finalize_ms": 48.09863999980735,
+          "first_search_ms": 485.08529200080375,
+          "cold_process_storage_read_bytes": 9817554944,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.6980602396410305e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 10546577408
+        },
+        "host": {
+          "cold_first_request_ms": 11231.706743999894,
+          "file_read_ms": 7335.579723998308,
+          "file_read_thread_cpu_ms": 2389.747753,
+          "id_generation_ms": 3.026087995749549,
+          "cuda_and_bridge_init_ms": 275.75477699974726,
+          "allocate_ms": 4.681683998569497,
+          "bridge_upload_ms": 3048.23946599754,
+          "buffer_release_ms": 33.1753800091974,
+          "finalize_ms": 43.534432999877026,
+          "first_search_ms": 486.3233289997879,
+          "cold_process_storage_read_bytes": 9817554944,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.6980602396410305e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 10546577408,
+          "host_validation_ms": 1324.81885,
+          "host_upload_sync_ms": 1715.78175,
+          "host_upload_chunks": 2438
+        },
+        "cached": {
+          "cold_first_request_ms": 5638.789931999781,
+          "file_read_ms": 1681.4312930109736,
+          "file_read_thread_cpu_ms": 1680.555447000001,
+          "id_generation_ms": 2.2557500069524394,
+          "cuda_and_bridge_init_ms": 334.8916160011868,
+          "allocate_ms": 5.199946001084754,
+          "bridge_upload_ms": 3072.252004993061,
+          "buffer_release_ms": 30.155758995533688,
+          "finalize_ms": 43.23112900056003,
+          "first_search_ms": 467.7085719995375,
+          "cold_process_storage_read_bytes": 0,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.6980602396410305e-06,
+          "resident_file_pages_before_start": 2396745,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 10546577408
+        }
+      }
+    },
+    "2048": {
+      "dimensions": 2048,
+      "source": {
+        "rows": 1597830,
+        "dimensions": 2048,
+        "docs_bytes": 13089423360,
+        "document_sha256": "ea4ef6b1455e01c6ed516e5b78c0b93a28d0f5f4041bcf32d0ea90ac7505a3b1",
+        "query_sha256": "43c809f46963f3cd40b59a386c586910a24bfed5bf518cf511436375f4c97fbd"
+      },
+      "summary": {
+        "prior_unprofiled_median_ms": 14699.289036000664,
+        "profiled_median_ms": 14838.467805000619,
+        "profiled_means": {
+          "cold_first_request_ms": 14896.844304999831,
+          "file_read_ms": 9766.573881338141,
+          "file_read_thread_cpu_ms": 3177.179415333334,
+          "id_generation_ms": 3.0137616540741874,
+          "cuda_and_bridge_init_ms": 368.0865879996418,
+          "allocate_ms": 4.727453667025354,
+          "bridge_upload_ms": 4034.7758310053905,
+          "buffer_release_ms": 37.64219999599542,
+          "finalize_ms": 60.057395333691,
+          "first_search_ms": 620.441067333862,
+          "kernel_ms": 626.4255123333334,
+          "build_kernel_ms": 27.973175,
+          "search_kernel_ms": 598.4523373333334,
+          "sgemm_ms": 553.1763666666667,
+          "h2d_ms": 2033.2993516666666,
+          "d2h_ms": 0.014496,
+          "copy_ms": 2033.3138476666668,
+          "corpus_h2d_ms": 2031.713731,
+          "query_h2d_ms": 1.5856206666666666,
+          "corpus_copy_sync_wall_ms": 2285.8699773333333,
+          "other_wall_ms": 2470.5310636616896,
+          "overlap_ms": 0.0,
+          "bridge_excluding_copy_sync_ms": 1748.9058536720572,
+          "measured_excess_copy_sync_over_dma_ms": 254.1562463333333,
+          "read_off_cpu_ms": 6589.394466004807
+        },
+        "share_of_total_percent": {
+          "file_read": 65.56136105994062,
+          "copy": 13.64929246782975,
+          "kernel": 4.205088671854388,
+          "other_wall": 16.584257800375244
+        },
+        "mean_profiled_vs_prior_median_pct": 1.3439783959300788,
+        "plain_minus_cached_file_read_ms": 7519.855150005242
+      },
+      "traces": [
+        {
+          "cold_first_request_ms": 15016.530650998902,
+          "file_read_ms": 9811.2702560029,
+          "file_read_thread_cpu_ms": 3211.9674919999957,
+          "id_generation_ms": 3.1013999887363752,
+          "cuda_and_bridge_init_ms": 368.32561699884536,
+          "allocate_ms": 4.775624000103562,
+          "bridge_upload_ms": 4118.207921008434,
+          "buffer_release_ms": 37.450397003340186,
+          "finalize_ms": 59.891636001339066,
+          "first_search_ms": 611.9558760001382,
+          "cold_process_storage_read_bytes": 13089898496,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.8820867672131314e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 13849591808,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 619.465147,
+          "build_kernel_ms": 28.205436,
+          "search_kernel_ms": 591.259711,
+          "sgemm_ms": 546.557317,
+          "h2d_ms": 2085.174212,
+          "d2h_ms": 0.014656,
+          "copy_ms": 2085.188868,
+          "corpus_h2d_ms": 2083.598191,
+          "query_h2d_ms": 1.576021,
+          "corpus_copy_sync_wall_ms": 2346.627599,
+          "other_wall_ms": 2500.606379996003,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 3122,
+              "total_ms": 2085.174212,
+              "bytes": 13097615360
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.014656,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 546.557317
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 2,
+              "total_ms": 28.222524
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 27.878904
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 16.76909
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.037312
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 1771.580322008434,
+          "measured_excess_copy_sync_over_dma_ms": 263.0294079999999,
+          "read_off_cpu_ms": 6599.302764002903
+        },
+        {
+          "cold_first_request_ms": 14838.467805000619,
+          "file_read_ms": 9729.30813700441,
+          "file_read_thread_cpu_ms": 3148.648011000004,
+          "id_generation_ms": 2.9846809902664972,
+          "cuda_and_bridge_init_ms": 370.454931000495,
+          "allocate_ms": 4.725106000478263,
+          "bridge_upload_ms": 4005.0113150045945,
+          "buffer_release_ms": 37.990871987858554,
+          "finalize_ms": 60.45896000068751,
+          "first_search_ms": 625.9035540006153,
+          "cold_process_storage_read_bytes": 13089898496,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.8820867672131314e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 13849591808,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 631.474199,
+          "build_kernel_ms": 28.333393,
+          "search_kernel_ms": 603.140806,
+          "sgemm_ms": 557.63666,
+          "h2d_ms": 2014.16686,
+          "d2h_ms": 0.01472,
+          "copy_ms": 2014.18158,
+          "corpus_h2d_ms": 2012.583191,
+          "query_h2d_ms": 1.583669,
+          "corpus_copy_sync_wall_ms": 2263.063192,
+          "other_wall_ms": 2463.5038889962093,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 3122,
+              "total_ms": 2014.16686,
+              "bytes": 13097615360
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.01472,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 557.63666
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 2,
+              "total_ms": 28.35029
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 26.604123
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 18.843572
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.039554
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 1741.9481230045944,
+          "measured_excess_copy_sync_over_dma_ms": 250.48000100000013,
+          "read_off_cpu_ms": 6580.660126004405
+        },
+        {
+          "cold_first_request_ms": 14835.534458999973,
+          "file_read_ms": 9759.143251007117,
+          "file_read_thread_cpu_ms": 3170.922743000003,
+          "id_generation_ms": 2.9552039832196897,
+          "cuda_and_bridge_init_ms": 365.479215999585,
+          "allocate_ms": 4.681631000494235,
+          "bridge_upload_ms": 3981.108257003143,
+          "buffer_release_ms": 37.485330996787525,
+          "finalize_ms": 59.82158999904641,
+          "first_search_ms": 623.4637720008323,
+          "cold_process_storage_read_bytes": 13089898496,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 1.8820867672131314e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 13849591808,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 628.337191,
+          "build_kernel_ms": 27.380696,
+          "search_kernel_ms": 600.956495,
+          "sgemm_ms": 555.335123,
+          "h2d_ms": 2000.556983,
+          "d2h_ms": 0.014112,
+          "copy_ms": 2000.571095,
+          "corpus_h2d_ms": 1998.959811,
+          "query_h2d_ms": 1.597172,
+          "corpus_copy_sync_wall_ms": 2247.919141,
+          "other_wall_ms": 2447.482921992856,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 3122,
+              "total_ms": 2000.556983,
+              "bytes": 13097615360
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.014112,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 555.335123
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 2,
+              "total_ms": 27.402008
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 27.188404
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 18.37124
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.040416
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 1733.1891160031432,
+          "measured_excess_copy_sync_over_dma_ms": 248.9593299999999,
+          "read_off_cpu_ms": 6588.220508007114
+        }
+      ],
+      "controls": {
+        "plain": {
+          "cold_first_request_ms": 14732.955207999112,
+          "file_read_ms": 9748.434269997233,
+          "file_read_thread_cpu_ms": 3146.230135000003,
+          "id_generation_ms": 3.1749809877510415,
+          "cuda_and_bridge_init_ms": 280.9936159992503,
+          "allocate_ms": 4.854185999647598,
+          "bridge_upload_ms": 3977.5604759925045,
+          "buffer_release_ms": 36.981989005653304,
+          "finalize_ms": 51.77127599927189,
+          "first_search_ms": 627.6936929989461,
+          "cold_process_storage_read_bytes": 13089898496,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.8820867672131314e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 13820231680
+        },
+        "host": {
+          "cold_first_request_ms": 14711.77790799993,
+          "file_read_ms": 9728.337964988896,
+          "file_read_thread_cpu_ms": 3144.6696029999957,
+          "id_generation_ms": 2.9161639995436417,
+          "cuda_and_bridge_init_ms": 269.37552400158893,
+          "allocate_ms": 4.812277000382892,
+          "bridge_upload_ms": 4007.802061996699,
+          "buffer_release_ms": 37.3215670188074,
+          "finalize_ms": 50.90545500024746,
+          "first_search_ms": 608.9451889984048,
+          "cold_process_storage_read_bytes": 13089898496,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.8820867672131314e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 13820231680,
+          "host_validation_ms": 1740.217017,
+          "host_upload_sync_ms": 2260.01329,
+          "host_upload_chunks": 3121
+        },
+        "cached": {
+          "cold_first_request_ms": 7105.928389000837,
+          "file_read_ms": 2228.5791199919913,
+          "file_read_thread_cpu_ms": 2227.854462999994,
+          "id_generation_ms": 2.2030910004104953,
+          "cuda_and_bridge_init_ms": 277.0023390003189,
+          "allocate_ms": 4.9060500004998175,
+          "bridge_upload_ms": 3908.8935420077178,
+          "buffer_release_ms": 35.23403700273775,
+          "finalize_ms": 48.91757800032792,
+          "first_search_ms": 598.7593230001949,
+          "cold_process_storage_read_bytes": 0,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 1.8820867672131314e-06,
+          "resident_file_pages_before_start": 3195660,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 13820231680
+        }
+      }
+    },
+    "3072": {
+      "dimensions": 3072,
+      "source": {
+        "rows": 1597830,
+        "dimensions": 3072,
+        "docs_bytes": 19634135040,
+        "document_sha256": "b8c4b4dd9ca907443f7904f15995823cc79a2225d3c6ea7206e1fa2b7997bbdd",
+        "query_sha256": "dd4157243fc150ac08450a223fd4edcee2da97470f9df8fe2c77e45349ae8c66"
+      },
+      "summary": {
+        "prior_unprofiled_median_ms": 21775.49384899976,
+        "profiled_median_ms": 22059.35872000009,
+        "profiled_means": {
+          "cold_first_request_ms": 22032.399182666268,
+          "file_read_ms": 14640.47427299071,
+          "file_read_thread_cpu_ms": 4746.007593333335,
+          "id_generation_ms": 3.037775667811123,
+          "cuda_and_bridge_init_ms": 370.8202199995867,
+          "allocate_ms": 4.8417016666159425,
+          "bridge_upload_ms": 5982.975873338849,
+          "buffer_release_ms": 56.015325002590544,
+          "finalize_ms": 69.31058933332679,
+          "first_search_ms": 903.5004633333301,
+          "kernel_ms": 916.3840536666667,
+          "build_kernel_ms": 37.051683,
+          "search_kernel_ms": 879.3323706666666,
+          "sgemm_ms": 832.388787,
+          "h2d_ms": 3008.6152733333333,
+          "d2h_ms": 0.015338666666666667,
+          "copy_ms": 3008.630612,
+          "corpus_h2d_ms": 3006.242062,
+          "query_h2d_ms": 2.3732113333333333,
+          "corpus_copy_sync_wall_ms": 3377.481317333333,
+          "other_wall_ms": 3466.91024400889,
+          "overlap_ms": 0.0,
+          "bridge_excluding_copy_sync_ms": 2605.4945560055157,
+          "measured_excess_copy_sync_over_dma_ms": 371.2392553333334,
+          "read_off_cpu_ms": 9894.466679657377
+        },
+        "share_of_total_percent": {
+          "file_read": 66.44975044074607,
+          "copy": 13.655483395412539,
+          "kernel": 4.159256765770753,
+          "other_wall": 15.735509398070642
+        },
+        "mean_profiled_vs_prior_median_pct": 1.179791078209269,
+        "plain_minus_cached_file_read_ms": 11283.49705599976
+      },
+      "traces": [
+        {
+          "cold_first_request_ms": 22059.35872000009,
+          "file_read_ms": 14628.238526978748,
+          "file_read_thread_cpu_ms": 4749.584754000001,
+          "id_generation_ms": 3.0788679960096488,
+          "cuda_and_bridge_init_ms": 368.8603720001993,
+          "allocate_ms": 4.714576998594566,
+          "bridge_upload_ms": 6025.034754009539,
+          "buffer_release_ms": 53.76193000483909,
+          "finalize_ms": 69.4672339996032,
+          "first_search_ms": 904.7175989999232,
+          "cold_process_storage_read_bytes": 19634135040,
+          "cold_process_storage_write_bytes": 24576,
+          "winner_distance_max_fp64_error": 2.5504302608725382e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 20398997504,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 918.161861,
+          "build_kernel_ms": 37.824046,
+          "search_kernel_ms": 880.337815,
+          "sgemm_ms": 834.107651,
+          "h2d_ms": 3029.669649,
+          "d2h_ms": 0.015232,
+          "copy_ms": 3029.684881,
+          "corpus_h2d_ms": 3027.244116,
+          "query_h2d_ms": 2.425533,
+          "corpus_copy_sync_wall_ms": 3403.868897,
+          "other_wall_ms": 3483.2734510213427,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 4780,
+              "total_ms": 3029.669649,
+              "bytes": 19646423040
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.015232,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 834.107651
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 2,
+              "total_ms": 37.852366
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 26.798664
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 19.364556
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.038624
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 2621.165857009539,
+          "measured_excess_copy_sync_over_dma_ms": 376.624781,
+          "read_off_cpu_ms": 9878.653772978747
+        },
+        {
+          "cold_first_request_ms": 22114.15719300021,
+          "file_read_ms": 14698.582201996032,
+          "file_read_thread_cpu_ms": 4794.089089000001,
+          "id_generation_ms": 3.0012239949428476,
+          "cuda_and_bridge_init_ms": 379.3838929996127,
+          "allocate_ms": 4.876547000094433,
+          "bridge_upload_ms": 6004.397897011586,
+          "buffer_release_ms": 53.703194002082455,
+          "finalize_ms": 71.45075900007214,
+          "first_search_ms": 897.379219000868,
+          "cold_process_storage_read_bytes": 19634135040,
+          "cold_process_storage_write_bytes": 20480,
+          "winner_distance_max_fp64_error": 2.5504302608725382e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 20398997504,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 913.126653,
+          "build_kernel_ms": 38.424828,
+          "search_kernel_ms": 874.701825,
+          "sgemm_ms": 828.349481,
+          "h2d_ms": 3034.15682,
+          "d2h_ms": 0.015936,
+          "copy_ms": 3034.172756,
+          "corpus_h2d_ms": 3031.814713,
+          "query_h2d_ms": 2.342107,
+          "corpus_copy_sync_wall_ms": 3401.399021,
+          "other_wall_ms": 3468.2755820041775,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 4780,
+              "total_ms": 3034.15682,
+              "bytes": 19646423040
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.015936,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 828.349481
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 2,
+              "total_ms": 38.453084
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 26.13451
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 20.152297
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.037281
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 2602.9988760115857,
+          "measured_excess_copy_sync_over_dma_ms": 369.58430799999996,
+          "read_off_cpu_ms": 9904.493112996031
+        },
+        {
+          "cold_first_request_ms": 21923.681634998502,
+          "file_read_ms": 14594.602089997352,
+          "file_read_thread_cpu_ms": 4694.348937000002,
+          "id_generation_ms": 3.0332350124808727,
+          "cuda_and_bridge_init_ms": 364.2163949989481,
+          "allocate_ms": 4.933981001158827,
+          "bridge_upload_ms": 5919.494968995423,
+          "buffer_release_ms": 60.58085100085009,
+          "finalize_ms": 67.01377500030503,
+          "first_search_ms": 908.4045719991991,
+          "cold_process_storage_read_bytes": 19634135040,
+          "cold_process_storage_write_bytes": 20480,
+          "winner_distance_max_fp64_error": 2.5504302608725382e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 20398997504,
+          "managed_memory_activity_counts": {},
+          "kernel_ms": 917.863647,
+          "build_kernel_ms": 34.906175,
+          "search_kernel_ms": 882.957472,
+          "sgemm_ms": 834.709229,
+          "h2d_ms": 2962.019351,
+          "d2h_ms": 0.014848,
+          "copy_ms": 2962.034199,
+          "corpus_h2d_ms": 2959.667357,
+          "query_h2d_ms": 2.351994,
+          "corpus_copy_sync_wall_ms": 3327.176034,
+          "other_wall_ms": 3449.1816990011503,
+          "overlap_ms": 0.0,
+          "copies": [
+            {
+              "direction": "Host-to-Device",
+              "calls": 4780,
+              "total_ms": 2962.019351,
+              "bytes": 19646423040
+            },
+            {
+              "direction": "Device-to-Host",
+              "calls": 2,
+              "total_ms": 0.014848,
+              "bytes": 120000
+            }
+          ],
+          "kernels": [
+            {
+              "name": "volta_sgemm_128x128_tn",
+              "calls": 14,
+              "total_ms": 834.709229
+            },
+            {
+              "name": "coalescedSumMediumKernel",
+              "calls": 2,
+              "total_ms": 34.929791
+            },
+            {
+              "name": "map_kernel",
+              "calls": 14,
+              "total_ms": 29.156704
+            },
+            {
+              "name": "block_kernel",
+              "calls": 16,
+              "total_ms": 19.029171
+            },
+            {
+              "name": "static_kernel",
+              "calls": 14,
+              "total_ms": 0.038752
+            }
+          ],
+          "warnings": [],
+          "checks": {
+            "corpus_bytes": true,
+            "query_bytes": true,
+            "result_bytes": true,
+            "kernel_correlations": true,
+            "copy_correlations": true,
+            "corpus_synchronizations": true,
+            "build_and_search": true,
+            "single_stream": true,
+            "serial_activity": true,
+            "within_cold_wall": true
+          },
+          "bridge_excluding_copy_sync_ms": 2592.3189349954228,
+          "measured_excess_copy_sync_over_dma_ms": 367.50867700000026,
+          "read_off_cpu_ms": 9900.25315299735
+        }
+      ],
+      "controls": {
+        "plain": {
+          "cold_first_request_ms": 21767.747877000147,
+          "file_read_ms": 14606.804246996035,
+          "file_read_thread_cpu_ms": 4761.981976999994,
+          "id_generation_ms": 3.0597380118706496,
+          "cuda_and_bridge_init_ms": 267.9392520003603,
+          "allocate_ms": 5.029322001064429,
+          "bridge_upload_ms": 5868.19059201116,
+          "buffer_release_ms": 55.51770198690065,
+          "finalize_ms": 66.37724500069453,
+          "first_search_ms": 893.3442190009373,
+          "cold_process_storage_read_bytes": 19634135040,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 2.5504302608725382e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 20369637376
+        },
+        "host": {
+          "cold_first_request_ms": 21858.76813899995,
+          "file_read_ms": 14604.133244010882,
+          "file_read_thread_cpu_ms": 4739.069807000002,
+          "id_generation_ms": 3.0953099831094733,
+          "cuda_and_bridge_init_ms": 286.3950199989631,
+          "allocate_ms": 4.9233289992116624,
+          "bridge_upload_ms": 5949.909765999109,
+          "buffer_release_ms": 53.000354007963324,
+          "finalize_ms": 63.09731000146712,
+          "first_search_ms": 892.6146440007869,
+          "cold_process_storage_read_bytes": 19634135040,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 2.5504302608725382e-06,
+          "resident_file_pages_before_start": 0,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 20369637376,
+          "host_validation_ms": 2603.104822,
+          "host_upload_sync_ms": 3339.132143,
+          "host_upload_chunks": 4779
+        },
+        "cached": {
+          "cold_first_request_ms": 10540.772047001155,
+          "file_read_ms": 3323.3071909962746,
+          "file_read_thread_cpu_ms": 3322.3650160000043,
+          "id_generation_ms": 2.127017998645897,
+          "cuda_and_bridge_init_ms": 329.07714400062105,
+          "allocate_ms": 4.921482001009281,
+          "bridge_upload_ms": 5877.626578007039,
+          "buffer_release_ms": 51.341176993446425,
+          "finalize_ms": 64.51348999871698,
+          "first_search_ms": 886.4997630007565,
+          "cold_process_storage_read_bytes": 0,
+          "cold_process_storage_write_bytes": 0,
+          "winner_distance_max_fp64_error": 2.5504302608725382e-06,
+          "resident_file_pages_before_start": 4793490,
+          "cgroup_swap_max_bytes": 0,
+          "cgroup_swap_peak_bytes": 0,
+          "device_peak_process_bytes": 20369637376
+        }
+      }
+    }
+  }
+}

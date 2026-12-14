@@ -17,7 +17,7 @@ from pathlib import Path
 import resource
 from statistics import median
 import threading
-from time import perf_counter
+from time import perf_counter, thread_time
 
 import numpy as np
 
@@ -159,22 +159,29 @@ def run(args):
         start = perf_counter()
         with bridge.handle(args.rows, dims) as corpus, args.documents.open('rb') as source:
             create_ms = (perf_counter() - start) * 1000
-            read_ms, hash_ms, upload_ms = 0.0, 0.0, 0.0
+            read_ms, read_cpu_ms, ids_ms = 0.0, 0.0, 0.0
+            hash_ms, upload_ms, release_ms = 0.0, 0.0, 0.0
             progress_bytes = 4 << 30
             for first in range(0, args.rows, args.chunk_rows):
                 count = min(args.chunk_rows, args.rows-first)
                 start = perf_counter()
+                cpu_start = thread_time()
                 values = np.fromfile(source, dtype='<f4', count=count * dims).reshape(count, dims)
-                ids = np.arange(first + 1, first + count + 1, dtype='<i8')
+                read_cpu_ms += (thread_time() - cpu_start) * 1000
                 read_ms += (perf_counter() - start) * 1000
+                start = perf_counter()
+                ids = np.arange(first + 1, first + count + 1, dtype='<i8')
+                ids_ms += (perf_counter() - start) * 1000
                 if digest is not None:
                     start = perf_counter()
                     digest.update(values)
                     hash_ms += (perf_counter() - start) * 1000
                 start = perf_counter()
                 bridge.check(bridge.upload(corpus, first, ids, values))
+                release_start = perf_counter()
                 del values, ids
-                upload_ms += (perf_counter() - start) * 1000
+                release_ms += (perf_counter() - release_start) * 1000
+                upload_ms += (release_start - start) * 1000
                 if (first + count) * dims * 4 >= progress_bytes:
                     print(f'Uploaded {first + count:,}/{args.rows:,} documents', flush=True)
                     progress_bytes += 4 << 30
@@ -250,8 +257,10 @@ def run(args):
                     cold_metrics['returned_winner_distance_error_by_sweep'].append(
                         float(np.max(np.abs(values - exact))))
         released = monitor.read()
-    scope = ('Process-cold resident C ABI request including corpus preparation, followed by resident warm sweeps'
+    scope = ('Process-cold resident C ABI request including corpus preparation'
              if args.measure_cold else f'One fresh-probe resident C ABI call, k={k}; GPU coordinates and norms already resident')
+    if args.measure_cold and args.runs:
+        scope += ', followed by resident warm sweeps'
     # Existing Top-1 reports store one scalar per probe.
     output_shape = (PROBES,) if k == 1 else (PROBES, k)
     return dict(**cold_metrics, scope=scope, warm_profile_capture=args.profile_warm,
@@ -264,9 +273,11 @@ def run(args):
                 nvml_released=released, nvml_sampling_interval_ms=monitor.interval*1000,
                 nvml_sampled=monitor.stats, host_peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024,
                 join_host_peak_rss_bytes=join_host_peak,
-                allocate_ms=create_ms, host_read_and_ids_ms=read_ms, corpus_hash_ms=hash_ms,
-                upload_and_validation_ms=upload_ms,
-                finalize_ms=finalize_ms, first_search_ms=elapsed[0], warm_ms=elapsed[1:], median_ms=median(elapsed[1:]),
+                allocate_ms=create_ms, host_read_and_ids_ms=read_ms+ids_ms, corpus_hash_ms=hash_ms,
+                file_read_ms=read_ms, file_read_thread_cpu_ms=read_cpu_ms, id_generation_ms=ids_ms,
+                upload_and_validation_ms=upload_ms+release_ms, bridge_upload_ms=upload_ms, buffer_release_ms=release_ms,
+                finalize_ms=finalize_ms, first_search_ms=elapsed[0], warm_ms=elapsed[1:],
+                median_ms=median(elapsed[1:]) if args.runs else None,
                 winner_distance_max_fp64_error=float(np.max(np.abs(distances-exact))),
                 ids=hits.reshape(output_shape).tolist(), distances=distances.reshape(output_shape).tolist())
 
@@ -280,7 +291,8 @@ if __name__ == '__main__':
     p.add_argument('--dimensions', type=int, default=18)
     p.add_argument('--k', type=int, default=1, help='Neighbors per query (1 to 64, at most the corpus size)')
     p.add_argument('--chunk-rows', type=int, default=262144)
-    p.add_argument('--runs', type=int, default=3)
+    p.add_argument('--runs', type=int, default=3,
+                   help='Additional warm sweeps. Use 0 with --measure-cold for a cold-only CUDA profile.')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--hash-documents', action='store_true', help='Hash the actual FP32 prefix during upload')
     mode.add_argument('--measure-cold', action='store_true',
@@ -293,10 +305,14 @@ if __name__ == '__main__':
     args = p.parse_args()
     if not 1 <= args.k <= min(64, args.rows):
         p.error('--k must be between 1 and min(64, rows)')
-    if not (1 <= args.rows <= 2**31-1 and 1 <= args.dimensions <= 16384 and args.runs > 0 and args.chunk_rows > 0
+    if args.runs < 0 or (args.runs == 0 and not args.measure_cold):
+        p.error('--runs must be positive, or zero with --measure-cold')
+    if not (1 <= args.rows <= 2**31-1 and 1 <= args.dimensions <= 16384 and args.chunk_rows > 0
             and args.keep_free_mib >= 1024 and args.workspace_mib >= 512):
         p.error('Invalid row count, dimensions, runs, upload chunk, or device reserve')
     record = run(args)
     args.output.write_text(json.dumps(record, indent=2, allow_nan=False)+'\n')
-    print(json.dumps({k: record[k] for k in ('rows','nvml_pinned','nvml_sampled','median_ms',
-                                             'winner_distance_max_fp64_error')}))
+    summary = ['rows', 'nvml_pinned', 'nvml_sampled', 'median_ms', 'winner_distance_max_fp64_error']
+    if args.measure_cold:
+        summary.extend(['cold_first_request_ms', 'file_read_ms', 'bridge_upload_ms', 'first_search_ms'])
+    print(json.dumps({key: record[key] for key in summary}))

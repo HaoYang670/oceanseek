@@ -61,6 +61,26 @@ The Intel Core i7-10700K worker used eight physical cores, one OpenBLAS thread p
 
 A separate warm Nsight Systems capture recorded a single 3,072,000-byte upload of query coordinates and two downloads totaling 12,000 bytes of results. All 111 workspace allocations were on device. No unified memory migration was observed. FP32 matrix multiplication took 84% of summed kernel time. Nsight flagged possible missing CUDA events. Runtime and activity counts agreed for all 203 kernels, three copies, 111 allocations and 111 frees.
 
+### Cold GPU time by stage
+
+On the same 1,597,830-document, 1,000-query Top-10 workload, **file reads took 60.6–66.4%** of cold latency and **GPU kernels took 4.2–4.9%**. These are new cold-only measurements through the resident GPU bridge on the RTX 8000. Each row averages three fresh Nsight Systems runs with the document file evicted. The four stages add up to wall time before rounding.
+
+| Dimensions | Total (s) | File reads (s) | CUDA transfers (s) | GPU kernels (s) | Other host and runtime (s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 768 | 6.060 | 3.672 (60.6%) | 0.810 | 0.297 (4.9%) | 1.281 |
+| 1,024 | 7.740 | 4.875 (63.0%) | 1.048 | 0.338 (4.4%) | 1.479 |
+| 1,536 | 11.363 | 7.352 (64.7%) | 1.536 | 0.492 (4.3%) | 1.981 |
+| 2,048 | 14.897 | 9.767 (65.6%) | 2.033 | 0.626 (4.2%) | 2.471 |
+| 3,072 | 22.032 | 14.640 (66.4%) | 3.009 | 0.916 (4.2%) | 3.467 |
+
+**File reads** measure the time spent in `np.fromfile`, including allocating and filling host buffers. In two separate unprofiled 3,072D controls with a fresh GPU snapshot, the file-read phase took 14.607 s with zero pages cached and 3.323 s with the whole file in the OS cache. The latter recorded zero physical reads. Total latency fell from 21.768 s to 10.541 s. The 11.28 s difference in the read phase estimates the impact of storage and cache misses on this machine.
+
+**CUDA transfers and kernels** use recorded device activity. At 3,072D, transfers took 3.006 s for document uploads, 2.37 ms for the query matrix and 0.015 ms for the results. Kernels took 37 ms to compute document norms and 879 ms for the join, including 832 ms of matrix multiplication. Every upload finished before the next input read. The GPU intervals had no overlap, and all launch and copy counts matched their runtime records.
+
+**Other time** includes CPU validation, ID handling, CUDA initialization, allocation, staging and synchronization overhead. At 3,072D, the bridge spent 2.605 s outside the corpus copy-and-wait calls. A separate diagnostic build timed `prepare_vectors` in `upload_vectors` with a steady clock and measured 2.603 s for validation. The main traces used the original library.
+
+The profiled means were 1.1–1.5% above a separate unprofiled cold control at each width. All 15 traces and 15 controls returned the same IDs and distances as the prior GPU sweep. Swap usage was zero. Only the traced processes recorded small storage writes (20–24 KiB). [Cold-run samples, controls and per-kernel timings](upstream-top10-cold-profile-results.json) · [Profile commands](#profiling-the-first-gpu-request)
+
 ### Reproducing the dimension sweep and the 768D comparison
 
 Use a fresh `WORK` directory, the CUDA 12.9 environment `P`, and the capacity library built in the scaling section below. Generate the flat document stream once. Its first 1,597,830 rows at 3,072D occupy the same bytes as 6,391,320 rows at 768D. Each narrower run reads just the prefix it needs. The generator rounds each random coordinate independently of the row boundaries.
@@ -105,6 +125,26 @@ python3 upstream_scale_verify.py "${inputs[@]}" --oracle "$out/oracle-$rows.tsv"
 ```
 
 Repeat with fresh output files, alternating which worker runs first. The checker reports membership and rank agreement with FP64. Pass `--strict-ids` to require every rank to match. For the separate warm trace, replace `--measure-cold` with `--profile-warm` and run the Python command under the Nsight settings below.
+
+### Profiling the first GPU request
+
+Use the dimension sweep inputs and shell variables above. Set a unique `tag` per trace. Check that `after.resident_pages` is zero before starting each cold process. With `--measure-cold --runs 0`, the worker performs one search and returns an empty warm sample list. Capture the whole process so that the first CUDA calls, document uploads and norm calculation are visible.
+
+```bash
+tag="$out/cold-1"
+python3 upstream_scale_file_cache.py "$WORK/docs.f32" --rows "$rows" --dimensions "$dims" --evict
+"${worker[@]}" env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  nsys profile --sample=none --cpuctxsw=none --trace=cuda --cuda-memory-usage=true \
+  --cuda-um-cpu-page-faults=true --cuda-um-gpu-page-faults=true --output "$tag" \
+  python3 -B "$PWD/resident_vram_scale.py" "${inputs[@]}" --library "$WORK/libsirius_capacity.so" \
+  --runs 0 --measure-cold --chunk-rows 16384 --keep-free-mib 2048 --workspace-mib 768 --output "$tag.json"
+nsys export --type sqlite --output "$tag.sqlite" "$tag.nsys-rep"
+python3 upstream_cold_profile.py --sqlite "$tag.sqlite" --run "$tag.json"
+```
+
+The reader checks that each recorded CUDA launch and memory copy has a matching activity record, verifies the input and result byte counts, and checks that the device intervals are serial on one stream. The last host-to-device copy carries the queries. Kernels before that copy prepare the document snapshot, and those after it execute the join. Host CUDA API durations can include staging, waiting for the device and teardown. Adding them to the GPU activity times would count work twice.
+
+For the unprofiled controls, invoke the same Python worker directly with `--measure-cold --runs 0` and a fresh output path. Evict the document prefix for the first control. For the cached-file control, read the prefix in a separate process first and check `upstream_scale_file_cache.py` without `--evict` for full residency before launching the worker.
 
 ## Largest tested corpus with the CPU and GPU searches fully in memory
 
