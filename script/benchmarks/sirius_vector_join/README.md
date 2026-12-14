@@ -2,6 +2,34 @@
 
 This experiment evaluates an explicit batch of independent searches over one eligible set of documents. For 64 probes and top-10 retrieval, the result contains up to 640 triples of probe ID, document ID and distance. Each probe gets its own ranking.
 
+## Top-10 vector join from 768 to 3,072 dimensions
+
+Each full batch searches **1,597,830 documents for 1,000 queries** and returns 10,000 ranked neighbors. Both workers score all 1,597,830,000 pairs with FP32 cosine similarity outside SQL. We extended the [OceanSeek synthetic generator](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_utils.cpp#L44-L112) to each width, grouping the same seeded coordinate streams into wider rows. CPU and GPU read identical document and query bytes at each width. This row count lets the widest input fit in the same **18.29 GiB** coordinate budget as the earlier 6,391,320-row 768D run.
+
+| Dimensions | CPU cold (s) | GPU cold (s) | Cold speedup | CPU warm (s) | GPU warm (s) | Warm speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 768 | 6.817 | 5.880 | 1.16× | 3.452 | 0.277 | 12.48× |
+| 1,024 | 9.380 | 7.660 | 1.22× | 4.464 | 0.317 | 14.10× |
+| 1,536 | 13.816 | 11.172 | 1.24× | 6.606 | 0.453 | 14.59× |
+| 2,048 | 18.541 | 14.699 | 1.26× | 8.639 | 0.586 | 14.75× |
+| 3,072 | 27.802 | 21.775 | 1.28× | 12.991 | 0.867 | 14.98× |
+
+The table shows medians of three fresh processes per path and width. Speedups divide the unrounded CPU median by the GPU median. Cold includes reading the evicted input, preparing the corpus and returning the first batch. Warm repeats the batch in the same process with all documents resident. The 3,072D CPU warm samples were 16.577, 12.991 and 12.754 seconds, compared with 0.870, 0.867 and 0.865 seconds on GPU.
+
+The eight-core i7-10700K worker used OpenBLAS to score 256 documents against all 1,000 queries at once, then AVX2 to update its Top-10 lists. The RTX 8000 worker used the same resident Sirius GPU bridge at every width. In separate warm profiles, FP32 matrix multiplication grew from 224 ms to 810 ms as dimensions quadrupled. Other kernels together took 44–48 ms per batch. On the 3,072D cold path, reading the documents and creating IDs took 14.61 s and validating and uploading them took 5.94 s.
+
+| Dimensions | Peak CPU worker RAM (GiB) | Peak GPU worker VRAM (GiB) | GPU IDs matching FP64 out of 10,000 | Matrix multiplication share of GPU kernel time |
+| ---: | ---: | ---: | ---: | ---: |
+| 768 | 4.60 | 5.25 | 9,999 | 82.3% |
+| 1,024 | 6.12 | 6.77 | 9,999 | 85.9% |
+| 1,536 | 9.18 | 9.82 | 10,000 | 89.7% |
+| 2,048 | 12.23 | 12.87 | 9,996 | 92.2% |
+| 3,072 | 18.33 | 18.97 | 9,996 | 94.6% |
+
+We compared each query's ten IDs with an independent exhaustive FP64 reference. CPU matched all ten IDs per query at every width. The largest difference in true cosine distance between an omitted and a selected neighbor on GPU was 0.00000142. At 3,072D, GPU matched the full FP64 order for 975 of 1,000 queries and first place for 999. The results include per-rank checks and all changes in set membership.
+
+All 30 workers had swap disabled and recorded zero swap, zero cold writes and zero warm disk I/O. Every normalized CPU corpus page was resident after each sweep. The GPU retained coordinates, norms and search workspace in VRAM, with a separate 12.19 MiB ID map on the host. Each trace recorded one query upload and exactly 120,000 bytes of results downloaded. Nsight flagged possible missing events. Runtime and activity counts matched for kernels, transfers, allocations and frees at all five widths. [Per-run timings, residency, FP64 comparisons and GPU traces](upstream-top10-dimensions-results.json) · [Reproduction commands](#reproducing-the-dimension-sweep-and-the-768d-comparison)
+
 ## Exact 768D vector join on CPU and GPU
 
 We used **6,391,320 documents and 1,000 queries**, all 768-dimensional FP32 vectors. We regenerated both inputs using the [OceanSeek test's MT19937 generator](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_utils.cpp#L44-L112), retaining the seeds and extending the width from 18 to 768. Top-1 and Top-10 used byte-identical inputs and the same GPU library. Both joins ran directly outside SQL and evaluated cosine similarity for all 6,391,320,000 pairs.
@@ -33,39 +61,46 @@ The Intel Core i7-10700K worker used eight physical cores, one OpenBLAS thread p
 
 A separate warm Nsight Systems capture recorded a single 3,072,000-byte upload of query coordinates and two downloads totaling 12,000 bytes of results. All 111 workspace allocations were on device. No unified memory migration was observed. FP32 matrix multiplication took 84% of summed kernel time. Nsight flagged possible missing CUDA events. Runtime and activity counts agreed for all 203 kernels, three copies, 111 allocations and 111 frees.
 
-### Reproducing the 768D comparison
+### Reproducing the dimension sweep and the 768D comparison
 
-Use a fresh `WORK` directory, the CUDA 12.9 environment `P`, and the capacity library built in the scaling section below. Compile the generator, CPU worker and reference with the same dimension flag. Omitting it selects the original 18D workload. Set `neighbors=10` for Top-10 or `neighbors=1` for Top-1. Keep each K's reference and results in its own output directory. Both use the same two FP32 input files.
+Use a fresh `WORK` directory, the CUDA 12.9 environment `P`, and the capacity library built in the scaling section below. Generate the flat document stream once. Its first 1,597,830 rows at 3,072D occupy the same bytes as 6,391,320 rows at 768D. Each narrower run reads just the prefix it needs. The generator rounds each random coordinate independently of the row boundaries.
 
 ```bash
-neighbors=10
-out="$WORK/k$neighbors"
-mkdir -p "$out"
 export LD_LIBRARY_PATH="$P/lib:$P/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
-# Generate the two inputs once for both K values.
 g++ -std=c++20 -O3 -DOCEANSEEK_BENCH_DIMS=768 upstream_scale_fixture.cpp -o "$WORK/generate"
 "$WORK/generate" "$WORK/docs.f32" 6391320 4294967295
-"$WORK/generate" "$WORK/q.f32" 1000 1804289383
+```
 
-shape=(-DOCEANSEEK_BENCH_DIMS=768 -DOCEANSEEK_BENCH_K="$neighbors")
+Run the next block separately for `dims` equal to 768, 1024, 1536, 2048 and 3072 with `rows=1597830` and `neighbors=10`. For the earlier 768D comparison, use `rows=6391320` and set `neighbors` to 1 or 10. Use an absolute path for `WORK` so the systemd worker can locate its inputs.
+
+```bash
+dims=768
+rows=1597830
+neighbors=10
+cache_mib=$(( (rows * dims * 4 + 1048575) / 1048576 ))
+out="$WORK/${rows}-${dims}d-k${neighbors}"
+mkdir -p "$out"
+shape=(-DOCEANSEEK_BENCH_DIMS="$dims" -DOCEANSEEK_BENCH_K="$neighbors")
+g++ -std=c++20 -O3 "${shape[@]}" upstream_scale_fixture.cpp -o "$out/generate"
+"$out/generate" "$out/q.f32" 1000 1804289383
 g++ -std=c++17 -O3 -march=native -fopenmp "${shape[@]}" upstream_scale_cpu.cpp \
   -L"$P/lib" -Wl,-rpath,"$P/lib" -l:libopenblas.so.0 -o "$out/cpu_bench"
 "$P/bin/nvcc" -std=c++17 -O3 -arch=sm_75 "${shape[@]}" -ccbin /usr/bin/g++ \
   -c upstream_scale_oracle.cu -o "$out/oracle.o"
 g++ "$out/oracle.o" -L"$P/targets/x86_64-linux/lib" -lcublas -lcudart -o "$out/oracle"
-"$out/oracle" "$WORK/docs.f32" "$WORK/q.f32" "$out" 6391320
+"$out/oracle" "$WORK/docs.f32" "$out/q.f32" "$out" 2048 "$rows"
 
 # Use a new zero-swap cgroup for each worker. Check after.resident_pages is zero before each run.
 worker=(systemd-run --user --wait --collect --pipe -p MemorySwapMax=0)
-inputs=(--documents "$WORK/docs.f32" --queries "$WORK/q.f32" --rows 6391320 --dimensions 768 --k "$neighbors")
-python3 upstream_scale_file_cache.py "$WORK/docs.f32" --rows 6391320 --dimensions 768 --evict
+inputs=(--documents "$WORK/docs.f32" --queries "$out/q.f32" --rows "$rows" --dimensions "$dims" --k "$neighbors")
+python3 upstream_scale_file_cache.py "$WORK/docs.f32" --rows "$rows" --dimensions "$dims" --evict
 "${worker[@]}" taskset -c 0-7 env OMP_PROC_BIND=true OMP_PLACES=cores OPENBLAS_NUM_THREADS=1 \
-  "$out/cpu_bench" "$WORK/docs.f32" "$WORK/q.f32" 6391320 1 18725 8 "$out/cpu.json" --require-resident
-python3 upstream_scale_file_cache.py "$WORK/docs.f32" --rows 6391320 --dimensions 768 --evict
+  "$out/cpu_bench" "$WORK/docs.f32" "$out/q.f32" "$rows" 1 "$cache_mib" 8 "$out/cpu.json" --require-resident
+python3 upstream_scale_file_cache.py "$WORK/docs.f32" --rows "$rows" --dimensions "$dims" --evict
 "${worker[@]}" env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
   python3 -B "$PWD/resident_vram_scale.py" "${inputs[@]}" --library "$WORK/libsirius_capacity.so" \
   --runs 1 --measure-cold --chunk-rows 16384 --keep-free-mib 2048 --workspace-mib 768 --output "$out/gpu.json"
-python3 upstream_scale_verify.py "${inputs[@]}" --oracle "$out/oracle-6391320.tsv" \
+python3 upstream_scale_verify.py "${inputs[@]}" --oracle "$out/oracle-$rows.tsv" \
   --cpu-sweeps "$out/cpu.json" --bridge "$out/gpu.json"
 ```
 

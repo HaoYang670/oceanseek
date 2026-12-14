@@ -40,10 +40,10 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr int dim = scale_dimensions;
 constexpr int nq = 1000;
-// On the wide fixture, reuse each 768 KiB document tile across all probes
-// in one SGEMM call. Keep the upstream 18D tiling for its smaller dot products.
-constexpr int doc_tile = dim == 768 ? 256 : 512;
-constexpr int query_tile = dim == 768 ? nq : 64;
+// Reuse each wide document tile across all probes in one SGEMM call.
+// Keep the original smaller query tiles for short dot products.
+constexpr int doc_tile = dim >= 768 ? 256 : 512;
+constexpr int query_tile = dim >= 768 ? nq : 64;
 constexpr int io_rows = dim <= 18 ? 65536 : 8192;
 constexpr size_t row_bytes = dim * sizeof(float);
 constexpr int row_major = 101, no_trans = 111, trans = 112;
