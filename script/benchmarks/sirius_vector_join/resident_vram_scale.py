@@ -2,7 +2,7 @@
 
 The two inputs are row-major little-endian FP32, with 18 coordinates per row by default.
 Document IDs are 1-based, probe IDs are 0-based. Each timed call submits the
-same 1,000 probes together and returns 1,000 Top-1 IDs and distances.
+same 1,000 probes together and returns the nearest k IDs and distances per probe.
 SQL ingestion/dispatch and a full-corpus correctness oracle are separate.
 --measure-cold must be run in a fresh process; it starts before loading CUDA
 and the bridge and includes reading/uploading the corpus and the first result.
@@ -22,6 +22,7 @@ from time import perf_counter
 import numpy as np
 
 from check_resident_join import Bridge
+from upstream_scale_verify import precise_distances, validate_ranking
 
 
 PROBES = 1000
@@ -121,6 +122,7 @@ def storage_io_bytes():
 
 def run(args):
     dims = args.dimensions
+    k = args.k
     device_bytes_per_row = 4 * (dims + 1)  # Coordinates and the cuVS cosine norm.
     queries = np.fromfile(args.queries, dtype='<f4').reshape(PROBES, dims)
     query_ids = np.arange(PROBES, dtype='<i8')
@@ -200,7 +202,7 @@ def run(args):
                     monitor.check(monitor.cuda.cudaProfilerStart())
                 start = perf_counter()
                 try:
-                    qids, hits, distances = bridge.search_host(corpus, query_ids, queries, 1, 1)
+                    qids, hits, distances = bridge.search_host(corpus, query_ids, queries, k, k)
                     finish = perf_counter()
                 finally:
                     if capture:
@@ -216,32 +218,31 @@ def run(args):
                             cold_process_storage_write_bytes=end_io['write_bytes'] - cold_io_start['write_bytes'],
                             cold_timing='Fresh process, host queries ready: CUDA/bridge initialization, ID allocation, '
                                         'corpus read, validation, upload and index construction, first full GPU join '
-                                        'through the synchronous return of all 1,000 IDs and distances. '
+                                        f'through the synchronous return of all {PROBES*k:,} IDs and distances. '
                                         'Excludes preparing inputs, integrity hashing and the correctness oracle.')
                     else:
                         warm_reads.append(end_io['read_bytes'] - warm_io_start['read_bytes'])
                         warm_writes.append(end_io['write_bytes'] - warm_io_start['write_bytes'])
                 print(f'Full search {len(elapsed)}: {elapsed[-1]:.3f} ms', flush=True)
                 np.testing.assert_array_equal(qids, query_ids)
-                winners = hits[:, 0]
-                if np.any(winners < 1) or np.any(winners > args.rows):
+                if np.any(hits < 1) or np.any(hits > args.rows):
                     raise ValueError('Out-of-range returned document ID')
+                validate_ranking(hits, distances)
                 if previous_ids is not None:
-                    np.testing.assert_array_equal(winners, previous_ids)
-                previous_ids = winners.copy()
+                    np.testing.assert_array_equal(hits, previous_ids)
+                previous_ids = hits.copy()
                 if args.measure_cold:
-                    distance_checks.append(distances[:, 0].copy())
+                    distance_checks.append(distances.copy())
             if args.measure_cold:
                 cold_metrics['warm_process_storage_read_bytes'] = warm_reads
                 cold_metrics['warm_process_storage_write_bytes'] = warm_writes
+            # Exclude the subsequent file-backed FP64 verification from the join's host RSS.
+            join_host_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
             with args.documents.open('rb') as f:
                 mapped = np.memmap(f, mode='r', dtype='<f4', shape=(args.rows, dims))
-                docs64 = mapped[winners-1].astype(np.float64)
+                exact = precise_distances(mapped, queries.astype(np.float64), hits)
                 del mapped
-            q64 = queries.astype(np.float64)
-            exact = 1.0 - np.sum(docs64*q64, axis=1) / (
-                np.linalg.norm(docs64, axis=1)*np.linalg.norm(q64, axis=1))
-            np.testing.assert_allclose(distances[:, 0], exact, atol=2e-5, rtol=0)
+            np.testing.assert_allclose(distances, exact, atol=2e-5, rtol=0)
             if args.measure_cold:
                 cold_metrics['returned_winner_distance_error_by_sweep'] = []
                 for values in distance_checks:
@@ -250,9 +251,11 @@ def run(args):
                         float(np.max(np.abs(values - exact))))
         released = monitor.read()
     scope = ('Process-cold resident C ABI request including corpus preparation, followed by resident warm sweeps'
-             if args.measure_cold else 'One fresh-probe resident C ABI call, k=1; GPU coordinates and norms already resident')
+             if args.measure_cold else f'One fresh-probe resident C ABI call, k={k}; GPU coordinates and norms already resident')
+    # Existing Top-1 reports store one scalar per probe.
+    output_shape = (PROBES,) if k == 1 else (PROBES, k)
     return dict(**cold_metrics, scope=scope, warm_profile_capture=args.profile_warm,
-                rows=args.rows, probes=PROBES, dimensions=dims, k=1, doc_id_first=1, doc_id_last=args.rows,
+                rows=args.rows, probes=PROBES, dimensions=dims, k=k, doc_id_first=1, doc_id_last=args.rows,
                 queries_sha256=hashlib.sha256(queries).hexdigest(), comparisons=args.rows*PROBES,
                 corpus_sha256=digest.hexdigest() if digest is not None else None,
                 corpus_fp32_bytes=payload_bytes, device_norm_bytes=args.rows*4, host_id_bytes=args.rows*8,
@@ -260,11 +263,12 @@ def run(args):
                 nvml_before=before, nvml_initialized=initialized, nvml_pinned=pinned, cuda_pinned=pinned_cuda,
                 nvml_released=released, nvml_sampling_interval_ms=monitor.interval*1000,
                 nvml_sampled=monitor.stats, host_peak_rss_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024,
+                join_host_peak_rss_bytes=join_host_peak,
                 allocate_ms=create_ms, host_read_and_ids_ms=read_ms, corpus_hash_ms=hash_ms,
                 upload_and_validation_ms=upload_ms,
                 finalize_ms=finalize_ms, first_search_ms=elapsed[0], warm_ms=elapsed[1:], median_ms=median(elapsed[1:]),
-                winner_distance_max_fp64_error=float(np.max(np.abs(distances[:, 0]-exact))),
-                ids=winners.tolist(), distances=distances[:, 0].tolist())
+                winner_distance_max_fp64_error=float(np.max(np.abs(distances-exact))),
+                ids=hits.reshape(output_shape).tolist(), distances=distances.reshape(output_shape).tolist())
 
 
 if __name__ == '__main__':
@@ -274,6 +278,7 @@ if __name__ == '__main__':
     p.add_argument('--ready-rows', type=Path, help='Generator watermark if data generation is concurrent')
     p.add_argument('--rows', type=int, required=True)
     p.add_argument('--dimensions', type=int, default=18)
+    p.add_argument('--k', type=int, default=1, help='Neighbors per query (1 to 64, at most the corpus size)')
     p.add_argument('--chunk-rows', type=int, default=262144)
     p.add_argument('--runs', type=int, default=3)
     mode = p.add_mutually_exclusive_group()
@@ -286,6 +291,8 @@ if __name__ == '__main__':
     p.add_argument('--keep-free-mib', type=int, default=1536)
     p.add_argument('--workspace-mib', type=int, default=768)
     args = p.parse_args()
+    if not 1 <= args.k <= min(64, args.rows):
+        p.error('--k must be between 1 and min(64, rows)')
     if not (1 <= args.rows <= 2**31-1 and 1 <= args.dimensions <= 16384 and args.runs > 0 and args.chunk_rows > 0
             and args.keep_free_mib >= 1024 and args.workspace_mib >= 512):
         p.error('Invalid row count, dimensions, runs, upload chunk, or device reserve')

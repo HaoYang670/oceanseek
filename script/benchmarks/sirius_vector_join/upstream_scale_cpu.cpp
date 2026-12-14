@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Exact batched FP32 cosine Top-1 on the scaled upstream fixture.
+// Exact batched FP32 cosine Top-K on the scaled upstream fixture.
 // A bounded CPU comparison of the search algorithm (outside the SQL engine).
 #include "upstream_scale_dimensions.h"
 
@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // The binary CUDA environment supplies the LP64 OpenBLAS runtime without its development header.
@@ -102,26 +103,54 @@ void unit(float* row) {
   for (int j = 0; j < dim; ++j) row[j] = static_cast<float>(row[j] * scale);
 }
 
-struct Winners {
-  std::array<float, nq> score;
-  std::array<int64_t, nq> id;
-  Winners() {
-    score.fill(-std::numeric_limits<float>::infinity());
-    id.fill(std::numeric_limits<int64_t>::max());
+struct Neighbor {
+  float score = -std::numeric_limits<float>::infinity();
+  int64_t id = std::numeric_limits<int64_t>::max();
+
+  bool better_than(const Neighbor& other) const {
+    return score > other.score || (score == other.score && id < other.id);
   }
-  void add(int q, float s, int64_t doc) {
-    if (s > score[q] || (s == score[q] && doc < id[q])) {
-      score[q] = s;
-      id[q] = doc;
-    }
-  }
+
+  float distance() const { return std::clamp(1.f - score, 0.f, 2.f); }
 };
+
+using Ranking = std::array<Neighbor, scale_k>;
+using Winners = std::vector<Ranking>;
+
+void insert(Ranking& best, Neighbor candidate) {
+  if (!candidate.better_than(best.back())) return;
+  int rank = scale_k - 1;
+  while (rank > 0 && candidate.better_than(best[rank - 1])) {
+    best[rank] = best[rank - 1];
+    --rank;
+  }
+  best[rank] = candidate;
+}
+
 struct Worker {
-  Winners best;
+  Winners best = Winners(nq);
   std::vector<float> scores = std::vector<float>(doc_tile * query_tile);
 };
 
-void update(const float* s, int count, int q, int64_t first, Winners& best) {
+void update(const float* s, int count, int64_t first, Ranking& best) {
+  if constexpr (scale_k > 1) {
+    // The cutoff can only rise while processing a tile. Include ties because
+    // the lower document ID wins. Recheck each candidate against the current cutoff.
+    const __m256 cutoff = _mm256_set1_ps(best.back().score);
+    int j = 0;
+    for (; j + 8 <= count; j += 8) {
+      const __m256 scores = _mm256_loadu_ps(s + j);
+      unsigned mask = _mm256_movemask_ps(_mm256_cmp_ps(scores, cutoff, _CMP_GE_OQ));
+      while (mask) {
+        const int index = j + __builtin_ctz(mask);
+        insert(best, {s[index], first + index + 1});
+        mask &= mask - 1;
+      }
+    }
+    for (; j < count; ++j) insert(best, {s[j], first + j + 1});
+    return;
+  }
+
   // Most tiles cannot beat the accumulated winner. Reduce in SIMD and locate
   // the first maximizing document only for a tile that may improve the result.
   __m256 m = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
@@ -131,9 +160,9 @@ void update(const float* s, int count, int q, int64_t first, Winners& best) {
   _mm256_store_ps(lanes, m);
   float value = *std::max_element(lanes, lanes + 8);
   for (; j < count; ++j) value = std::max(value, s[j]);
-  if (value >= best.score[q]) {
+  if (value >= best.front().score) {
     const float* where = std::find(s, s + count, value);
-    if (where != s + count) best.add(q, value, first + (where - s) + 1);
+    if (where != s + count) insert(best, {value, first + (where - s) + 1});
   }
 }
 
@@ -147,7 +176,7 @@ void search(const float* docs, int count, int64_t first, const float* probes,
       int nqt = std::min(nq - q, query_tile);
       cblas_sgemm(row_major, no_trans, trans, nqt, n, dim, 1.f, probes + q * dim, dim,
                   docs + base * dim, dim, 0.f, w.scores.data(), n);
-      for (int k = 0; k < nqt; ++k) update(w.scores.data() + k * n, n, q + k, first + base, w.best);
+      for (int i = 0; i < nqt; ++i) update(w.scores.data() + i * n, n, first + base, w.best[q + i]);
     }
   }
 }
@@ -264,10 +293,16 @@ void print_array(std::ostream& out, const Winners& w, bool ids) {
   out << '[';
   for (int q = 0; q < nq; ++q) {
     if (q) out << ',';
-    if (ids)
-      out << w.id[q];
-    else
-      out << std::clamp(1.f - w.score[q], 0.f, 2.f);
+    if constexpr (scale_k > 1) out << '[';
+    for (int rank = 0; rank < scale_k; ++rank) {
+      if (rank) out << ',';
+      const Neighbor& hit = w[q][rank];
+      if (ids)
+        out << hit.id;
+      else
+        out << hit.distance();
+    }
+    if constexpr (scale_k > 1) out << ']';
   }
   out << ']';
 }
@@ -279,7 +314,7 @@ int run(int argc, char** argv) {
         "usage: cpu DOCS.f32 QUERIES.f32 ROWS WARM_RUNS CACHE_MIB THREADS OUT.json [--require-resident]");
   int64_t rows = std::stoll(argv[3]), warm = std::stoi(argv[4]), cache_mib = std::stoll(argv[5]);
   int threads = std::stoi(argv[6]);
-  if (rows <= 0 || rows > INT32_MAX || warm < 0 || cache_mib < 0 || cache_mib > 65536 ||
+  if (rows < scale_k || rows > INT32_MAX || warm < 0 || cache_mib < 0 || cache_mib > 65536 ||
       threads < 1 || threads > 64)
     throw std::invalid_argument("invalid shape, sample count, cache budget or thread count");
   File fd(argv[1]), qfd(argv[2]);
@@ -314,7 +349,7 @@ int run(int argc, char** argv) {
     const uint64_t writes_before = read_metric("/proc/self/io", "write_bytes:");
     probes = raw_probes;
     for (int i = 0; i < nq; ++i) unit(probes.data() + i * dim);
-    for (auto& w : workers) w.best = Winners{};
+    for (auto& w : workers) std::fill(w.best.begin(), w.best.end(), Ranking{});
     double read_s = 0, wait_s = 0, norm_s = 0, compute_s = 0;
     const int64_t first_disk = trial == 0 ? 0 : cache_rows;
     const uint64_t rb = (rows - first_disk) * row_bytes;
@@ -344,16 +379,26 @@ int run(int argc, char** argv) {
       // The final publish/get mutex pair makes all reader updates visible here.
       read_s = reader.read_seconds;
     }
-    Winners best;
+    Winners best(nq);
     for (const auto& w : workers)
-      for (int q = 0; q < nq; ++q) best.add(q, w.best.score[q], w.best.id[q]);
-    for (int q = 0; q < nq; ++q)
-      if (best.id[q] < 1 || best.id[q] > rows || !std::isfinite(best.score[q]))
-        throw std::runtime_error("invalid CPU winner");
+      for (int q = 0; q < nq; ++q)
+        for (const auto& hit : w.best[q]) insert(best[q], hit);
+    for (auto& ranking : best) {
+      for (const auto& hit : ranking)
+        if (hit.id < 1 || hit.id > rows || !std::isfinite(hit.score))
+          throw std::runtime_error("invalid CPU winner");
+      // Distinct FP32 scores can round to the same returned cosine distance.
+      if constexpr (scale_k > 1) {
+        std::sort(ranking.begin(), ranking.end(), [](const Neighbor& a, const Neighbor& b) {
+          if (a.distance() == b.distance()) return a.id < b.id;
+          return a.distance() < b.distance();
+        });
+      }
+    }
     const double seconds = elapsed(start);
     const uint64_t system_read = read_metric("/proc/self/io", "read_bytes:") - io_before;
     const uint64_t system_write = read_metric("/proc/self/io", "write_bytes:") - writes_before;
-    trials.push_back({seconds, read_s, wait_s, norm_s, compute_s, rb, system_read, system_write, best});
+    trials.push_back({seconds, read_s, wait_s, norm_s, compute_s, rb, system_read, system_write, std::move(best)});
     if (require_resident) {
       auto& result = trials.back();
       result.major_faults = major_faults() - faults_before;
@@ -369,7 +414,7 @@ int run(int argc, char** argv) {
   std::ofstream out(argv[7]);
   out.exceptions(std::ios::failbit | std::ios::badbit);
   out << std::setprecision(10) << "{\"rows\":" << rows << ",\"queries\":" << nq
-      << ",\"dimensions\":" << dim << ",\"threads\":" << threads
+      << ",\"dimensions\":" << dim << ",\"top_k\":" << scale_k << ",\"threads\":" << threads
       << ",\"resident_rows\":" << cache_rows << ",\"resident_bytes\":" << cache_rows * row_bytes
       << ",\"sweeps\":[";
   for (size_t i = 0; i < trials.size(); ++i) {
