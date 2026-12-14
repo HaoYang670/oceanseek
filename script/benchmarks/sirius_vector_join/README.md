@@ -2,6 +2,32 @@
 
 This experiment evaluates an explicit batch of independent searches over one eligible set of documents. For 64 probes and top-10 retrieval, the result contains up to 640 triples of probe ID, document ID and distance. Each probe gets its own ranking.
 
+## GPU validation of resident vectors
+
+The [resident bridge](sirius_resident.cpp) uploads each document batch directly into its final device allocation. A [CUDA kernel](sirius_row_cosine.cu) checks each row in place and rescales extreme finite values by a power of two to keep FP32 cosine arithmetic in range. A zero row, infinity or NaN rejects the batch. The bridge reads back a four-byte status before accepting the IDs and advancing the upload offset. On failure, the caller can retry that offset. Fresh host queries use the same kernel, including when the corpus is empty. The CPU still checks IDs and batch metadata.
+
+The validation runs during upload because the SQL pin operation must report invalid coordinates immediately. Sirius computes document norms during finalization. One successful upload now requires one host-to-device copy and one status response. The former bridge scanned coordinates on the CPU and divided large calls into 4 MiB chunks. Rebuild the bridge with `build_sirius_host_batch.sh` and run `python3 check_resident_join.py "$LIBRARY"` to exercise invalid rows, retry, subnormal and large coordinates, and concurrent joins.
+
+### Effect on cold and warm GPU joins
+
+The following measurements compare two builds of the same GPU join on the RTX 8000. Each processes **1,597,830 documents, 1,000 queries and cosine Top-10** outside SQL. We alternated the previous and updated bridges, using three fresh processes per build and width. Both linked the same Sirius CUDA object. The table shows unprofiled medians in seconds for a complete batch. Cold includes loading the evicted file and preparing a new snapshot. Warm repeats the search on that snapshot.
+
+| Dimensions | Cold before | Cold after | Cold latency reduction | Warm before | Warm after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 768 | 5.796 | 5.342 | 7.8% | 0.279 | 0.277 |
+| 1,024 | 7.557 | 6.898 | 8.7% | 0.325 | 0.321 |
+| 1,536 | 11.087 | 10.266 | 7.4% | 0.464 | 0.460 |
+| 2,048 | 14.708 | 13.428 | 8.7% | 0.595 | 0.590 |
+| 3,072 | 21.839 | 20.108 | 7.9% | 0.860 | 0.861 |
+
+At 3,072D, the original host validation took 2.603 s in a separate timed control. The new GPU validation kernels took 0.033 s for the corpus in a separate Nsight trace. The full request saved 1.731 s. In these profiles, document transfer time increased from 3.006 s to 4.087 s as the number of copies decreased from 4,779 to 98. The source file read still took a median 14.677 s after the change. The 98 document batches and one probe batch returned 396 bytes of status in total.
+
+In a second 3,072D comparison, both bridges received **341 rows per upload**, matching the 4 MiB batch limit of the SQL snapshot loader. Both then issued one document transfer per call. The median cold request fell from 21.086 s to 19.530 s (7.4%). The file read took 14.334 s in both runs. This control exercises the bridge directly and excludes SQL dispatch and native table scans.
+
+All cold and warm runs returned the same 10,000 IDs and FP32 distances as the original GPU build at their respective widths. This preserves the FP64 near-tie differences documented below. We observed zero swap, zero timed cold storage writes and zero warm disk I/O. [Matched trials, validation timings and transfer counts](upstream-device-validation-results.json)
+
+To repeat the comparison, follow the [dimension sweep commands](#reproducing-the-dimension-sweep-and-the-768d-comparison) with the capacity library from commit `2e807b3b` and a second library built from the updated sources. Run both with 16,384 rows per upload. The original dimension sweep and cold profiles below used the CPU validation build.
+
 ## Top-10 vector join from 768 to 3,072 dimensions
 
 Each full batch searches **1,597,830 documents for 1,000 queries** and returns 10,000 ranked neighbors. Both workers score all 1,597,830,000 pairs with FP32 cosine similarity outside SQL. We extended the [OceanSeek synthetic generator](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_utils.cpp#L44-L112) to each width, grouping the same seeded coordinate streams into wider rows. CPU and GPU read identical document and query bytes at each width. This row count lets the widest input fit in the same **18.29 GiB** coordinate budget as the earlier 6,391,320-row 768D run.
@@ -142,7 +168,7 @@ nsys export --type sqlite --output "$tag.sqlite" "$tag.nsys-rep"
 python3 upstream_cold_profile.py --sqlite "$tag.sqlite" --run "$tag.json"
 ```
 
-The reader checks that each recorded CUDA launch and memory copy has a matching activity record, verifies the input and result byte counts, and checks that the device intervals are serial on one stream. The last host-to-device copy carries the queries. Kernels before that copy prepare the document snapshot, and those after it execute the join. Host CUDA API durations can include staging, waiting for the device and teardown. Adding them to the GPU activity times would count work twice.
+The reader checks that each recorded CUDA launch and memory copy has a matching activity record, verifies the input and result byte counts, and checks that the device intervals are serial on one stream. The last host-to-device copy carries the queries. Kernels before that copy prepare the document snapshot, and those after it prepare the probes and execute the join. The reader supports both the original profiles and traces with GPU validation. It reports validation kernels and status transfers separately within their respective totals. Host CUDA API durations can include staging, waiting for the device and teardown. Adding them to the GPU activity times would count work twice.
 
 For the unprofiled controls, invoke the same Python worker directly with `--measure-cold --runs 0` and a fresh output path. Evict the document prefix for the first control. For the cached-file control, read the prefix in a separate process first and check `upstream_scale_file_cache.py` without `--evict` for full residency before launching the worker.
 

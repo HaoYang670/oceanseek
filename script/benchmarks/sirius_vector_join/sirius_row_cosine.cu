@@ -5,6 +5,37 @@ namespace {
 constexpr int threads_per_block = 128;
 constexpr int lanes_per_probe = 32;
 
+// Each warp checks one row in its final device allocation. Reducing unsigned
+// magnitude bits makes every NaN and infinity larger than every finite value.
+__global__ void prepare_cosine_rows(float* vectors, int64_t rows, int dims, int* invalid)
+{
+  const int64_t row_id = (int64_t{blockIdx.x} * blockDim.x + threadIdx.x) / warpSize;
+  if (row_id >= rows) { return; }
+  float* row = vectors + row_id * dims;
+  const int lane = threadIdx.x % warpSize;
+  unsigned magnitude = 0;
+  for (int d = lane; d < dims; d += warpSize) {
+    magnitude = max(magnitude, __float_as_uint(row[d]) & 0x7fffffffu);
+  }
+  for (int offset = warpSize / 2; offset > 0; offset /= 2) {
+    magnitude = max(magnitude, __shfl_xor_sync(0xffffffffu, magnitude, offset));
+  }
+  if (magnitude == 0 || magnitude >= 0x7f800000u) {
+    if (lane == 0) { atomicExch(invalid, 1); }
+    return;
+  }
+
+  // cuVS computes cosine norms in FP32. A power-of-two scale preserves
+  // direction and keeps the squared norms in range even for extreme rows.
+  const float maximum = __uint_as_float(magnitude);
+  if (maximum < 0x1p-20f || maximum > 0x1p20f) {
+    const int exponent = ilogbf(maximum);
+    for (int d = lane; d < dims; d += warpSize) {
+      row[d] = scalbnf(row[d], -exponent);
+    }
+  }
+}
+
 // A native LOB's payload can begin between naturally aligned float addresses.
 // Decode its little-endian IEEE-754 bytes in registers; the input stays mapped.
 __device__ float read_coordinate(unsigned char const* p)
@@ -38,6 +69,15 @@ __global__ void unaligned_row_cosine(unsigned char const* row, float const* prob
   }
 }
 }  // namespace
+
+cudaError_t launch_prepare_cosine_rows(float* vectors, int64_t rows, int dims, int* invalid,
+                                       cudaStream_t stream)
+{
+  constexpr int rows_per_block = threads_per_block / 32;
+  const int blocks = static_cast<int>((rows + rows_per_block - 1) / rows_per_block);
+  prepare_cosine_rows<<<blocks, threads_per_block, 0, stream>>>(vectors, rows, dims, invalid);
+  return cudaGetLastError();
+}
 
 cudaError_t launch_unaligned_row_cosine(unsigned char const* row, float const* probes,
                                         int64_t nq, int64_t dims, float* distances,

@@ -118,6 +118,48 @@ def check_edges(b):
     assert b.lib.sirius_resident_create(2**31-1, 16384, ct.byref(handle)) != 0 and not handle.value
 
 
+def check_upload_retry(b):
+    # Cross the old 4 MiB chunk boundary. Only one lane handles the last coordinate.
+    dims = 769
+    tile_rows = (4 << 20) // (dims * np.dtype(np.float32).itemsize)
+    rows = 1 + tile_rows + 5
+    ids = np.arange(rows, dtype=np.int64) * 137 - 2**60
+    vectors = np.random.default_rng(901).standard_normal((rows, dims), dtype=np.float32)
+    invalid = np.zeros((4, dims), dtype=np.float32)
+    invalid[:3, 0] = 1
+    invalid[:, -1] = [np.nan, np.inf, -np.inf, -0.0]
+    with b.handle(rows, dims) as corpus:
+        b.check(b.upload(corpus, 0, ids[:1], vectors[:1]))
+        for row in invalid:
+            vectors[-1] = row
+            assert b.upload(corpus, 1, ids[1:], vectors[1:]) == 2
+            assert b.lib.sirius_resident_finalize(corpus) != 0
+
+        # The retry must replace even rows already transferred before the error.
+        tiny = np.finfo(np.float32).smallest_subnormal
+        large = np.finfo(np.float32).max
+        vectors[1] = 0
+        vectors[1, [0, -1]] = [-tiny, 2 * tiny]
+        vectors[-1] = 0
+        vectors[-1, [0, -1]] = [large, -large / 2]
+        b.check(b.upload(corpus, 1, ids[1:], vectors[1:]))
+        b.check(b.lib.sirius_resident_finalize(corpus))
+
+        selected = [0, 1, tile_rows, tile_rows + 1, rows - 1]
+        probes, expected_ids = vectors[selected], ids[selected]
+        qids, hits, distances = b.search_host(corpus, expected_ids, probes, 1, 1)
+        np.testing.assert_array_equal(qids, expected_ids)
+        np.testing.assert_array_equal(hits[:, 0], expected_ids)
+        np.testing.assert_allclose(distances, 0, atol=2e-6)
+        for row in invalid:
+            probes[-1] = row
+            assert b.lib.sirius_resident_join_host(
+                corpus, expected_ids.ctypes.data, probes.ctypes.data, len(probes), 1,
+                qids.ctypes.data, hits.ctypes.data, distances.ctypes.data) == 2
+        _, hits, _ = b.search_host(corpus, expected_ids, vectors[selected], 1, 1)
+        np.testing.assert_array_equal(hits[:, 0], expected_ids)
+
+
 def check_probe_count_limit(b):
     # At the upper bound, each query's unique best match in this fixture is itself.
     limit = 1024
@@ -272,6 +314,7 @@ def main():
         parser.error("--cycles must be positive")
     bridge = Bridge(args.library)
     check_edges(bridge)
+    check_upload_retry(bridge)
     check_probe_count_limit(bridge)
     check_magnitude_limits(bridge)
     result = {"edge_checks": "passed"}

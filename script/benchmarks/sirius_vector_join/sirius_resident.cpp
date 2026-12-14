@@ -3,17 +3,16 @@
  */
 #include "share/vector_type/ob_sirius_host_batch.h"
 #include "cuda/vss/brute_force_search.hpp"
+#include "sirius_row_cosine.h"
 
 #include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <functional>
-#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -86,6 +85,7 @@ struct Relation {
   rmm::cuda_stream stream;
   raft::device_resources resources{stream};
   rmm::device_buffer vectors;
+  rmm::device_buffer invalid_flag{sizeof(int), stream};
   std::vector<int64_t> ids;
   int64_t dims, loaded = 0;
   bool ready = false;
@@ -119,50 +119,22 @@ Relation& get(void* handle)
   return *static_cast<Relation*>(handle);
 }
 
-// The cuVS expanded-cosine norm and dot products use FP32. Rescale an extreme
-// row by an exact power of two so their intermediates stay in range. Cosine is
-// invariant under positive row scaling. Ordinary FP32 rows are copied verbatim.
-float const* prepare_vectors(float const* input, int64_t rows, int64_t dims, std::vector<float>& adjusted)
+// Uploaders own the relation until finalize. Subsequent host-probe uploads
+// reuse the flag and stream under search_mutex. Reject the whole span before
+// publishing its IDs so a failed upload can be retried at the same offset.
+void upload_vectors(Relation& relation, float* destination, float const* input, int64_t rows)
 {
-  adjusted.clear();
-  for (int64_t i = 0; i < rows; ++i) {
-    auto const* row = input + i * dims;
-    // In IEEE-754, unsigned magnitude bits order finite values, infinity,
-    // then NaNs. One integer max reduction checks finiteness and finds the
-    // row's largest coordinate without a data-dependent branch per element.
-    static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == sizeof(uint32_t));
-    uint32_t magnitude = 0;
-    for (int64_t j = 0; j < dims; ++j) {
-      magnitude = std::max(magnitude, std::bit_cast<uint32_t>(row[j]) & 0x7fffffffu);
-    }
-    const float maximum = std::bit_cast<float>(magnitude);
-    if (maximum == 0 || !std::isfinite(maximum)) { throw InvalidVector(); }
-    // At d <= 2^14, unscaled nonzero rows have squared norms in
-    // [2^-40, 2^54]; even the product of two squared norms fits FP32.
-    if (maximum < 0x1p-20f || maximum > 0x1p20f) {
-      if (adjusted.empty()) { adjusted.assign(input, input + rows * dims); }
-      auto const exponent = std::ilogb(maximum);
-      for (int64_t j = 0; j < dims; ++j) {
-        adjusted[i * dims + j] = std::scalbn(row[j], -exponent);
-      }
-    }
-  }
-  return adjusted.empty() ? input : adjusted.data();
-}
-
-void upload_vectors(Relation& relation, int64_t first, int64_t count, float const* vectors)
-{
-  auto const dims = relation.dims;
-  int64_t const chunk_rows = (4 * 1024 * 1024) / (dims * sizeof(float));
-  std::vector<float> adjusted;
-  for (int64_t start = 0; start < count; start += chunk_rows) {
-    auto const rows = std::min(chunk_rows, count - start);
-    auto const* input = prepare_vectors(vectors + start * dims, rows, dims, adjusted);
-    Completion completion{relation.stream.value()};
-    check(cudaMemcpyAsync(relation.data() + (first + start) * dims, input,
-                          rows * dims * sizeof(float), cudaMemcpyHostToDevice, completion.stream));
-    completion.finish();
-  }
+  const auto stream = relation.stream.value();
+  auto* flag = static_cast<int*>(relation.invalid_flag.data());
+  int invalid = 0;
+  Completion completion{stream};
+  check(cudaMemsetAsync(flag, 0, sizeof(invalid), stream));
+  check(cudaMemcpyAsync(destination, input, rows * relation.dims * sizeof(float),
+                        cudaMemcpyHostToDevice, stream));
+  check(launch_prepare_cosine_rows(destination, rows, relation.dims, flag, stream));
+  check(cudaMemcpyAsync(&invalid, flag, sizeof(invalid), cudaMemcpyDeviceToHost, stream));
+  completion.finish();
+  if (invalid) { throw InvalidVector(); }
 }
 
 int64_t join_width(Relation const& corpus, int64_t nq, int64_t k)
@@ -176,18 +148,18 @@ int64_t join_width(Relation const& corpus, int64_t nq, int64_t k)
 void search(Relation& c, float const* probes, bool host_probes, int64_t const* probe_ids,
             int64_t nq, int64_t k, int64_t* out_probe_ids, int64_t* ids, float* distances)
 {
-  if (!out_probe_ids || !ids || !distances) { throw std::invalid_argument("null resident join output"); }
-
   std::lock_guard lock(c.search_mutex);
   rmm::cuda_set_device_raii guard(c.device);
   rmm::device_buffer uploaded;
-  Completion completion{c.stream.value()};
   if (host_probes) {
     uploaded = rmm::device_buffer(nq * c.dims * sizeof(float), c.stream);
-    check(cudaMemcpyAsync(uploaded.data(), probes, uploaded.size(), cudaMemcpyHostToDevice,
-                          completion.stream));
+    upload_vectors(c, static_cast<float*>(uploaded.data()), probes, nq);
     probes = static_cast<float const*>(uploaded.data());
   }
+  // An empty corpus still validates host probes and permits null outputs.
+  if (!k) { return; }
+  if (!out_probe_ids || !ids || !distances) { throw std::invalid_argument("null resident join output"); }
+  Completion completion{c.stream.value()};
   auto const view = raft::make_device_matrix_view(probes, nq, c.dims);
   auto result = sirius::vss::brute_force_knn(c.resources, *c.index, view, k);
   auto const count = nq * k;
@@ -245,7 +217,7 @@ extern "C" int sirius_resident_upload(void* handle, int64_t first, int64_t count
       throw std::invalid_argument("resident relation requires ascending unique signed IDs");
     }
     rmm::cuda_set_device_raii guard(r.device);
-    upload_vectors(r, first, count, vectors);
+    upload_vectors(r, r.data() + first * r.dims, vectors, count);
     std::copy_n(ids, count, r.ids.begin() + first);
     // Partial uploads never advance the publication boundary. Retrying from first
     // overwrites all uncommitted rows before they can be searched.
@@ -308,9 +280,7 @@ extern "C" int sirius_resident_join_host(void* corpus_handle, int64_t const* pro
         throw InvalidVector("live probe IDs must be unique");
       }
     }
-    std::vector<float> adjusted;
-    auto const* prepared = prepare_vectors(vectors, nq, c.dims, adjusted);
-    if (k) { search(c, prepared, true, probe_ids, nq, k, out_probe_ids, ids, distances); }
+    search(c, vectors, true, probe_ids, nq, k, out_probe_ids, ids, distances);
   });
 }
 

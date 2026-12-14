@@ -2,7 +2,9 @@
 
 GPU timings use CUDA activity intervals. The file timer measures np.fromfile,
 including host allocation and copying. Runtime calls overlap device activity
-and include process teardown. All durations are milliseconds.
+and include process teardown. Kernel times include device validation, copy
+times include status downloads and other wall time includes device flag resets.
+All durations are milliseconds.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -57,6 +59,12 @@ def analyze(db, run):
         SELECT m.start, m.end, m.streamId, m.correlationId, m.bytes, kind.label AS direction
         FROM CUPTI_ACTIVITY_KIND_MEMCPY m JOIN ENUM_CUDA_MEMCPY_OPER kind ON kind.id=m.copyKind
         ORDER BY m.start''').fetchall()
+    # Nsight omits unused tables, including MEMSET on the original CPU-validation path.
+    memsets = []
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='CUPTI_ACTIVITY_KIND_MEMSET'").fetchone():
+        memsets = db.execute('''
+            SELECT start, end, streamId, correlationId, bytes, value
+            FROM CUPTI_ACTIVITY_KIND_MEMSET ORDER BY start''').fetchall()
     runtime = db.execute('''
         SELECT r.start, r.end, r.globalTid, r.correlationId, s.value AS name
         FROM CUPTI_ACTIVITY_KIND_RUNTIME r JOIN StringIds s ON s.id=r.nameId
@@ -67,23 +75,41 @@ def analyze(db, run):
     downloads = [e for e in copies if e['direction'] == 'Device-to-Host']
     if not uploads or not kernels:
         raise ValueError('Missing GPU uploads or kernels')
-    # The bridge completes snapshot preparation before uploading the full
-    # query matrix in one copy. The only downloads are the IDs and distances.
+    # The final upload contains the queries. The last two downloads are the
+    # ID and distance arrays, even if the latter is just one four-byte float.
     query = uploads[-1]
     corpus = uploads[:-1]
+    statuses, results = downloads[:-2], downloads[-2:]
+    validation = [e for e in kernels if 'prepare_cosine_rows' in e['name']]
     build = [e for e in kernels if e['start'] < query['start']]
     search = [e for e in kernels if e['start'] >= query['start']]
     gemm = [e for e in kernels if 'sgemm' in e['name'].lower()]
     result_count = run['probes'] * run['k']
     kernel_busy = busy_ns(kernels)
     copy_busy = busy_ns(copies)
-    gpu_busy = busy_ns(kernels + copies)
-    # upload_vectors synchronizes every corpus copy on the caller's thread.
-    # The wall interval includes launch, staging and wait as well as device DMA.
-    corpus_ids = {e['correlationId'] for e in corpus}
-    copy_sync_ns = [sync['end'] - copy['start'] for copy, sync in zip(runtime, runtime[1:])
-                    if copy['correlationId'] in corpus_ids and copy['globalTid'] == sync['globalTid']
-                    and sync['name'].startswith('cudaStreamSynchronize')]
+    measured = busy_ns(kernels + copies)
+    activities = kernels + copies + memsets
+    gpu_busy = busy_ns(activities)
+    # The new bridge synchronizes after the validation status download. The
+    # original bridge synchronizes after each H2D upload. Match by API IDs.
+    calls = {r['correlationId']: r for r in runtime}
+    syncs = {call['correlationId']: sync for call, sync in zip(runtime, runtime[1:])
+             if sync['name'].startswith('cudaStreamSynchronize') and sync['globalTid'] == call['globalTid']}
+    copy_sync_ns = []
+    for upload, tail in zip(corpus, statuses if validation else corpus):
+        call = calls.get(upload['correlationId'])
+        sync = syncs.get(tail['correlationId'])
+        if call and sync and call['globalTid'] == sync['globalTid'] and call['end'] <= sync['start']:
+            copy_sync_ns.append(sync['end'] - call['start'])
+
+    valid_sequence = not (validation or statuses or memsets)
+    if validation:
+        valid_sequence = (
+            len(memsets) == len(uploads) == len(validation) == len(statuses)
+            and all(reset['value'] == 0 and reset['bytes'] == status['bytes'] == 4
+                    and reset['end'] <= upload['start'] and upload['end'] <= kernel['start']
+                    and kernel['end'] <= status['start'] and status['correlationId'] in syncs
+                    for reset, upload, kernel, status in zip(memsets, uploads, validation, statuses)))
 
     def correlated(prefix, activities):
         # Every launch or copy should correspond to one device event in this run.
@@ -94,18 +120,20 @@ def analyze(db, run):
     # occur after the final read. Each device activity belongs to a single stream.
     cold_ms = run['cold_first_request_ms']
     read_ms = run['file_read_ms']
-    other_ms = cold_ms - read_ms - gpu_busy / 1e6
+    other_ms = cold_ms - read_ms - measured / 1e6
     checks = dict(
         corpus_bytes=sum(e['bytes'] for e in corpus) == run['rows'] * run['dimensions'] * 4,
         query_bytes=query['bytes'] == run['probes'] * run['dimensions'] * 4,
-        result_bytes=sorted(e['bytes'] for e in downloads) == [result_count * 4, result_count * 8],
+        result_bytes=sorted(e['bytes'] for e in results) == [result_count * 4, result_count * 8],
+        validation_sequence=valid_sequence,
         kernel_correlations=correlated('cudaLaunchKernel', kernels),
         copy_correlations=correlated('cudaMemcpy', copies),
+        memset_correlations=correlated('cudaMemset', memsets),
         corpus_synchronizations=len(copy_sync_ns) == len(corpus),
         build_and_search=bool(build and search),
-        single_stream=len({e['streamId'] for e in kernels + copies}) == 1,
-        serial_activity=gpu_busy == total_ns(kernels) + total_ns(copies),
-        within_cold_wall=other_ms >= 0,
+        single_stream=len({e['streamId'] for e in activities}) == 1,
+        serial_activity=gpu_busy == total_ns(activities),
+        within_cold_wall=gpu_busy / 1e6 <= cold_ms - read_ms,
     )
     return dict(
         dimensions=run['dimensions'], rows=run['rows'], probes=run['probes'], k=run['k'],
@@ -116,13 +144,18 @@ def analyze(db, run):
         other_pct=100 * other_ms / cold_ms,
         kernel_ms=kernel_busy / 1e6, kernel_sum_ms=total_ns(kernels) / 1e6,
         build_kernel_ms=busy_ns(build) / 1e6, search_kernel_ms=busy_ns(search) / 1e6,
+        corpus_validation_kernel_ms=busy_ns(validation[:-1]) / 1e6,
+        probe_validation_kernel_ms=busy_ns(validation[-1:]) / 1e6,
+        validation_status_count=len(statuses), validation_status_bytes=sum(e['bytes'] for e in statuses),
+        validation_status_copy_ms=busy_ns(statuses) / 1e6,
+        memset_count=len(memsets), memset_ms=busy_ns(memsets) / 1e6,
         sgemm_ms=busy_ns(gemm) / 1e6, kernels=summarize(kernels, 'name'),
         h2d_ms=busy_ns(uploads) / 1e6, d2h_ms=busy_ns(downloads) / 1e6,
         corpus_h2d_ms=busy_ns(corpus) / 1e6, query_h2d_ms=busy_ns([query]) / 1e6,
         corpus_copy_sync_wall_ms=sum(copy_sync_ns) / 1e6,
         h2d_bytes=sum(e['bytes'] for e in uploads), d2h_bytes=sum(e['bytes'] for e in downloads),
         copy_ms=copy_busy / 1e6, copies=summarize(copies, 'direction'),
-        gpu_busy_ms=gpu_busy / 1e6, overlap_ms=(kernel_busy + copy_busy - gpu_busy) / 1e6,
+        gpu_busy_ms=gpu_busy / 1e6, overlap_ms=(total_ns(activities) - gpu_busy) / 1e6,
         cuda_api=summarize(runtime, 'name'), checks=checks, warnings=warnings)
 
 
