@@ -1,8 +1,8 @@
 """Measure one growing FP32 document corpus through the OceanSeek/Sirius resident C ABI.
 
-The two inputs are row-major little-endian FP32, with 18 coordinates per row.
+The two inputs are row-major little-endian FP32, with 18 coordinates per row by default.
 Document IDs are 1-based, probe IDs are 0-based. Each timed call submits the
-same 1,000 upstream probes together and returns 1,000 Top-1 IDs and distances.
+same 1,000 probes together and returns 1,000 Top-1 IDs and distances.
 SQL ingestion/dispatch and a full-corpus correctness oracle are separate.
 --measure-cold must be run in a fresh process; it starts before loading CUDA
 and the bridge and includes reading/uploading the corpus and the first result.
@@ -24,10 +24,8 @@ import numpy as np
 from check_resident_join import Bridge
 
 
-DIMS = 18
 PROBES = 1000
 MIB = 1 << 20
-DEVICE_BYTES_PER_ROW = 4 * (DIMS + 1)  # Coordinates and the cuVS cosine norm.
 
 
 class Memory(ct.Structure):
@@ -122,9 +120,11 @@ def storage_io_bytes():
 
 
 def run(args):
-    queries = np.fromfile(args.queries, dtype='<f4').reshape(PROBES, DIMS)
+    dims = args.dimensions
+    device_bytes_per_row = 4 * (dims + 1)  # Coordinates and the cuVS cosine norm.
+    queries = np.fromfile(args.queries, dtype='<f4').reshape(PROBES, dims)
     query_ids = np.arange(PROBES, dtype='<i8')
-    payload_bytes = args.rows * DIMS * 4
+    payload_bytes = args.rows * dims * 4
     if args.documents.stat().st_size < payload_bytes:
         raise ValueError('Corpus file is shorter than the requested prefix')
     if args.ready_rows is not None and int(args.ready_rows.read_text()) < args.rows:
@@ -133,7 +133,7 @@ def run(args):
     if meminfo.is_file():
         available_kib = next(int(line.split()[1]) for line in meminfo.read_text().splitlines()
                              if line.startswith('MemAvailable:'))
-        if available_kib * 1024 < args.rows * 8 + args.chunk_rows * DIMS * 4 + 2 * 1024 * MIB:
+        if available_kib * 1024 < args.rows * 8 + min(args.rows, args.chunk_rows) * dims * 4 + 2 * 1024 * MIB:
             raise ValueError('Insufficient host memory for document IDs, upload buffer and 2 GiB reserve')
 
     # Input files and a prepared host probe matrix are the common starting
@@ -149,20 +149,20 @@ def run(args):
         initialized = monitor.read()
         available = min(cuda['free'], initialized['free'])
         guard = (args.keep_free_mib + args.workspace_mib) * MIB
-        if args.rows * DEVICE_BYTES_PER_ROW + guard > available:
+        if args.rows * device_bytes_per_row + guard > available:
             raise ValueError(f'{args.rows} documents exceed available budget; at most '
-                             f'{max(0, available-guard)//DEVICE_BYTES_PER_ROW} at the selected margin')
+                             f'{max(0, available-guard)//device_bytes_per_row} at the selected margin')
 
         cold_init_ms = (perf_counter() - cold_start) * 1000
         start = perf_counter()
-        with bridge.handle(args.rows, DIMS) as corpus, args.documents.open('rb') as source:
+        with bridge.handle(args.rows, dims) as corpus, args.documents.open('rb') as source:
             create_ms = (perf_counter() - start) * 1000
             read_ms, hash_ms, upload_ms = 0.0, 0.0, 0.0
             progress_bytes = 4 << 30
             for first in range(0, args.rows, args.chunk_rows):
                 count = min(args.chunk_rows, args.rows-first)
                 start = perf_counter()
-                values = np.fromfile(source, dtype='<f4', count=count * DIMS).reshape(count, DIMS)
+                values = np.fromfile(source, dtype='<f4', count=count * dims).reshape(count, dims)
                 ids = np.arange(first + 1, first + count + 1, dtype='<i8')
                 read_ms += (perf_counter() - start) * 1000
                 if digest is not None:
@@ -171,8 +171,9 @@ def run(args):
                     hash_ms += (perf_counter() - start) * 1000
                 start = perf_counter()
                 bridge.check(bridge.upload(corpus, first, ids, values))
+                del values, ids
                 upload_ms += (perf_counter() - start) * 1000
-                if (first + count) * DIMS * 4 >= progress_bytes:
+                if (first + count) * dims * 4 >= progress_bytes:
                     print(f'Uploaded {first + count:,}/{args.rows:,} documents', flush=True)
                     progress_bytes += 4 << 30
 
@@ -212,6 +213,7 @@ def run(args):
                             cold_first_request_ms=(finish - cold_start) * 1000,
                             cuda_and_bridge_init_ms=cold_init_ms,
                             cold_process_storage_read_bytes=end_io['read_bytes'] - cold_io_start['read_bytes'],
+                            cold_process_storage_write_bytes=end_io['write_bytes'] - cold_io_start['write_bytes'],
                             cold_timing='Fresh process, host queries ready: CUDA/bridge initialization, ID allocation, '
                                         'corpus read, validation, upload and index construction, first full GPU join '
                                         'through the synchronous return of all 1,000 IDs and distances. '
@@ -233,7 +235,7 @@ def run(args):
                 cold_metrics['warm_process_storage_read_bytes'] = warm_reads
                 cold_metrics['warm_process_storage_write_bytes'] = warm_writes
             with args.documents.open('rb') as f:
-                mapped = np.memmap(f, mode='r', dtype='<f4', shape=(args.rows, DIMS))
+                mapped = np.memmap(f, mode='r', dtype='<f4', shape=(args.rows, dims))
                 docs64 = mapped[winners-1].astype(np.float64)
                 del mapped
             q64 = queries.astype(np.float64)
@@ -250,7 +252,7 @@ def run(args):
     scope = ('Process-cold resident C ABI request including corpus preparation, followed by resident warm sweeps'
              if args.measure_cold else 'One fresh-probe resident C ABI call, k=1; GPU coordinates and norms already resident')
     return dict(**cold_metrics, scope=scope, warm_profile_capture=args.profile_warm,
-                rows=args.rows, probes=PROBES, dimensions=DIMS, k=1, doc_id_first=1, doc_id_last=args.rows,
+                rows=args.rows, probes=PROBES, dimensions=dims, k=1, doc_id_first=1, doc_id_last=args.rows,
                 queries_sha256=hashlib.sha256(queries).hexdigest(), comparisons=args.rows*PROBES,
                 corpus_sha256=digest.hexdigest() if digest is not None else None,
                 corpus_fp32_bytes=payload_bytes, device_norm_bytes=args.rows*4, host_id_bytes=args.rows*8,
@@ -271,6 +273,7 @@ if __name__ == '__main__':
         p.add_argument('--'+flag, type=Path, required=True)
     p.add_argument('--ready-rows', type=Path, help='Generator watermark if data generation is concurrent')
     p.add_argument('--rows', type=int, required=True)
+    p.add_argument('--dimensions', type=int, default=18)
     p.add_argument('--chunk-rows', type=int, default=262144)
     p.add_argument('--runs', type=int, default=3)
     mode = p.add_mutually_exclusive_group()
@@ -283,9 +286,9 @@ if __name__ == '__main__':
     p.add_argument('--keep-free-mib', type=int, default=1536)
     p.add_argument('--workspace-mib', type=int, default=768)
     args = p.parse_args()
-    if not (1 <= args.rows <= 2**31-1 and args.runs > 0 and args.chunk_rows > 0
+    if not (1 <= args.rows <= 2**31-1 and 1 <= args.dimensions <= 16384 and args.runs > 0 and args.chunk_rows > 0
             and args.keep_free_mib >= 1024 and args.workspace_mib >= 512):
-        p.error('Invalid row count, runs, upload chunk, or device reserve')
+        p.error('Invalid row count, dimensions, runs, upload chunk, or device reserve')
     record = run(args)
     args.output.write_text(json.dumps(record, indent=2, allow_nan=False)+'\n')
     print(json.dumps({k: record[k] for k in ('rows','nvml_pinned','nvml_sampled','median_ms',

@@ -2,6 +2,55 @@
 
 This experiment evaluates an explicit batch of independent searches over one eligible set of documents. For 64 probes and top-10 retrieval, the result contains up to 640 triples of probe ID, document ID and distance. Each probe gets its own ranking.
 
+## Exact 768D vector join on CPU and GPU
+
+We used **6,391,320 documents and 1,000 queries**, all 768-dimensional FP32 vectors. We regenerated both inputs using the [OceanSeek test's MT19937 generator](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_utils.cpp#L44-L112), retaining the seeds and extending the width from 18 to 768. This local synthetic workload measures exact cosine Top-1 across all 6,391,320,000 pairs. Both joins ran directly outside SQL.
+
+| Seconds per complete batch | Optimized CPU join | Sirius GPU join | GPU speedup |
+| --- | ---: | ---: | ---: |
+| Cold, including corpus preparation | 27.246 | 22.489 | **1.21×** |
+| Warm, full corpus resident | 13.125 | 1.083 | **12.12×** |
+
+These are medians of three fresh processes per path. Each process started with the queries ready and zero document pages in the Linux file cache, then repeated the full join once against resident vectors. Every cold and warm sweep matched all 1,000 IDs from an independent exhaustive FP64 calculation. The largest absolute distance error was below 0.000001. [Raw trials, build details, spill checks and GPU profile](upstream-768d-join-results.json)
+
+The Intel Core i7-10700K worker used eight physical cores, one OpenBLAS thread per worker, and AVX2 Top-1 reduction. A small calibration favored scoring all 1,000 probes against 256 documents per matrix multiplication. The CPU overlapped input reads with normalization and scoring. The Quadro RTX 8000 worker used the integration's capacity build of the Sirius resident C ABI. On a cold GPU run, reading documents and creating IDs took a median 14.67 s, and validation and upload took 6.30 s.
+
+**Residency.** Each worker had swap disabled, with zero measured swap. The CPU worker peaked at 18.31 GiB RSS. All 4,793,490 pages of its normalized corpus were resident after every sweep. The GPU worker peaked at 18.98 GiB VRAM, including 18.31 GiB of coordinates and norms. Host memory included a 48.76 MiB ID map. Both workers recorded zero warm storage reads or writes, and zero cold storage writes.
+
+A separate warm Nsight Systems capture recorded a single 3,072,000-byte upload of query coordinates and two downloads totaling 12,000 bytes of results. All 111 workspace allocations were on device. No unified memory migration was observed. FP32 matrix multiplication took 84% of summed kernel time. Nsight flagged possible missing CUDA events. Runtime and activity counts agreed for all 203 kernels, three copies, 111 allocations and 111 frees.
+
+### Reproducing the 768D comparison
+
+Use a fresh `WORK` directory, the CUDA 12.9 environment `P`, and the capacity library built in the scaling section below. Compile the generator, CPU worker and reference with the same dimension flag. Omitting it selects the original 18D workload.
+
+```sh
+export LD_LIBRARY_PATH="$P/lib:$P/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
+g++ -std=c++20 -O3 -DOCEANSEEK_BENCH_DIMS=768 upstream_scale_fixture.cpp -o "$WORK/generate"
+g++ -std=c++17 -O3 -march=native -fopenmp -DOCEANSEEK_BENCH_DIMS=768 upstream_scale_cpu.cpp \
+  -L"$P/lib" -Wl,-rpath,"$P/lib" -l:libopenblas.so.0 -o "$WORK/cpu_bench"
+"$P/bin/nvcc" -std=c++17 -O3 -arch=sm_75 -DOCEANSEEK_BENCH_DIMS=768 -ccbin /usr/bin/g++ \
+  -c upstream_scale_oracle.cu -o "$WORK/oracle.o"
+g++ "$WORK/oracle.o" -L"$P/targets/x86_64-linux/lib" -lcublas -lcudart -o "$WORK/oracle"
+"$WORK/generate" "$WORK/docs.f32" 6391320 4294967295
+"$WORK/generate" "$WORK/q.f32" 1000 1804289383
+"$WORK/oracle" "$WORK/docs.f32" "$WORK/q.f32" "$WORK" 6391320
+
+# Use a new zero-swap cgroup for each worker. Check after.resident_pages is zero before each run.
+worker=(systemd-run --user --wait --collect --pipe -p MemorySwapMax=0)
+inputs=(--documents "$WORK/docs.f32" --queries "$WORK/q.f32" --rows 6391320 --dimensions 768)
+python3 upstream_scale_file_cache.py "$WORK/docs.f32" --rows 6391320 --dimensions 768 --evict
+"${worker[@]}" taskset -c 0-7 env OMP_PROC_BIND=true OMP_PLACES=cores OPENBLAS_NUM_THREADS=1 \
+  "$WORK/cpu_bench" "$WORK/docs.f32" "$WORK/q.f32" 6391320 1 18725 8 "$WORK/cpu.json" --require-resident
+python3 upstream_scale_file_cache.py "$WORK/docs.f32" --rows 6391320 --dimensions 768 --evict
+"${worker[@]}" env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python3 -B "$PWD/resident_vram_scale.py" "${inputs[@]}" --library "$WORK/libsirius_capacity.so" \
+  --runs 1 --measure-cold --chunk-rows 16384 --keep-free-mib 2048 --workspace-mib 768 --output "$WORK/gpu.json"
+python3 upstream_scale_verify.py "${inputs[@]}" --oracle "$WORK/oracle-6391320.tsv" \
+  --cpu-sweeps "$WORK/cpu.json" --bridge "$WORK/gpu.json" --strict-ids
+```
+
+Repeat with fresh output files, alternating which worker runs first. For the separate warm trace, replace `--measure-cold` with `--profile-warm` and run the Python command under the Nsight settings below.
+
 ## Largest tested corpus with the CPU and GPU searches fully in memory
 
 We replayed the exact-search arm of OceanSeek’s `TestVectorIndexFreeze.with_base` loop. We kept its 1,000 query vectors, 18 FP32 coordinates, cosine distance and Top-1 result, then extended its seeded document generator. [Upstream workload](https://github.com/oceanbase/oceanseek/blob/55843803438a7d4fbf7a77fd038aab21ac2c3b4c/mittest/simple_server/vector_index/test_vector_index_freeze.cpp#L890-L947)

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Exact batched FP32 cosine Top-1 on the upstream 18-D fixture.
+// Exact batched FP32 cosine Top-1 on the scaled upstream fixture.
 // A bounded CPU comparison of the search algorithm (outside the SQL engine).
+#include "upstream_scale_dimensions.h"
+
 #include <fcntl.h>
 #include <immintrin.h>
 #include <omp.h>
@@ -35,11 +37,13 @@ extern "C" void cblas_sgemm(int, int, int, int, int, int, float, const float*, i
 
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr int dim = 18;
+constexpr int dim = scale_dimensions;
 constexpr int nq = 1000;
-constexpr int doc_tile = 512;
-constexpr int query_tile = 64;
-constexpr int io_rows = 65536;
+// On the wide fixture, reuse each 768 KiB document tile across all probes
+// in one SGEMM call. Keep the upstream 18D tiling for its smaller dot products.
+constexpr int doc_tile = dim == 768 ? 256 : 512;
+constexpr int query_tile = dim == 768 ? nq : 64;
+constexpr int io_rows = dim <= 18 ? 65536 : 8192;
 constexpr size_t row_bytes = dim * sizeof(float);
 constexpr int row_major = 101, no_trans = 111, trans = 112;
 double elapsed(Clock::time_point begin) {
@@ -164,7 +168,7 @@ uint64_t read_metric(const char* file, const char* key) {
 // rows from RAM while the first tail block is fetched in the background.
 class ReadAhead {
   struct Slot {
-    std::vector<float> tail = std::vector<float>(io_rows * dim);
+    std::vector<float> tail;
     bool ready = false;
   };
   std::array<Slot, 2> slots_;
@@ -177,6 +181,9 @@ class ReadAhead {
  public:
   double read_seconds = 0;
   ReadAhead(const File& file, int64_t first, int64_t rows, float* cache, int64_t cache_rows) {
+    // Fully resident trials read directly into the mapping and need no streaming buffers.
+    if (cache_rows < rows)
+      for (auto& slot : slots_) slot.tail.resize(io_rows * dim);
     thread_ = std::thread([this, &file, first, rows, cache, cache_rows] {
       try {
         unsigned step = 0;
@@ -233,7 +240,7 @@ class ReadAhead {
 
 struct Trial {
   double seconds, read_s, wait_s, normalize_s, kernel_s;
-  uint64_t read_bytes, system_read_bytes;
+  uint64_t read_bytes, system_read_bytes, system_write_bytes;
   Winners best;
   size_t resident_pages = 0;
   uint64_t vm_swap_kib = 0;
@@ -281,7 +288,7 @@ int run(int argc, char** argv) {
   if (posix_fadvise(fd.fd, 0, rows * row_bytes, POSIX_FADV_SEQUENTIAL))
     throw std::runtime_error("fadvise failed");
   std::vector<float> probes(nq * dim);
-  qfd.read(probes.data(), 0, nq);  // The same 72,000 bytes as the prepared GPU probe matrix.
+  qfd.read(probes.data(), 0, nq);  // Both backends start with the same prepared probe matrix.
   const auto cold_start = Clock::now();
   openblas_set_num_threads(1);
   omp_set_dynamic(0);
@@ -304,6 +311,7 @@ int run(int argc, char** argv) {
     const long faults_before = require_resident ? major_faults() : 0;
     const auto start = (trial == 0 ? cold_start : Clock::now());
     const uint64_t io_before = read_metric("/proc/self/io", "read_bytes:");
+    const uint64_t writes_before = read_metric("/proc/self/io", "write_bytes:");
     probes = raw_probes;
     for (int i = 0; i < nq; ++i) unit(probes.data() + i * dim);
     for (auto& w : workers) w.best = Winners{};
@@ -344,13 +352,14 @@ int run(int argc, char** argv) {
         throw std::runtime_error("invalid CPU winner");
     const double seconds = elapsed(start);
     const uint64_t system_read = read_metric("/proc/self/io", "read_bytes:") - io_before;
-    trials.push_back({seconds, read_s, wait_s, norm_s, compute_s, rb, system_read, best});
+    const uint64_t system_write = read_metric("/proc/self/io", "write_bytes:") - writes_before;
+    trials.push_back({seconds, read_s, wait_s, norm_s, compute_s, rb, system_read, system_write, best});
     if (require_resident) {
       auto& result = trials.back();
       result.major_faults = major_faults() - faults_before;
       result.vm_swap_kib = read_metric("/proc/self/status", "VmSwap:");
       result.resident_pages = verify_resident(cache);
-      if (result.vm_swap_kib || (trial > 0 && (result.major_faults || rb || system_read)))
+      if (result.vm_swap_kib || system_write || (trial > 0 && (result.major_faults || rb || system_read)))
         throw std::runtime_error("CPU no-spill verification failed");
     }
     std::cerr << "sweep=" << trial << " seconds=" << seconds << " read=" << read_s
@@ -369,7 +378,8 @@ int run(int argc, char** argv) {
     out << "{\"seconds\":" << v.seconds << ",\"read_s\":" << v.read_s
         << ",\"normalize_s\":" << v.normalize_s << ",\"kernel_s\":" << v.kernel_s
         << ",\"wait_s\":" << v.wait_s << ",\"read_bytes\":" << v.read_bytes
-        << ",\"system_read_bytes\":" << v.system_read_bytes;
+        << ",\"system_read_bytes\":" << v.system_read_bytes
+        << ",\"system_write_bytes\":" << v.system_write_bytes;
     if (require_resident)
       out << ",\"resident_pages\":" << v.resident_pages << ",\"vm_swap_kib\":" << v.vm_swap_kib
           << ",\"major_faults\":" << v.major_faults;

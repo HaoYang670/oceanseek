@@ -1,4 +1,4 @@
-"""Inspect or evict the Linux page cache of the requested 18D scale-fixture prefix.
+"""Inspect or evict the Linux page cache of the requested FP32 scale-fixture prefix.
 
 Use immediately before starting a fresh benchmark process. POSIX_FADV_DONTNEED
 is advisory. The reported mincore counts make an unsuccessful eviction visible.
@@ -38,9 +38,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('file', type=Path)
     parser.add_argument('--rows', type=int, required=True)
+    parser.add_argument('--dimensions', type=int, default=18)
     parser.add_argument('--evict', action='store_true', help='Request eviction of this prefix before measuring')
     args = parser.parse_args()
-    length = args.rows * 18 * 4
+    if not 1 <= args.dimensions <= 16384:
+        parser.error('Expected a vector dimension between 1 and 16384')
+    length = args.rows * args.dimensions * 4
     with args.file.open('rb') as source:
         fd = source.fileno()
         info = os.fstat(fd)

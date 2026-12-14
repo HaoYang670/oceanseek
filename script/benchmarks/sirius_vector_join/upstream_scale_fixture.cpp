@@ -1,4 +1,4 @@
-// Extend the 18D, six-decimal MT19937 stream in TestVectorIndexFreeze.with_base.
+// Extend the six-decimal MT19937 stream in TestVectorIndexFreeze.with_base.
 // Usage: upstream_scale_fixture OUTPUT.f32 ROWS SEED (use - for raw stdout).
 // The raw file contains little-endian row-major FP32. Row i has document ID i+1.
 // OUTPUT.f32.rows atomically publishes the number of complete rows to readers.
@@ -21,9 +21,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include "upstream_scale_dimensions.h"
+
 namespace {
-constexpr uint64_t dimensions = 18;
-constexpr uint64_t chunk_rows = 100000;
+constexpr uint64_t dimensions = scale_dimensions;
+constexpr uint64_t chunk_rows = std::min<uint64_t>(100000, (16ULL << 20) / (dimensions * sizeof(float)));
 
 uint64_t number(const char *text) {
   uint64_t value = 0;

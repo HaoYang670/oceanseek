@@ -1,0 +1,709 @@
+{
+  "scope": "Exact FP32 cosine Top-1 joins outside SQL, comparing a standalone optimized CPU program with the OceanSeek integration\u2019s resident Sirius C ABI capacity build.",
+  "input": {
+    "origin": "OceanSeek 55843803438a7d4fbf7a77fd038aab21ac2c3b4c TestVectorIndexFreeze.with_base generator. Local width change from 18 to 768. Synthetic MT19937 uniform coordinates rounded to six decimals.",
+    "document_seed": 4294967295,
+    "query_seed": 1804289383,
+    "document_id_base": 1,
+    "query_id_base": 0,
+    "rows": 6391320,
+    "probes": 1000,
+    "dimensions": 768,
+    "comparisons": 6391320000,
+    "top_k": 1,
+    "fp32_document_bytes": 19634135040,
+    "fp32_probe_bytes": 3072000,
+    "gpu_norm_bytes": 25565280,
+    "gpu_host_id_bytes": 51130560,
+    "documents_sha256": "b8c4b4dd9ca907443f7904f15995823cc79a2225d3c6ea7206e1fa2b7997bbdd",
+    "queries_sha256": "1409961e165dffb5bef829e8285a97aa0efd8f4e0c6d2646541627d5544ff1a7",
+    "fp64_reference_sha256": "5effac18bfdc5618c4746f8c5a9924c0ccfb75444c36812ec113df87ab43fc00"
+  },
+  "environment": {
+    "cpu": "Intel Core i7-10700K, eight physical cores / 16 logical processors",
+    "host_ram_bytes": 33488531456,
+    "gpu": "NVIDIA Quadro RTX 8000, 48 GiB",
+    "driver": "580.196.07",
+    "cpu_affinity": "0-7",
+    "openmp_threads": 8,
+    "openblas_threads_per_worker": 1,
+    "openblas": "0.3.34 pthreads, LP64",
+    "cpu_compiler": "GCC 13.3.0, -O3 -march=native -fopenmp",
+    "cpu_executable_sha256": "42951499ae18b81c203d5edbab3a24f6c6d2f96923a38402bcaa4495e4762c79",
+    "cpu_tile_documents": 256,
+    "cpu_tile_queries": 1000,
+    "cpu_cache_mib": 18725,
+    "gpu_upload_chunk_rows": 16384,
+    "gpu_build": {
+      "sirius_revision": "946eb4093b19b542d67366152732fb690fe74de1",
+      "archive_sha256": "4fc14b8a8596db97515c2f9ff7f31f7761cd9a5f937c890892e6ba908d0676f7",
+      "verified_source_sha256": {
+        "cuda/vss/brute_force_search.cu": "a7ad6fcc468ac11b37e97b7badb5bc4c104799091373666bc365b4ca186485c9",
+        "cuda/vss/brute_force_search.hpp": "953f126bdd4ace768f5deab5f4ba64b9b24584e1ea3e8c2d42fea6fc4a1a6d0c",
+        "cuda/vss/cudf_raft_interop.hpp": "774a8744515d4439b0006cbba9b121151771aa015d9337f7ad94e3b1341125b4",
+        "vss/size_limits.hpp": "260b78a267bee4ed6141a9c949fe12b12d67e8790a02c940d78f0ec5a839c104"
+      },
+      "gpu_architecture": "sm_75",
+      "build_method": "Compiled the unmodified Sirius brute_force_search.cu object with nvcc, then device-linked via build_sirius_host_batch.sh with SIRIUS_BENCH_RESIDENT_GIB=64 and SIRIUS_CUDA_ARCH=75.",
+      "brute_force_search_object_sha256": "9b5c11d9875aa8b313307829f165266d38f259767930ea640b62918a713f860a",
+      "capacity_bridge_sha256": "f7957a1447b5c1b0199ea08615eb3595739e97ec6b35695be9ef8668d8301f49",
+      "cuda_nvcc": "12.9.86",
+      "cublas": "12.9.2.10",
+      "cuvs": "27.02.00a44",
+      "cudf": "27.02.00a335",
+      "librmm": "27.02.00a9",
+      "library_loaded_with_hashlib_numpy": true
+    }
+  },
+  "protocol": {
+    "order": [
+      "cpu-1",
+      "gpu-1",
+      "gpu-2",
+      "cpu-2",
+      "cpu-3",
+      "gpu-3"
+    ],
+    "samples": "Three independent process pairs per path. Each processes 1,000 queries once cold and once warm. Median of each phase.",
+    "cold": "Queries ready in process memory. The document file has zero cached pages before each invocation. Includes first source read, preparation, scoring and synchronous return of all winners. The CPU overlaps reading and scoring. GPU includes CUDA initialization and upload.",
+    "warm": "Immediate next complete query batch in the same worker. GPU uploads the queries on each call. CPU and GPU reuse all document vectors, with the GPU also retaining norms on device.",
+    "residency": "Each worker runs in a separate memory.swap.max=0 cgroup. CPU mincore after every sweep, per-sweep logical and physical I/O. GPU per-sweep physical I/O, NVML sampling, separate CUDA transfer and allocation trace.",
+    "validation": "FP64 exhaustive cuBLAS search computed separately on identical source files. Checked the actual document IDs, recomputed winning distances and required identical cold and warm IDs. Verification and output serialization are outside latency timers."
+  },
+  "summary": {
+    "cpu": {
+      "cold_s": {
+        "median": 27.24632939,
+        "minimum": 27.15072807,
+        "maximum": 27.67281389
+      },
+      "warm_s": {
+        "median": 13.12452723,
+        "minimum": 12.68570137,
+        "maximum": 13.42748033
+      }
+    },
+    "gpu": {
+      "cold_s": {
+        "median": 22.489151726999808,
+        "minimum": 22.483980030000566,
+        "maximum": 22.547277712999858
+      },
+      "warm_s": {
+        "median": 1.0831345099995815,
+        "minimum": 1.0768227629996545,
+        "maximum": 1.0874160419998589
+      }
+    },
+    "speedup_cpu_time_divided_by_gpu_time": {
+      "cold": 1.211532107602301,
+      "warm": 12.117172067581034
+    },
+    "peak_cpu_worker_rss_bytes": 19664248832,
+    "peak_gpu_worker_device_bytes": 20380123136,
+    "peak_gpu_worker_host_rss_bytes": 813101056,
+    "minimum_free_gpu_bytes": 29761470464,
+    "minimum_available_host_bytes": 9222979584,
+    "median_gpu_read_ids_s": 14.666112865008472,
+    "median_gpu_upload_validation_s": 6.29957249999552
+  },
+  "trials": {
+    "cpu": [
+      {
+        "rows": 6391320,
+        "queries": 1000,
+        "dimensions": 768,
+        "threads": 8,
+        "resident_rows": 6391320,
+        "resident_bytes": 19634135040,
+        "sweeps": [
+          {
+            "seconds": 27.67281389,
+            "read_s": 26.95298108,
+            "normalize_s": 3.307373082,
+            "kernel_s": 23.8591802,
+            "wait_s": 0.381922358,
+            "read_bytes": 19634135040,
+            "system_read_bytes": 19634135040,
+            "system_write_bytes": 0,
+            "resident_pages": 4793490,
+            "vm_swap_kib": 0,
+            "major_faults": 0,
+            "fp64_check": {
+              "matching_fp64_ids": 1000,
+              "top1_recall": 1.0,
+              "max_reported_distance_error": 3.898552275172218e-07,
+              "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+              "distinct_id_mismatches": []
+            }
+          },
+          {
+            "seconds": 13.42748033,
+            "read_s": 0,
+            "normalize_s": 0,
+            "kernel_s": 13.42615773,
+            "wait_s": 0,
+            "read_bytes": 0,
+            "system_read_bytes": 0,
+            "system_write_bytes": 0,
+            "resident_pages": 4793490,
+            "vm_swap_kib": 0,
+            "major_faults": 0,
+            "fp64_check": {
+              "matching_fp64_ids": 1000,
+              "top1_recall": 1.0,
+              "max_reported_distance_error": 3.898552275172218e-07,
+              "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+              "distinct_id_mismatches": []
+            }
+          }
+        ],
+        "max_rss_kib": 19203368,
+        "cold_s": 27.67281389,
+        "warm_s": 13.42748033,
+        "controls": {
+          "arm": "cpu",
+          "rows": 6391320,
+          "dimensions": 768,
+          "swap_limit_bytes": 0,
+          "preflight_available_bytes": 28852994048,
+          "source_cache_after_evict": {
+            "resident_pages": 0,
+            "total_pages": 4793490,
+            "resident_fraction": 0.0,
+            "resident_bytes_upper": 0
+          },
+          "min_host_available_bytes": 9222979584,
+          "exit_status": 0,
+          "peak_swap_bytes": 0,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      {
+        "rows": 6391320,
+        "queries": 1000,
+        "dimensions": 768,
+        "threads": 8,
+        "resident_rows": 6391320,
+        "resident_bytes": 19634135040,
+        "sweeps": [
+          {
+            "seconds": 27.24632939,
+            "read_s": 26.49642855,
+            "normalize_s": 3.281936187,
+            "kernel_s": 23.52335737,
+            "wait_s": 0.314774773,
+            "read_bytes": 19634135040,
+            "system_read_bytes": 19634135040,
+            "system_write_bytes": 0,
+            "resident_pages": 4793490,
+            "vm_swap_kib": 0,
+            "major_faults": 0,
+            "fp64_check": {
+              "matching_fp64_ids": 1000,
+              "top1_recall": 1.0,
+              "max_reported_distance_error": 3.898552275172218e-07,
+              "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+              "distinct_id_mismatches": []
+            }
+          },
+          {
+            "seconds": 13.12452723,
+            "read_s": 0,
+            "normalize_s": 0,
+            "kernel_s": 13.12314868,
+            "wait_s": 0,
+            "read_bytes": 0,
+            "system_read_bytes": 0,
+            "system_write_bytes": 0,
+            "resident_pages": 4793490,
+            "vm_swap_kib": 0,
+            "major_faults": 0,
+            "fp64_check": {
+              "matching_fp64_ids": 1000,
+              "top1_recall": 1.0,
+              "max_reported_distance_error": 3.898552275172218e-07,
+              "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+              "distinct_id_mismatches": []
+            }
+          }
+        ],
+        "max_rss_kib": 19203240,
+        "cold_s": 27.24632939,
+        "warm_s": 13.12452723,
+        "controls": {
+          "arm": "cpu",
+          "rows": 6391320,
+          "dimensions": 768,
+          "swap_limit_bytes": 0,
+          "preflight_available_bytes": 28828893184,
+          "source_cache_after_evict": {
+            "resident_pages": 0,
+            "total_pages": 4793490,
+            "resident_fraction": 0.0,
+            "resident_bytes_upper": 0
+          },
+          "min_host_available_bytes": 9266372608,
+          "exit_status": 0,
+          "peak_swap_bytes": 0,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      {
+        "rows": 6391320,
+        "queries": 1000,
+        "dimensions": 768,
+        "threads": 8,
+        "resident_rows": 6391320,
+        "resident_bytes": 19634135040,
+        "sweeps": [
+          {
+            "seconds": 27.15072807,
+            "read_s": 26.38412764,
+            "normalize_s": 3.348534813,
+            "kernel_s": 23.34313588,
+            "wait_s": 0.333233302,
+            "read_bytes": 19634135040,
+            "system_read_bytes": 19634135040,
+            "system_write_bytes": 0,
+            "resident_pages": 4793490,
+            "vm_swap_kib": 0,
+            "major_faults": 0,
+            "fp64_check": {
+              "matching_fp64_ids": 1000,
+              "top1_recall": 1.0,
+              "max_reported_distance_error": 3.898552275172218e-07,
+              "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+              "distinct_id_mismatches": []
+            }
+          },
+          {
+            "seconds": 12.68570137,
+            "read_s": 0,
+            "normalize_s": 0,
+            "kernel_s": 12.68432834,
+            "wait_s": 0,
+            "read_bytes": 0,
+            "system_read_bytes": 0,
+            "system_write_bytes": 0,
+            "resident_pages": 4793490,
+            "vm_swap_kib": 0,
+            "major_faults": 0,
+            "fp64_check": {
+              "matching_fp64_ids": 1000,
+              "top1_recall": 1.0,
+              "max_reported_distance_error": 3.898552275172218e-07,
+              "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+              "distinct_id_mismatches": []
+            }
+          }
+        ],
+        "max_rss_kib": 19203368,
+        "cold_s": 27.15072807,
+        "warm_s": 12.68570137,
+        "controls": {
+          "arm": "cpu",
+          "rows": 6391320,
+          "dimensions": 768,
+          "swap_limit_bytes": 0,
+          "preflight_available_bytes": 28942721024,
+          "source_cache_after_evict": {
+            "resident_pages": 0,
+            "total_pages": 4793490,
+            "resident_fraction": 0.0,
+            "resident_bytes_upper": 0
+          },
+          "min_host_available_bytes": 9284149248,
+          "exit_status": 0,
+          "peak_swap_bytes": 0,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      }
+    ],
+    "gpu": [
+      {
+        "allocate_ms": 24.236195999947086,
+        "host_read_and_ids_ms": 14661.90853700391,
+        "upload_and_validation_ms": 6293.404023000221,
+        "cuda_and_bridge_init_ms": 343.2398579998335,
+        "finalize_ms": 85.66144599990366,
+        "first_search_ms": 1134.6633510001993,
+        "host_peak_rss_bytes": 813101056,
+        "nvml_sampling_interval_ms": 25.0,
+        "nvml_sampled": {
+          "samples": 914,
+          "peak_used": 20967129088,
+          "peak_process_used": 20380123136,
+          "minimum_free": 29761470464,
+          "peak_host_swap_bytes": 0
+        },
+        "nvml_pinned": {
+          "total": 51539607552,
+          "used": 20423966720,
+          "free": 30304632832,
+          "reserved": 811008000,
+          "process_used": 19836960768
+        },
+        "cold_process_storage_read_bytes": 19655348224,
+        "cold_process_storage_write_bytes": 0,
+        "warm_process_storage_read_bytes": [
+          0
+        ],
+        "warm_process_storage_write_bytes": [
+          0
+        ],
+        "returned_winner_distance_error_by_sweep": [
+          9.969073948568052e-07,
+          9.969073948568052e-07
+        ],
+        "cold_s": 22.547277712999858,
+        "warm_s": 1.0831345099995815,
+        "fp64_check": {
+          "matching_fp64_ids": 1000,
+          "top1_recall": 1.0,
+          "max_reported_distance_error": 9.969073948568052e-07,
+          "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+          "distinct_id_mismatches": []
+        },
+        "controls": {
+          "arm": "gpu",
+          "rows": 6391320,
+          "dimensions": 768,
+          "swap_limit_bytes": 0,
+          "preflight_available_bytes": 28935139328,
+          "source_cache_after_evict": {
+            "resident_pages": 0,
+            "total_pages": 4793490,
+            "resident_fraction": 0.0,
+            "resident_bytes_upper": 0
+          },
+          "min_host_available_bytes": 28451151872,
+          "exit_status": 0,
+          "peak_swap_bytes": 0,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      {
+        "allocate_ms": 15.937031999783358,
+        "host_read_and_ids_ms": 14703.8266760037,
+        "upload_and_validation_ms": 6312.236029007181,
+        "cuda_and_bridge_init_ms": 269.7432349996234,
+        "finalize_ms": 64.28358699940873,
+        "first_search_ms": 1119.0275810004096,
+        "host_peak_rss_bytes": 813031424,
+        "nvml_sampling_interval_ms": 25.0,
+        "nvml_sampled": {
+          "samples": 915,
+          "peak_used": 20967129088,
+          "peak_process_used": 20380123136,
+          "minimum_free": 29761470464,
+          "peak_host_swap_bytes": 0
+        },
+        "nvml_pinned": {
+          "total": 51539607552,
+          "used": 20423966720,
+          "free": 30304632832,
+          "reserved": 811008000,
+          "process_used": 19836960768
+        },
+        "cold_process_storage_read_bytes": 19634135040,
+        "cold_process_storage_write_bytes": 0,
+        "warm_process_storage_read_bytes": [
+          0
+        ],
+        "warm_process_storage_write_bytes": [
+          0
+        ],
+        "returned_winner_distance_error_by_sweep": [
+          9.969073948568052e-07,
+          9.969073948568052e-07
+        ],
+        "cold_s": 22.489151726999808,
+        "warm_s": 1.0874160419998589,
+        "fp64_check": {
+          "matching_fp64_ids": 1000,
+          "top1_recall": 1.0,
+          "max_reported_distance_error": 9.969073948568052e-07,
+          "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+          "distinct_id_mismatches": []
+        },
+        "controls": {
+          "arm": "gpu",
+          "rows": 6391320,
+          "dimensions": 768,
+          "swap_limit_bytes": 0,
+          "preflight_available_bytes": 28825993216,
+          "source_cache_after_evict": {
+            "resident_pages": 0,
+            "total_pages": 4793490,
+            "resident_fraction": 0.0,
+            "resident_bytes_upper": 0
+          },
+          "min_host_available_bytes": 28391698432,
+          "exit_status": 0,
+          "peak_swap_bytes": 0,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      },
+      {
+        "allocate_ms": 24.315020000358345,
+        "host_read_and_ids_ms": 14666.112865008472,
+        "upload_and_validation_ms": 6299.57249999552,
+        "cuda_and_bridge_init_ms": 285.1954540001316,
+        "finalize_ms": 84.42348399967159,
+        "first_search_ms": 1119.9890470006721,
+        "host_peak_rss_bytes": 812834816,
+        "nvml_sampling_interval_ms": 25.0,
+        "nvml_sampled": {
+          "samples": 913,
+          "peak_used": 20967129088,
+          "peak_process_used": 20380123136,
+          "minimum_free": 29761470464,
+          "peak_host_swap_bytes": 0
+        },
+        "nvml_pinned": {
+          "total": 51539607552,
+          "used": 20423966720,
+          "free": 30304632832,
+          "reserved": 811008000,
+          "process_used": 19836960768
+        },
+        "cold_process_storage_read_bytes": 19655458816,
+        "cold_process_storage_write_bytes": 0,
+        "warm_process_storage_read_bytes": [
+          0
+        ],
+        "warm_process_storage_write_bytes": [
+          0
+        ],
+        "returned_winner_distance_error_by_sweep": [
+          9.969073948568052e-07,
+          9.969073948568052e-07
+        ],
+        "cold_s": 22.483980030000566,
+        "warm_s": 1.0768227629996545,
+        "fp64_check": {
+          "matching_fp64_ids": 1000,
+          "top1_recall": 1.0,
+          "max_reported_distance_error": 9.969073948568052e-07,
+          "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+          "distinct_id_mismatches": []
+        },
+        "controls": {
+          "arm": "gpu",
+          "rows": 6391320,
+          "dimensions": 768,
+          "swap_limit_bytes": 0,
+          "preflight_available_bytes": 28934496256,
+          "source_cache_after_evict": {
+            "resident_pages": 0,
+            "total_pages": 4793490,
+            "resident_fraction": 0.0,
+            "resident_bytes_upper": 0
+          },
+          "min_host_available_bytes": 28411351040,
+          "exit_status": 0,
+          "peak_swap_bytes": 0,
+          "events": {
+            "low": 0,
+            "high": 0,
+            "max": 0,
+            "oom": 0,
+            "oom_kill": 0,
+            "oom_group_kill": 0,
+            "sock_throttled": 0
+          }
+        }
+      }
+    ]
+  },
+  "verified_warm_gpu_trace": {
+    "scope": "One separate warm GPU join with 1,000 fresh host probes. Profiling time excluded from benchmark medians.",
+    "cuda_api": [
+      {
+        "name": "cudaMalloc_v3020",
+        "calls": 111
+      },
+      {
+        "name": "cudaFree_v3020",
+        "calls": 111
+      },
+      {
+        "name": "cudaLaunchKernelExC_ptsz_v11060",
+        "calls": 103
+      },
+      {
+        "name": "cudaLaunchKernel_v7000",
+        "calls": 50
+      },
+      {
+        "name": "cudaLaunchKernel_ptsz_v7000",
+        "calls": 50
+      },
+      {
+        "name": "cudaMemcpyAsync_v3020",
+        "calls": 3
+      },
+      {
+        "name": "cudaStreamSynchronize_v3020",
+        "calls": 1
+      },
+      {
+        "name": "cudaMemGetInfo_v3020",
+        "calls": 1
+      },
+      {
+        "name": "cudaEventRecord_ptsz_v7000",
+        "calls": 1
+      },
+      {
+        "name": "cuProfilerStart",
+        "calls": 1
+      }
+    ],
+    "kernels": [
+      {
+        "name": "volta_sgemm_128x128_tn",
+        "calls": 50,
+        "total_ms": 905.603641
+      },
+      {
+        "name": "map_kernel",
+        "calls": 50,
+        "total_ms": 106.552666
+      },
+      {
+        "name": "block_kernel",
+        "calls": 52,
+        "total_ms": 65.753739
+      },
+      {
+        "name": "static_kernel",
+        "calls": 50,
+        "total_ms": 0.161693
+      },
+      {
+        "name": "coalescedSumMediumKernel",
+        "calls": 1,
+        "total_ms": 0.010016
+      }
+    ],
+    "copies": [
+      {
+        "direction": "Device-to-Host",
+        "src": "Device",
+        "dst": "Pageable",
+        "bytes": 4000,
+        "calls": 1,
+        "total_ms": 0.001376
+      },
+      {
+        "direction": "Device-to-Host",
+        "src": "Device",
+        "dst": "Pageable",
+        "bytes": 8000,
+        "calls": 1,
+        "total_ms": 0.002944
+      },
+      {
+        "direction": "Host-to-Device",
+        "src": "Pageable",
+        "dst": "Device",
+        "bytes": 3072000,
+        "calls": 1,
+        "total_ms": 0.53942
+      }
+    ],
+    "allocation_events": [
+      {
+        "kind": "Device",
+        "operation": "allocate",
+        "calls": 111,
+        "total_bytes": 540424512,
+        "largest_bytes": 536870912
+      },
+      {
+        "kind": "Device",
+        "operation": "free",
+        "calls": 111,
+        "total_bytes": 540424512,
+        "largest_bytes": 536870912
+      }
+    ],
+    "managed_or_host_allocations": [],
+    "unified_memory_activity_counts": {},
+    "checks": {
+      "warm_transfers_match": true,
+      "all_workspace_device": true,
+      "no_managed_or_host_workspace": true,
+      "memcpy_counts": true,
+      "kernel_counts": true,
+      "allocations_match": true,
+      "frees_match": true
+    },
+    "warnings": [
+      "Not all CUDA events might have been collected."
+    ],
+    "capture_options": [
+      {
+        "name": "PROCESS_0:COLLECT_GPU_MEMORY_USAGE",
+        "value": "true"
+      },
+      {
+        "name": "PROCESS_0:COLLECT_UVM_CPU_PAGE_FAULTS",
+        "value": "true"
+      },
+      {
+        "name": "PROCESS_0:COLLECT_UVM_GPU_PAGE_FAULTS",
+        "value": "true"
+      }
+    ],
+    "reference_check": {
+      "matching_fp64_ids": 1000,
+      "top1_recall": 1.0,
+      "max_reported_distance_error": 9.969073948568052e-07,
+      "max_fp64_distance_above_optimum": 4.3298697960381105e-15,
+      "distinct_id_mismatches": []
+    }
+  }
+}

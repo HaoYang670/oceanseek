@@ -1,7 +1,9 @@
 // Copyright (c) 2026 OceanBase
 // SPDX-License-Identifier: Apache-2.0
-// Independent, exhaustive FP64 cosine Top-1 for the upstream 18D fixture.
+// Independent, exhaustive FP64 cosine Top-1 for the scaled upstream fixture.
 // Streams the corpus once. Only one document tile and its scores reside on the GPU.
+#include "upstream_scale_dimensions.h"
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -19,7 +21,7 @@
 #include <vector>
 
 namespace {
-constexpr int dims = 18;
+constexpr int dims = scale_dimensions;
 constexpr int query_count = 1000;
 constexpr int tile_size = 32768;
 constexpr int threads = 256;

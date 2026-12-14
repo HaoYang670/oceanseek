@@ -62,8 +62,9 @@ def verify_winners(result, docs, queries, true_ids, true_dist, strict_ids):
 
 
 def run(args):
-    docs = np.memmap(args.documents, dtype='<f4', mode='r', shape=(args.rows, DIMS))
-    queries_f32 = np.fromfile(args.queries, dtype='<f4').reshape(PROBES, DIMS)
+    dimensions = getattr(args, 'dimensions', DIMS)
+    docs = np.memmap(args.documents, dtype='<f4', mode='r', shape=(args.rows, dimensions))
+    queries_f32 = np.fromfile(args.queries, dtype='<f4').reshape(PROBES, dimensions)
     query_hash = hashlib.sha256(queries_f32).hexdigest()
     queries = queries_f32.astype(np.float64)
     truth = np.genfromtxt(args.oracle, delimiter='\t', names=True, dtype=['i8', 'i8', 'f8'])
@@ -75,7 +76,7 @@ def run(args):
         raise ValueError('Oracle returned an out-of-range document ID')
     if not np.allclose(precise_distances(docs, queries, true_ids), true_dist, rtol=0, atol=5e-14):
         raise ValueError('Stored FP64 oracle distance differs from direct FP64 dot/norm calculation')
-    report = dict(rows=len(docs), queries=PROBES, dimensions=DIMS, top_k=1,
+    report = dict(rows=len(docs), queries=PROBES, dimensions=dimensions, top_k=1,
                   queries_sha256=query_hash,
                   oracle_tsv_sha256=hashlib.sha256(args.oracle.read_bytes()).hexdigest())
     if args.cpu_reference:
@@ -86,12 +87,13 @@ def run(args):
         report['cpu_oracle_check'] = dict(queries_matching_ids=PROBES, max_abs_distance_error=max_error)
     if args.bridge:
         bridge = json.loads(args.bridge.read_text())
-        if bridge['rows'] != len(docs) or bridge['queries_sha256'] != query_hash:
+        if (bridge['rows'] != len(docs) or bridge.get('dimensions', DIMS) != dimensions
+                or bridge['queries_sha256'] != query_hash):
             raise ValueError('Bridge output and reference use different inputs')
         report['bridge_check'] = verify_winners(bridge, docs, queries, true_ids, true_dist, args.strict_ids)
     if args.cpu_sweeps:
         cpu = json.loads(args.cpu_sweeps.read_text())
-        if (cpu['rows'], cpu['queries'], cpu['dimensions']) != (len(docs), PROBES, DIMS):
+        if (cpu['rows'], cpu['queries'], cpu['dimensions']) != (len(docs), PROBES, dimensions):
             raise ValueError('CPU output and reference use different shapes')
         if not cpu['sweeps']:
             raise ValueError('Expected a CPU cold sweep and any following warm sweeps')
@@ -106,6 +108,7 @@ if __name__ == '__main__':
     parser.add_argument('--documents', type=Path, required=True)
     parser.add_argument('--queries', type=Path, required=True)
     parser.add_argument('--rows', type=int, required=True)
+    parser.add_argument('--dimensions', type=int, default=DIMS, help='Width of each FP32 vector (default: 18)')
     parser.add_argument('--oracle', type=Path, required=True)
     parser.add_argument('--bridge', type=Path, help='JSON output from resident_vram_scale.py')
     parser.add_argument('--cpu-sweeps', type=Path, help='Verify each sweep from upstream_scale_cpu.cpp')
@@ -113,6 +116,6 @@ if __name__ == '__main__':
     parser.add_argument('--cpu-reference', action='store_true',
                         help='Independently check every cosine comparison on CPU; use small stages for calibration')
     args = parser.parse_args()
-    if args.rows <= 0 or not (args.bridge or args.cpu_sweeps or args.cpu_reference):
-        parser.error('a positive corpus prefix and at least one verification mode are required')
+    if args.rows <= 0 or args.dimensions <= 0 or not (args.bridge or args.cpu_sweeps or args.cpu_reference):
+        parser.error('positive row and dimension counts and at least one verification mode are required')
     print(json.dumps(run(args), indent=2, allow_nan=False))
